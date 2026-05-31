@@ -1,0 +1,24 @@
+{
+  "id": "bms-stats-toolkit",
+  "display_name": "Stats Toolkit",
+  "version": "0.1.0",
+  "api_base_url": "http://127.0.0.1:18181",
+  "api_base_path": "/api/addons/stats-toolkit",
+  "health_path": "/health",
+  "ui": {
+    "mode": "remote-url",
+    "route": "/assay",
+    "entry_url": "http://127.0.0.1:18180/bms-stats-toolkit/"
+  },
+  "requires": {
+    "db_service": true,
+    "logical_databases": ["bms_analytical_data"]
+  },
+  "capabilities": [
+    "qpcr",
+    "chromatography",
+    "hplc_empower",
+    "doe_statistics",
+    "assay_qc"
+  ]
+}

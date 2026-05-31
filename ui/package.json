@@ -1,0 +1,26 @@
+{
+  "name": "bms-stats-toolkit-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 18180",
+    "build": "tsc -b && vite build --base /bms-stats-toolkit/",
+    "preview": "vite preview --host 127.0.0.1 --port 18180"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "^5.1.1",
+    "vite": "^6.3.6",
+    "typescript": "~5.9.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.3",
+    "plotly.js-dist-min": "^3.3.1",
+    "react-plotly.js": "^2.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/react": "^19.2.5",
+    "@types/react-dom": "^19.2.3",
+    "@types/plotly.js": "^3.0.9"
+  }
+}
