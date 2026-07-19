@@ -79,7 +79,7 @@ function App() {
       <header className="hero">
         <div>
           <p className="eyebrow">BioModStack</p>
-          <h1>Stats Toolkit</h1>
+          <h1>BioModStack Stats Toolkit</h1>
           <p className="subtitle">Neutral platform status and versioned capability discovery.</p>
         </div>
         <button type="button" onClick={() => void refresh()} disabled={loading}>

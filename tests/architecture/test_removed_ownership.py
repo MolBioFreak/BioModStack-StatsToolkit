@@ -34,6 +34,9 @@ REMOVED_DOMAIN = re.compile(
     r"tograph|chroma"
     r"togram|em"
     r"power|"
+    r"quant"
+    r"studio|step"
+    r"one|"
     r"plate[-_ ]?"
     r"map|"
     r"(?<![A-Za-z0-9])instru"
@@ -76,6 +79,8 @@ PROHIBITED_BOUNDARY_CASES = (
     _joined("C", "t"),
     _joined("C", "q"),
     _joined("plate", "Map"),
+    _joined("quant", "studio"),
+    _joined("step", "one"),
     _joined("instru", "ment"),
     _joined("st", "ore"),
     "ATTACH DATABASE analytics",
@@ -298,18 +303,18 @@ def test_required_product_name_is_consistent_across_published_surfaces() -> None
     manifest = json.loads((ROOT / "addon-manifest.json").read_text(encoding="utf-8"))
     package = json.loads((ROOT / "ui/package.json").read_text(encoding="utf-8"))
 
-    assert (ROOT / "README.md").read_text(encoding="utf-8").startswith(
-        f"# {required}\n"
+    assert (
+        (ROOT / "README.md").read_text(encoding="utf-8").startswith(f"# {required}\n")
     )
     assert required in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert required in (ROOT / "src/bms_stats_toolkit/config.py").read_text(
         encoding="utf-8"
     )
     assert required in (ROOT / "ui/index.html").read_text(encoding="utf-8")
-    assert "<h1>Stats Toolkit</h1>" in (ROOT / "ui/src/main.tsx").read_text(
+    assert f"<h1>{required}</h1>" in (ROOT / "ui/src/main.tsx").read_text(
         encoding="utf-8"
     )
-    assert manifest["display_name"] == "Stats Toolkit"
+    assert manifest["display_name"] == required
     assert package["name"] == "bms-stats-toolkit-ui"
 
 
