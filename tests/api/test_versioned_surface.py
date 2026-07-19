@@ -14,12 +14,16 @@ EXPECTED_PATHS = {
     "/health/ready",
     "/api/v1/capabilities",
     "/api/v1/tools",
+    "/api/v1/tools/{tool_id}",
+    "/api/v1/tools/{tool_id}/execute",
 }
 EXPECTED_RUNTIME_ROUTES = {
     ("GET", "/health/live"),
     ("GET", "/health/ready"),
     ("GET", "/api/v1/capabilities"),
     ("GET", "/api/v1/tools"),
+    ("GET", "/api/v1/tools/{tool_id}"),
+    ("POST", "/api/v1/tools/{tool_id}/execute"),
 }
 REMOVED_OPENAPI_TERMS = re.compile(
     r"as"
@@ -188,6 +192,8 @@ def test_default_tool_catalog_advertises_only_retained_python_callables() -> Non
         "python_entrypoint": (
             "bms_stats_toolkit.tools.quality.capability:individuals_capability"
         ),
+        "contract_url": "/api/v1/tools/quality.individuals_capability",
+        "execute_url": "/api/v1/tools/quality.individuals_capability/execute",
     }
     assert all(tool["kind"] == "tool" for tool in tools)
     assert all(tool["version"] == "1.0.0" for tool in tools)

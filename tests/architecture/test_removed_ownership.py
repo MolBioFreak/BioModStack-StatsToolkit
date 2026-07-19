@@ -478,10 +478,10 @@ def test_ci_actions_and_pip_audit_are_immutably_pinned() -> None:
     assert '"pip-audit==2.9.0"' in pyproject
 
 
-def test_readme_documents_exact_discovery_surface_without_execution_claims() -> None:
+def test_readme_documents_agent_callable_versioned_surface() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "The public API surface contains exactly four `GET` operations:" in readme
+    assert "The public API surface is deliberately small and versioned:" in readme
     for path in (
         "/health/live",
         "/health/ready",
@@ -489,11 +489,12 @@ def test_readme_documents_exact_discovery_surface_without_execution_claims() -> 
         "/api/v1/tools",
     ):
         assert f"| `GET` | `{path}` |" in readme
+    assert "| `GET` | `/api/v1/tools/{tool_id}` |" in readme
+    assert "| `POST` | `/api/v1/tools/{tool_id}/execute` |" in readme
+    assert "curl -sS http://127.0.0.1:18181/api/v1/tools" in readme
     assert (
-        "The two versioned catalog operations return discovery metadata only." in readme
+        "Public execution and registry dispatch remain later-phase work." not in readme
     )
-    assert "They do not execute or dispatch tools." in readme
-    assert "Public execution and registry dispatch remain later-phase work." in readme
 
 
 def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
@@ -516,9 +517,10 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
         "/api/v1/tools",
     ):
         assert f"location = {path} {{" in nginx
+    assert "location ^~ /api/v1/tools/ {" in nginx
     assert "location /health/" not in nginx
     assert "location /api/" not in nginx
-    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 4
+    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 5
 
 
 def _compose_service_block(compose: str, service: str) -> str:
@@ -542,6 +544,11 @@ def test_production_runtimes_are_least_privilege() -> None:
 
     assert "USER 10001:10001" in api_dockerfile
     assert "chmod -R a=rX /app/src" in api_dockerfile
+    assert (
+        'CMD ["uvicorn", "bms_stats_toolkit.app:app", "--host", "127.0.0.1", "--port", "18181"]'
+        in api_dockerfile
+    )
+    assert '"--host", "0.0.0.0"' not in api_dockerfile
     assert (
         "FROM mirror.gcr.io/library/node:24-bookworm-slim"
         "@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d AS build"

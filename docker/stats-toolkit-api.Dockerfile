@@ -38,4 +38,4 @@ COPY --from=builder /normalized/rootfs/ /
 WORKDIR /app
 USER 10001:10001
 EXPOSE 18181
-CMD ["uvicorn", "bms_stats_toolkit.app:app", "--host", "0.0.0.0", "--port", "18181"]
+CMD ["uvicorn", "bms_stats_toolkit.app:app", "--host", "127.0.0.1", "--port", "18181"]

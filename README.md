@@ -1,19 +1,42 @@
 # BioModStack Stats Toolkit
 
-A minimal standalone platform skeleton for runtime status and versioned capability discovery.
+A standalone, agent-callable service for runtime status, versioned capability discovery, and retained generic statistical kernels.
 
 ## Contract
 
-The public API surface contains exactly four `GET` operations:
+The public API surface is deliberately small and versioned:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health/live` | Report process liveness. |
 | `GET` | `/health/ready` | Report readiness and every declared external dependency check. |
 | `GET` | `/api/v1/capabilities` | Return discovery metadata from the explicit versioned capability registry. |
-| `GET` | `/api/v1/tools` | Return discovery metadata for retained public Python tool callables. |
+| `GET` | `/api/v1/tools` | List retained tools with contract and execution URLs. |
+| `GET` | `/api/v1/tools/{tool_id}` | Return the tool's JSON request schema and executable example. |
+| `POST` | `/api/v1/tools/{tool_id}/execute` | Execute an allowlisted tool with a JSON object body. |
 
-The two versioned catalog operations return discovery metadata only. They do not execute or dispatch tools. Public execution and registry dispatch remain later-phase work.
+Only explicitly registered generic statistical tools are executable. Unknown IDs, platform capabilities, and registry-only entries return 404. Scientific input errors return HTTP 422 with an actionable `detail` message.
+
+Execution requests are bounded to 1 MiB, 10,000 values per vector, 5,000 response-surface rows, and eight response-surface factors.
+
+### Agent/terminal use
+
+The API binds to localhost by default, so Hermes or a local Codex terminal can discover and invoke it with ordinary HTTP:
+
+```bash
+# Discover tool IDs and their machine-readable contract/execution URLs.
+curl -sS http://127.0.0.1:18181/api/v1/tools | python -m json.tool
+
+# Fetch the exact schema and an executable example.
+curl -sS http://127.0.0.1:18181/api/v1/tools/inference.one_sample_t | python -m json.tool
+
+# Execute with plain JSON.
+curl -sS \
+  -H 'Content-Type: application/json' \
+  -d '{"values":[9,10,11,12],"population_mean":10,"alpha":0.05}' \
+  http://127.0.0.1:18181/api/v1/tools/inference.one_sample_t/execute \
+  | python -m json.tool
+```
 
 The default deployment declares no external runtime dependencies. Readiness therefore returns an empty `dependencies` list. A deployment that supplies checks reports each check's actual result and returns HTTP 503 whenever one is not ready.
 
@@ -69,6 +92,6 @@ Phase P1 retains only presentation-free numerical kernels under `src/bms_stats_t
 - full/fractional factorial, central-composite, Box–Behnken, and Plackett–Burman generation;
 - quadratic response-surface fitting.
 
-These retained kernels are public Python callables listed as discovery metadata in P1. They add no public run route, renderer, persistence owner, or domain-specific workflow. Public execution and registry dispatch remain later-phase work.
+These retained kernels are public Python callables behind an allowlisted, stateless JSON execution route. They add no persistence owner or domain-specific application workflow.
 
 Frozen generic numerical references live under `tests/fixtures/legacy/`. They are marked `characterized_extracted_kernel`, record their immutable source commit/router fingerprint and extracted module/test provenance, are excluded from runtime package data, and contain neither executable routes nor API response contracts.
