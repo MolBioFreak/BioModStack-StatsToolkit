@@ -9,7 +9,11 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 WORKDIR /app
 RUN python -m venv /opt/venv
 COPY requirements-runtime.lock /app/requirements-runtime.lock
-RUN /opt/venv/bin/pip install --require-hashes -r /app/requirements-runtime.lock \
+RUN /opt/venv/bin/pip install --require-hashes -r /app/requirements-runtime.lock
+COPY --chmod=0555 scripts/sanitize_installed_distributions.py /app/scripts/sanitize_installed_distributions.py
+RUN /opt/venv/bin/python /app/scripts/sanitize_installed_distributions.py sanitize /opt/venv/lib/python3.12/site-packages \
+    && /opt/venv/bin/python /app/scripts/sanitize_installed_distributions.py verify /opt/venv/lib/python3.12/site-packages \
+    && /opt/venv/bin/python /app/scripts/sanitize_installed_distributions.py verify-records /opt/venv/lib/python3.12/site-packages \
     && /opt/venv/bin/pip check
 RUN addgroup -S -g 10001 bms-stats \
     && adduser -S -D -H -u 10001 -G bms-stats -s /sbin/nologin bms-stats
@@ -17,6 +21,7 @@ COPY --chown=10001:10001 src /app/src
 RUN chmod -R a=rX /app/src \
     && mkdir -p /normalized/rootfs/app /normalized/rootfs/etc /normalized/rootfs/opt \
     && cp -a /app/src /normalized/rootfs/app/src \
+    && cp -a /app/scripts /normalized/rootfs/app/scripts \
     && cp -a /opt/venv /normalized/rootfs/opt/venv \
     && cp -a /etc/group /etc/passwd /normalized/rootfs/etc/ \
     && find /normalized/rootfs -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +

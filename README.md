@@ -4,13 +4,16 @@ A minimal standalone platform skeleton for runtime status and versioned capabili
 
 ## Contract
 
-The public API surface contains exactly three operations:
+The public API surface contains exactly four `GET` operations:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health/live` | Report process liveness. |
 | `GET` | `/health/ready` | Report readiness and every declared external dependency check. |
-| `GET` | `/api/v1/capabilities` | Return the explicit versioned capability registry. |
+| `GET` | `/api/v1/capabilities` | Return discovery metadata from the explicit versioned capability registry. |
+| `GET` | `/api/v1/tools` | Return discovery metadata for retained public Python tool callables. |
+
+The two versioned catalog operations return discovery metadata only. They do not execute or dispatch tools. Public execution and registry dispatch remain later-phase work.
 
 The default deployment declares no external runtime dependencies. Readiness therefore returns an empty `dependencies` list. A deployment that supplies checks reports each check's actual result and returns HTTP 503 whenever one is not ready.
 
@@ -66,6 +69,6 @@ Phase P1 retains only presentation-free numerical kernels under `src/bms_stats_t
 - full/fractional factorial, central-composite, Box–Behnken, and Plackett–Burman generation;
 - quadratic response-surface fitting.
 
-These are pure internal kernels in P1. They add no public run route, renderer, persistence owner, or domain-specific workflow. Public execution contracts and registry dispatch remain later-phase work.
+These retained kernels are public Python callables listed as discovery metadata in P1. They add no public run route, renderer, persistence owner, or domain-specific workflow. Public execution and registry dispatch remain later-phase work.
 
 Frozen generic numerical references live under `tests/fixtures/legacy/`. They are marked `characterized_extracted_kernel`, record their immutable source commit/router fingerprint and extracted module/test provenance, are excluded from runtime package data, and contain neither executable routes nor API response contracts.

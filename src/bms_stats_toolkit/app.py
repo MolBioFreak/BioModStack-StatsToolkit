@@ -40,6 +40,16 @@ def create_app(
             "capabilities": [dict(item) for item in capability_registry],
         }
 
+    @application.get("/api/v1/tools")
+    def tools() -> dict[str, Any]:
+        return {
+            "api_version": "v1",
+            "registry_version": REGISTRY_VERSION,
+            "tools": [
+                dict(item) for item in capability_registry if item.get("kind") == "tool"
+            ],
+        }
+
     return application
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import re
 
@@ -12,11 +13,13 @@ EXPECTED_PATHS = {
     "/health/live",
     "/health/ready",
     "/api/v1/capabilities",
+    "/api/v1/tools",
 }
 EXPECTED_RUNTIME_ROUTES = {
     ("GET", "/health/live"),
     ("GET", "/health/ready"),
     ("GET", "/api/v1/capabilities"),
+    ("GET", "/api/v1/tools"),
 }
 REMOVED_OPENAPI_TERMS = re.compile(
     r"as"
@@ -59,7 +62,7 @@ def _runtime_routes(router: object) -> set[tuple[str, str]]:
     return discovered
 
 
-def test_runtime_exposes_exactly_the_three_allowed_get_routes() -> None:
+def test_runtime_exposes_exactly_the_four_allowed_get_routes() -> None:
     assert _runtime_routes(app) == EXPECTED_RUNTIME_ROUTES
     assert app.router.redirect_slashes is False
     assert app.swagger_ui_oauth2_redirect_url is None
@@ -77,6 +80,7 @@ def test_runtime_exposes_exactly_the_three_allowed_get_routes() -> None:
         "/health/live/",
         "/health/ready/",
         "/api/v1/capabilities/",
+        "/api/v1/tools/",
     ):
         assert (
             client.get(trailing_slash_variant, follow_redirects=False).status_code
@@ -103,13 +107,16 @@ def test_capabilities_are_derived_from_the_explicit_registry() -> None:
     registry = (
         {
             "id": "platform.status",
+            "kind": "platform",
             "version": "1.0.0",
             "summary": "Read-only platform status",
         },
         {
-            "id": "platform.discovery",
+            "id": "models.example",
+            "kind": "tool",
             "version": "1.0.0",
-            "summary": "Versioned capability discovery",
+            "summary": "Example callable",
+            "python_entrypoint": "example.module:callable",
         },
     )
     client = TestClient(create_app(capability_registry=registry))
@@ -122,3 +129,83 @@ def test_capabilities_are_derived_from_the_explicit_registry() -> None:
         "registry_version": "1.0.0",
         "capabilities": list(registry),
     }
+
+
+def test_tools_are_deterministically_filtered_from_the_explicit_registry() -> None:
+    registry = (
+        {
+            "id": "platform.status",
+            "kind": "platform",
+            "version": "1.0.0",
+            "summary": "Read-only platform status",
+        },
+        {
+            "id": "models.example",
+            "kind": "tool",
+            "version": "1.0.0",
+            "summary": "Example callable",
+            "python_entrypoint": "example.module:callable",
+        },
+    )
+    client = TestClient(create_app(capability_registry=registry))
+
+    first = client.get("/api/v1/tools")
+    second = client.get("/api/v1/tools")
+
+    expected = {
+        "api_version": "v1",
+        "registry_version": "1.0.0",
+        "tools": [registry[1]],
+    }
+    assert first.status_code == 200
+    assert first.json() == expected
+    assert second.json() == expected
+
+
+def test_default_tool_catalog_advertises_only_retained_python_callables() -> None:
+    response = TestClient(app).get("/api/v1/tools")
+
+    assert response.status_code == 200
+    tools = response.json()["tools"]
+    assert [tool["id"] for tool in tools] == [
+        "doe.fit_quadratic_response_surface",
+        "doe.generate_design",
+        "inference.one_sample_t",
+        "inference.paired_t",
+        "inference.welch_t",
+        "models.simple_ols",
+        "quality.individuals_capability",
+        "quality.individuals_limits",
+        "quality.process_capability",
+    ]
+    assert next(
+        tool for tool in tools if tool["id"] == "quality.individuals_capability"
+    ) == {
+        "id": "quality.individuals_capability",
+        "kind": "tool",
+        "version": "1.0.0",
+        "summary": "Calculate individuals capability using moving-range variation",
+        "python_entrypoint": (
+            "bms_stats_toolkit.tools.quality.capability:individuals_capability"
+        ),
+    }
+    assert all(tool["kind"] == "tool" for tool in tools)
+    assert all(tool["version"] == "1.0.0" for tool in tools)
+    assert all(
+        tool["python_entrypoint"].startswith("bms_stats_toolkit.tools.")
+        for tool in tools
+    )
+    assert all(
+        "http://" not in json.dumps(tool).lower()
+        and "https://" not in json.dumps(tool).lower()
+        for tool in tools
+    )
+
+
+def test_every_advertised_tool_entrypoint_imports_as_a_callable() -> None:
+    tools = TestClient(app).get("/api/v1/tools").json()["tools"]
+
+    for tool in tools:
+        module_name, attribute_name = tool["python_entrypoint"].split(":", maxsplit=1)
+        entrypoint = getattr(importlib.import_module(module_name), attribute_name)
+        assert callable(entrypoint), tool["id"]

@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import PurePosixPath
 from pathlib import Path
 
 import pytest
@@ -31,8 +32,7 @@ REMOVED_DOMAIN = re.compile(
     r"q)(?![A-Za-z0-9])|"
     r"hp"
     r"lc|chroma"
-    r"tograph|chroma"
-    r"togram|em"
+    r"togra|em"
     r"power|"
     r"quant"
     r"studio|step"
@@ -127,13 +127,32 @@ def _is_utf8_text(path: Path) -> bool:
 
 def _repository_files() -> list[Path]:
     result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=ROOT,
         check=True,
-        text=True,
         capture_output=True,
     )
-    return [ROOT / item for item in result.stdout.splitlines() if item]
+    if result.stdout and not result.stdout.endswith(b"\0"):
+        raise RuntimeError("git ls-files returned an unterminated path record")
+
+    files: list[Path] = []
+    for raw_item in result.stdout.split(b"\0")[:-1]:
+        if not raw_item:
+            raise RuntimeError("git ls-files returned an empty path record")
+        try:
+            item = raw_item.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError("git ls-files returned a non-UTF-8 path record") from exc
+        canonical = PurePosixPath(item).as_posix()
+        if item == "." or canonical != item:
+            raise RuntimeError(
+                f"git ls-files returned a noncanonical path record: {item!r}"
+            )
+        relative = Path(item)
+        if relative.is_absolute() or any(part == ".." for part in relative.parts):
+            raise RuntimeError(f"git ls-files returned an unsafe path: {item!r}")
+        files.append(ROOT / relative)
+    return files
 
 
 def _active_files() -> list[Path]:
@@ -184,6 +203,12 @@ def test_prohibited_boundary_patterns_reject_adversarial_variants(payload: str) 
     assert REMOVED_DOMAIN.search(payload) or RUNTIME_SECURITY.search(payload), payload
 
 
+def test_removed_domain_rejects_the_controlling_separation_stem() -> None:
+    hostile = _joined("chroma", "togra")
+
+    assert REMOVED_DOMAIN.search(hostile), hostile
+
+
 @pytest.mark.parametrize(
     "relative",
     (
@@ -205,6 +230,63 @@ def test_repository_inventory_rejects_hostile_utf8_at_any_active_path(
 
     assert path in _active_files()
     with pytest.raises(AssertionError):
+        test_active_platform_has_no_removed_domain_or_database_ownership()
+
+
+def test_repository_inventory_includes_tracked_and_untracked_newline_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    tracked = tmp_path / "tracked\nnotice.txt"
+    untracked = tmp_path / "untracked\nnotice.txt"
+    tracked.write_text("tracked payload\n", encoding="utf-8")
+    untracked.write_text("untracked payload\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "--", tracked.name], check=True)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+
+    files = _repository_files()
+
+    assert tracked in files
+    assert untracked in files
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    (
+        b"\0",
+        b".\0",
+        b"valid.txt\0\0",
+        b"nested//payload.txt\0",
+        b"nested/./payload.txt\0",
+    ),
+)
+def test_repository_inventory_rejects_malformed_nul_records(
+    monkeypatch: pytest.MonkeyPatch, stdout: bytes
+) -> None:
+    completed = subprocess.CompletedProcess(
+        args=("git", "ls-files"), returncode=0, stdout=stdout, stderr=b""
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: completed)
+
+    with pytest.raises(RuntimeError, match="path record"):
+        _repository_files()
+
+
+@pytest.mark.parametrize("tracked", (False, True))
+def test_full_ownership_gate_rejects_hostile_newline_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracked: bool
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    hostile_name = _joined("hostile\n", "q", "P", "CR", ".txt")
+    path = tmp_path / hostile_name
+    path.write_text("payload\n", encoding="utf-8")
+    if tracked:
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "add", "--", hostile_name], check=True
+        )
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+
+    with pytest.raises(AssertionError, match="forbidden path"):
         test_active_platform_has_no_removed_domain_or_database_ownership()
 
 
@@ -356,6 +438,35 @@ def test_container_final_layers_are_source_date_epoch_normalized() -> None:
         assert 'touch -h -d "@${SOURCE_DATE_EPOCH}"' in dockerfile
 
 
+def test_api_image_sanitizes_then_verifies_installed_distribution_text() -> None:
+    dockerfile = (ROOT / "docker/stats-toolkit-api.Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    scanner = "scripts/sanitize_installed_distributions.py"
+    installed_root = "/opt/venv/lib/python3.12/site-packages"
+
+    assert (ROOT / scanner).is_file()
+    copy_command = f"COPY --chmod=0555 {scanner} /app/{scanner}"
+    install_command = "pip install --require-hashes"
+    sanitize_command = f"/opt/venv/bin/python /app/{scanner} sanitize {installed_root}"
+    verify_command = f"/opt/venv/bin/python /app/{scanner} verify {installed_root}"
+    records_command = (
+        f"/opt/venv/bin/python /app/{scanner} verify-records {installed_root}"
+    )
+    pip_check_command = "/opt/venv/bin/pip check"
+    assert copy_command in dockerfile
+    assert sanitize_command in dockerfile
+    assert verify_command in dockerfile
+    assert records_command in dockerfile
+    assert dockerfile.count(pip_check_command) == 1
+    assert dockerfile.index(install_command) < dockerfile.index(copy_command)
+    assert dockerfile.index(copy_command) < dockerfile.index(sanitize_command)
+    assert dockerfile.index(sanitize_command) < dockerfile.index(verify_command)
+    assert dockerfile.index(verify_command) < dockerfile.index(records_command)
+    assert dockerfile.index(records_command) < dockerfile.index(pip_check_command)
+    assert "cp -a /app/scripts /normalized/rootfs/app/scripts" in dockerfile
+
+
 def test_ci_actions_and_pip_audit_are_immutably_pinned() -> None:
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -365,6 +476,24 @@ def test_ci_actions_and_pip_audit_are_immutably_pinned() -> None:
     assert all(re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref) for ref in action_references)
     assert ".venv/bin/pip-audit" in ci
     assert '"pip-audit==2.9.0"' in pyproject
+
+
+def test_readme_documents_exact_discovery_surface_without_execution_claims() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "The public API surface contains exactly four `GET` operations:" in readme
+    for path in (
+        "/health/live",
+        "/health/ready",
+        "/api/v1/capabilities",
+        "/api/v1/tools",
+    ):
+        assert f"| `GET` | `{path}` |" in readme
+    assert (
+        "The two versioned catalog operations return discovery metadata only." in readme
+    )
+    assert "They do not execute or dispatch tools." in readme
+    assert "Public execution and registry dispatch remain later-phase work." in readme
 
 
 def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
@@ -380,11 +509,16 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     assert "fetch(path," in main
     assert "'/health': 'http://127.0.0.1:18181'" in vite
     assert "'/api': 'http://127.0.0.1:18181'" in vite
-    for path in ("/health/live", "/health/ready", "/api/v1/capabilities"):
+    for path in (
+        "/health/live",
+        "/health/ready",
+        "/api/v1/capabilities",
+        "/api/v1/tools",
+    ):
         assert f"location = {path} {{" in nginx
     assert "location /health/" not in nginx
     assert "location /api/" not in nginx
-    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 3
+    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 4
 
 
 def _compose_service_block(compose: str, service: str) -> str:
