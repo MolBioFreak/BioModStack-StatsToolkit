@@ -19,5 +19,4 @@ ui/.vite/
 !.env.example
 
 # OS/editor
-.DS_Store
 *.swp

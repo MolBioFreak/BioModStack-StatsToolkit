@@ -1,23 +1,36 @@
-FROM python:3.10-slim-bookworm
+ARG SOURCE_DATE_EPOCH=0
+FROM python:3.12-alpine3.23@sha256:601d3d3797e90e2534782e69c85fafb7971b43f24c7b1b079b7e48dd435e458d AS builder
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+ARG SOURCE_DATE_EPOCH
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 
 WORKDIR /app
+RUN python -m venv /opt/venv
+COPY requirements-runtime.lock /app/requirements-runtime.lock
+RUN /opt/venv/bin/pip install --require-hashes -r /app/requirements-runtime.lock \
+    && /opt/venv/bin/pip check
+RUN addgroup -S -g 10001 bms-stats \
+    && adduser -S -D -H -u 10001 -G bms-stats -s /sbin/nologin bms-stats
+COPY --chown=10001:10001 src /app/src
+RUN chmod -R a=rX /app/src \
+    && mkdir -p /normalized/rootfs/app /normalized/rootfs/etc /normalized/rootfs/opt \
+    && cp -a /app/src /normalized/rootfs/app/src \
+    && cp -a /opt/venv /normalized/rootfs/opt/venv \
+    && cp -a /etc/group /etc/passwd /normalized/rootfs/etc/ \
+    && find /normalized/rootfs -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential curl r-base r-base-dev libcurl4-openssl-dev libssl-dev libxml2-dev \
-    && rm -rf /var/lib/apt/lists/*
+FROM python:3.12-alpine3.23@sha256:601d3d3797e90e2534782e69c85fafb7971b43f24c7b1b079b7e48dd435e458d
 
-COPY pyproject.toml README.md /app/
-COPY src /app/src
-COPY docker/install_assay_r_packages.R /app/docker/install_assay_r_packages.R
+ARG SOURCE_DATE_EPOCH
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH="/app/src" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
-RUN pip install --no-cache-dir .
-
-ARG BMS_R_INSTALL_NCPUS=1
-ENV BMS_R_INSTALL_NCPUS=${BMS_R_INSTALL_NCPUS}
-RUN Rscript /app/docker/install_assay_r_packages.R || true
-
+COPY --from=builder /normalized/rootfs/ /
+WORKDIR /app
+USER 10001:10001
 EXPOSE 18181
-CMD ["uvicorn", "bms_stats_toolkit.app:app", "--host", "127.0.0.1", "--port", "18181"]
+CMD ["uvicorn", "bms_stats_toolkit.app:app", "--host", "0.0.0.0", "--port", "18181"]

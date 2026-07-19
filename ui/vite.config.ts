@@ -7,6 +7,7 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 18180,
     proxy: {
+      '/health': 'http://127.0.0.1:18181',
       '/api': 'http://127.0.0.1:18181',
     },
   },

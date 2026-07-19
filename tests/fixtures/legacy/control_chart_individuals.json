@@ -1,0 +1,27 @@
+{
+  "evidence_status": "characterized_extracted_kernel",
+  "evidence_type": "frozen_numerical_reference",
+  "formula_family": "individuals_limits_with_sample_standard_deviation",
+  "engine": {
+    "python": "3.12",
+    "numpy": "2.4.6",
+    "scipy": "1.17.1"
+  },
+  "source": {
+    "commit": "d11e525cef5fc8ea78ba4d17c2b5b1f6fd88c332",
+    "router_sha256": "0ddf2a6203aff0646abc2c4bf9e8806e6bd4aa3a78b17c0d05fb785a3d4462ed",
+    "extracted_kernel": "bms_stats_toolkit.tools.quality.individuals_limits.individuals_limits",
+    "characterization_test": "tests/kernels/test_quality_characterization.py"
+  },
+  "input": {
+    "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0]
+  },
+  "expected": {
+    "center_line": 0.9090909090909091,
+    "sample_sigma": 3.0151134457776365,
+    "upper_limit": 9.954431246423818,
+    "lower_limit": -8.136249428242001,
+    "violations": [10],
+    "n": 11
+  }
+}
