@@ -1,43 +1,58 @@
+"""Truthful process and dependency health endpoints."""
+
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from typing import TypeAlias
+
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 
-from bms_stats_toolkit.config import get_settings
-from bms_stats_toolkit.services.stats_tools import describe_stats_tools
-from bms_stats_toolkit.services.tool_integrations import assay_tool_registry, tools_by_category
-
-router = APIRouter()
+from bms_stats_toolkit.config import Settings
 
 
-@router.get("/health")
-async def health() -> dict[str, object]:
-    settings = get_settings()
-    return {
-        "status": "healthy",
-        "service": settings.service_name,
-        "version": settings.version,
-        "component": "stats-toolkit",
-    }
+ReadinessResult: TypeAlias = tuple[bool, str]
+ReadinessCheck: TypeAlias = Callable[[], ReadinessResult]
 
 
-@router.get("/capabilities")
-async def capabilities() -> dict[str, object]:
-    tools = assay_tool_registry(include_runtime_status=True)
-    return {
-        "service": "BioModStack Stats Toolkit",
-        "source_of_truth": "bms-stats-toolkit-add-on",
-        "tool_count": len(tools),
-        "tools": tools,
-        "by_category": tools_by_category(tools),
-    }
+def build_health_router(
+    settings: Settings,
+    readiness_checks: Mapping[str, ReadinessCheck],
+) -> APIRouter:
+    router = APIRouter()
 
+    @router.get("/health/live")
+    def live() -> dict[str, str]:
+        return {
+            "status": "alive",
+            "service": settings.service_name,
+            "version": settings.version,
+        }
 
-@router.get("/packages")
-async def packages() -> dict[str, object]:
-    tools = assay_tool_registry(include_runtime_status=True)
-    return {"tools": tools, "by_category": tools_by_category(tools)}
+    @router.get("/health/ready")
+    def ready() -> JSONResponse:
+        dependencies: list[dict[str, object]] = []
+        for dependency_id, check in readiness_checks.items():
+            try:
+                dependency_ready, detail = check()
+            except Exception as exc:  # pragma: no cover - defensive runtime truth
+                dependency_ready = False
+                detail = f"check failed: {type(exc).__name__}"
+            dependencies.append(
+                {
+                    "id": dependency_id,
+                    "ready": dependency_ready,
+                    "detail": detail,
+                }
+            )
 
+        is_ready = all(item["ready"] is True for item in dependencies)
+        body = {
+            "status": "ready" if is_ready else "not_ready",
+            "service": settings.service_name,
+            "version": settings.version,
+            "dependencies": dependencies,
+        }
+        return JSONResponse(content=body, status_code=200 if is_ready else 503)
 
-@router.get("/api/system/stats-tools")
-async def legacy_stats_tools_status() -> dict[str, object]:
-    return describe_stats_tools()
+    return router

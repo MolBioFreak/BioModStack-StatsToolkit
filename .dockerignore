@@ -1,0 +1,12 @@
+.git
+.hermes
+.pytest_cache
+.ruff_cache
+.venv
+uv.lock
+**/__pycache__
+**/*.py[cod]
+ui/node_modules
+ui/dist
+ui/*.tsbuildinfo
+tests

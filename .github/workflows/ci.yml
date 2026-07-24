@@ -6,19 +6,55 @@ on:
 
 jobs:
   api:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv run python -m pytest tests/api -q
-  ui:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
-          node-version: 20
-      - run: npm install
+          python-version: "3.12.13"
+      - run: python -m venv .venv
+      - run: .venv/bin/pip install --disable-pip-version-check --require-hashes -r requirements-dev.lock
+      - run: .venv/bin/pytest -q
+      - run: .venv/bin/ruff check .
+      - run: .venv/bin/ruff format --check .
+      - run: .venv/bin/pip-audit --strict
+      - run: docker compose -f compose.stats-toolkit.yml config --quiet
+      - run: docker build -f docker/stats-toolkit-api.Dockerfile -t bms-stats-toolkit-api:test .
+      - name: Generate and verify API SPDX SBOM
+        run: |
+          mkdir -p sbom
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/sbom:/sbom" \
+            aquasec/trivy@sha256:cffe3f5161a47a6823fbd23d985795b3ed72a4c806da4c4df16266c02accdd6f \
+            image --format spdx-json --output /sbom/api.spdx.json bms-stats-toolkit-api:test
+          image_id="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:test)"
+          .venv/bin/python scripts/check_image_sbom.py --sbom sbom/api.spdx.json \
+            --image-id "$image_id" --binding sbom/api.binding.json --mode write
+          .venv/bin/python scripts/check_image_sbom.py --sbom sbom/api.spdx.json \
+            --image-id "$image_id" --binding sbom/api.binding.json --mode verify
+  ui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "20.19.5"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      - run: npm test
         working-directory: ui
       - run: npm run build
         working-directory: ui
+      - run: docker build -f docker/stats-toolkit-web.Dockerfile -t bms-stats-toolkit-web:test .
+      - name: Generate and verify web SPDX SBOM
+        run: |
+          mkdir -p sbom
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/sbom:/sbom" \
+            aquasec/trivy@sha256:cffe3f5161a47a6823fbd23d985795b3ed72a4c806da4c4df16266c02accdd6f \
+            image --format spdx-json --output /sbom/web.spdx.json bms-stats-toolkit-web:test
+          image_id="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-web:test)"
+          python3 scripts/check_image_sbom.py --sbom sbom/web.spdx.json \
+            --image-id "$image_id" --binding sbom/web.binding.json --mode write
+          python3 scripts/check_image_sbom.py --sbom sbom/web.spdx.json \
+            --image-id "$image_id" --binding sbom/web.binding.json --mode verify

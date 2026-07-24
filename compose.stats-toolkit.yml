@@ -7,16 +7,21 @@ services:
     container_name: biomodstack-stats-toolkit-api
     restart: unless-stopped
     network_mode: host
-    environment:
-      BMS_ANALYTICAL_DATABASE_URL: ${BMS_ANALYTICAL_DATABASE_URL:-postgresql+asyncpg://bms_assay:${BMS_ANALYTICAL_DB_PASSWORD:-bms_assay_dev}@127.0.0.1:${BMS_ANALYTICAL_DB_PORT:-55432}/bms_analytical_data}
-      BMS_STATS_TOOLKIT_ENTRY_URL: ${BMS_STATS_TOOLKIT_ENTRY_URL:-http://127.0.0.1:18180/bms-stats-toolkit/}
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     command: ["uvicorn", "bms_stats_toolkit.app:app", "--host", "127.0.0.1", "--port", "18181"]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18181/health', timeout=5).read()"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18181/health/ready', timeout=5).read()"]
       interval: 30s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 5s
 
   bms-stats-toolkit-web:
     build:
@@ -26,8 +31,20 @@ services:
     container_name: biomodstack-stats-toolkit-web
     restart: unless-stopped
     network_mode: host
-    environment:
-      BMS_STATS_TOOLKIT_WEB_PORT: ${BMS_STATS_TOOLKIT_WEB_PORT:-18180}
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:18180/stats/"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     depends_on:
       bms-stats-toolkit-api:
         condition: service_healthy

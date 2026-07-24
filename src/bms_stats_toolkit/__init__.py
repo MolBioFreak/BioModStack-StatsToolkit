@@ -1,3 +1,3 @@
-"""BioModStack Stats Toolkit add-on."""
+"""BioModStack Stats Toolkit package."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
