@@ -54,9 +54,9 @@ function App() {
     setLoading(true)
     try {
       const [live, ready, registry] = await Promise.all([
-        getJson<Health>('/health/live'),
-        getJson<Health>('/health/ready'),
-        getJson<CapabilityRegistry>('/api/v1/capabilities'),
+        getJson<Health>('health/live'),
+        getJson<Health>('health/ready'),
+        getJson<CapabilityRegistry>('api/v1/capabilities'),
       ])
       setState({ live, ready, registry })
       setError(null)

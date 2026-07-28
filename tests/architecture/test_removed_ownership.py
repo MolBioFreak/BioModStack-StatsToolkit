@@ -508,6 +508,9 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     assert "window.location" not in main
     assert "fetch(`${apiOrigin}${path}`" not in main
     assert "fetch(path," in main
+    assert "getJson<Health>('health/live')" in main
+    assert "getJson<Health>('health/ready')" in main
+    assert "getJson<CapabilityRegistry>('api/v1/capabilities')" in main
     assert "'/health': 'http://127.0.0.1:18181'" in vite
     assert "'/api': 'http://127.0.0.1:18181'" in vite
     for path in (
@@ -518,9 +521,15 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     ):
         assert f"location = {path} {{" in nginx
     assert "location ^~ /api/v1/tools/ {" in nginx
+    for path in (
+        "/stats/health/live",
+        "/stats/health/ready",
+        "/stats/api/v1/capabilities",
+    ):
+        assert f"location = {path} {{" in nginx
     assert "location /health/" not in nginx
     assert "location /api/" not in nginx
-    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 5
+    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 8
 
 
 def _compose_service_block(compose: str, service: str) -> str:
