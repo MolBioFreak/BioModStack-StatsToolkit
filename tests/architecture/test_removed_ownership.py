@@ -401,6 +401,9 @@ def test_required_product_name_is_consistent_across_published_surfaces() -> None
         encoding="utf-8"
     )
     assert required in (ROOT / "ui/index.html").read_text(encoding="utf-8")
+    index_html = (ROOT / "ui/index.html").read_text(encoding="utf-8")
+    assert 'rel="icon"' in index_html
+    assert "data:image/svg+xml" in index_html
     assert f"<h1>{required}</h1>" in (ROOT / "ui/src/main.tsx").read_text(
         encoding="utf-8"
     )
