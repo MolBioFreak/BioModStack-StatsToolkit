@@ -339,7 +339,7 @@ function App() {
                     <pre>{formatJson(toolResult)}</pre>
                   ) : (
                     <p className="empty-result">
-                      Validated results, tool identity, warnings, and provenance will appear here.
+                      Validated result and tool identity will appear here.
                     </p>
                   )}
                 </div>
