@@ -60,6 +60,8 @@ npm ci
 npm run dev
 ```
 
+The browser workbench discovers the executable tool catalog, per-tool request schemas, examples, and execution URLs at runtime. A user can select any allowlisted tool, edit the example JSON, run the analysis, inspect the structured result, and view the exact request schema. Validation and scientific errors are displayed from the API's structured `detail`; the browser performs no duplicate statistical computation.
+
 The browser uses relative, same-origin URLs. The Vite development server and production web container proxy `/health/*` and `/api/*` to the API; no cross-origin browser API override is supported.
 
 ## Validation

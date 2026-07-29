@@ -9,5 +9,5 @@
     "noEmit": false,
     "types": []
   },
-  "include": ["src/platformState.ts"]
+  "include": ["src/platformState.ts", "src/toolExecution.ts"]
 }
