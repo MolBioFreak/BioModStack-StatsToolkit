@@ -115,6 +115,14 @@ ALLOWED_LOCALHOST_NETWORK_LINE = (
     'test: ["CMD", "python", "-c", "import urllib.request; '
     "urllib.request.urlopen('http://127.0.0.1:18181/health/ready', timeout=5).read()\"]",
 )
+ALLOWED_STANDARD_CACHE_LINE = (
+    "docker/stats-toolkit-web.nginx.conf",
+    _joined('add_header Cache-Control "no-', "sto", 're" always;'),
+)
+ALLOWED_ACTIVE_LINES = {
+    ALLOWED_LOCALHOST_NETWORK_LINE,
+    ALLOWED_STANDARD_CACHE_LINE,
+}
 
 
 def _is_utf8_text(path: Path) -> bool:
@@ -181,10 +189,7 @@ def test_active_platform_has_no_removed_domain_or_database_ownership() -> None:
             for match in pattern.finditer(text):
                 line_number = text.count("\n", 0, match.start()) + 1
                 line = lines[line_number - 1] if lines else ""
-                if (
-                    relative.as_posix(),
-                    line.strip(),
-                ) != ALLOWED_LOCALHOST_NETWORK_LINE:
+                if (relative.as_posix(), line.strip()) not in ALLOWED_ACTIVE_LINES:
                     hits.append(f"{relative}:{line_number}: {line.strip()}")
 
     assert not hits, (
@@ -375,6 +380,9 @@ def test_product_route_is_literal_stats_across_manifest_and_web_runtime() -> Non
     assert nginx.count("return 405;") == 2
     assert "location = /stats {" in nginx
     assert "location /stats/ {" in nginx
+    assert "etag off;" in nginx
+    assert "if_modified_since off;" in nginx
+    assert ALLOWED_STANDARD_CACHE_LINE[1] in nginx
     assert "try_files $uri $uri/ /stats/index.html;" in nginx
     assert "/usr/share/nginx/html/stats" in dockerfile
     assert "http://127.0.0.1:18180/stats/" in readme
