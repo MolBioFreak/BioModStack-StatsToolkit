@@ -316,6 +316,7 @@ function App() {
           </p>
         </div>
         <div className="runtime-summary">
+          <a className="bms-return-link" href="/"><span aria-hidden="true">←</span> Back to BioModStack</a>
           <span className={`status-pill ${isReady ? 'ok' : 'waiting'}`}>{isReady ? 'Ready' : loading ? 'Checking' : 'Not ready'}</span>
           <button className="secondary-button" type="button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh'}</button>
         </div>
