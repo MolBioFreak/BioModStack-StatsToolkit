@@ -150,7 +150,14 @@ h1 { margin: 0.18rem 0 0; font-size: clamp(2.3rem, 5vw, 4.4rem); letter-spacing:
 .distribution-box .median { stroke: #dcefe7; stroke-width: 2.2; }
 .distribution-dot { fill: #65e2b4; stroke: #07110d; stroke-width: 1.2; }
 .mean-marker line { stroke: #f6c85f; stroke-width: 2; }.mean-marker text { fill: #f0cc79; font-size: 10px; }
-.estimate-bar { opacity: 0.85; }.bar-label { fill: #c0d6cd !important; }
+.estimate-bar { opacity: 0.85; }
+.mean-contrast line, .mean-contrast path { stroke: #ffdf7e; stroke-width: 2.5; }
+.mean-contrast text { fill: #ffdf7e; font-weight: 800; }
+.estimate-point line { stroke: #6f9385; stroke-width: 1.5; }
+.estimate-point circle { stroke: #07110d; stroke-width: 2; }
+.estimate-point text { fill: #dcefe7; font-weight: 700; }
+.uncertainty-note { fill: #f0c67a; font-size: 10px; }
+.bar-label { fill: #c0d6cd !important; }
 .pair-line { stroke: #4d7164; stroke-width: 1.4; opacity: 0.75; }
 .spec-window { fill: rgba(54, 211, 153, 0.13); stroke: #3e8f72; }
 .strip-marker line { stroke: #afc7bd; stroke-width: 1.5; }.strip-marker.target line { stroke: #f6c85f; }.strip-marker.mean line { stroke: #65e2b4; stroke-width: 3; }

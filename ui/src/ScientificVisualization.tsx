@@ -205,25 +205,27 @@ function DistributionPanel({ panel }: { panel: VisualizationPanel }) {
 }
 
 function ComparisonPanel({ panel }: { panel: VisualizationPanel }) {
-  const bars = asArray(panel.bars).map(asObject).filter((bar) => numeric(bar.value) !== null)
-  const values = bars.map((bar) => numeric(bar.value) as number)
+  const estimates = asArray(panel.bars).map(asObject).filter((item) => numeric(item.value) !== null)
+  const values = estimates.map((item) => numeric(item.value) as number)
   const reference = numeric(panel.reference)
   if (reference !== null) values.push(reference)
-  const [minimum, maximum] = extent(values)
-  const zero = Math.min(0, minimum)
-  const top = Math.max(0, maximum)
-  const y = (value: number) => scale(value, [zero, top], [HEIGHT - MARGIN.bottom, MARGIN.top])
-  const width = (WIDTH - MARGIN.left - MARGIN.right) / Math.max(bars.length, 1)
-  return <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Estimate comparison">
-    <line className="axis-line" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(0)} y2={y(0)} />
-    {reference !== null ? <g className="reference-line"><line x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(reference)} y2={y(reference)} /><text x={WIDTH - MARGIN.right} y={y(reference) - 6} textAnchor="end">Reference {labelNumber(reference)}</text></g> : null}
-    {bars.map((bar, index) => {
-      const value = numeric(bar.value) as number
-      const barX = MARGIN.left + index * width + width * 0.2
-      const barWidth = width * 0.6
-      const barTop = Math.min(y(value), y(0))
-      return <g key={String(bar.label)}><rect className="estimate-bar" style={{ fill: COLORS[index % COLORS.length] }} x={barX} y={barTop} width={barWidth} height={Math.abs(y(value) - y(0))} rx="6" /><text x={barX + barWidth / 2} y={barTop - 8} textAnchor="middle">{labelNumber(value)}</text><text className="bar-label" x={barX + barWidth / 2} y={HEIGHT - 16} textAnchor="middle">{String(bar.label)}</text></g>
+  const domain = extent(values, 0.22)
+  const x = (value: number) => scale(value, domain, [MARGIN.left, WIDTH - MARGIN.right])
+  const centerY = HEIGHT / 2
+  const difference = estimates.length >= 2 ? (numeric(estimates[1].value) as number) - (numeric(estimates[0].value) as number) : null
+  return <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Mean contrast on a shared measurement scale">
+    <line className="distribution-track" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={centerY} y2={centerY} />
+    <text className="axis-tick" x={MARGIN.left} y={HEIGHT - 32}>{labelNumber(domain[0])}</text>
+    <text className="axis-tick" x={WIDTH - MARGIN.right} y={HEIGHT - 32} textAnchor="end">{labelNumber(domain[1])}</text>
+    <text className="axis-label" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - 10} textAnchor="middle">{String(panel.yLabel ?? 'Estimated mean on measurement scale')}</text>
+    {reference !== null ? <g className="reference-line"><line x1={x(reference)} x2={x(reference)} y1={MARGIN.top} y2={HEIGHT - MARGIN.bottom} /><text x={x(reference)} y={MARGIN.top - 7} textAnchor="middle">Reference {labelNumber(reference)}</text></g> : null}
+    {estimates.length >= 2 ? <g className="mean-contrast"><line x1={x(numeric(estimates[0].value) as number)} x2={x(numeric(estimates[1].value) as number)} y1={centerY} y2={centerY} /><path d={`M ${x(numeric(estimates[0].value) as number)} ${centerY - 7} v 14 M ${x(numeric(estimates[1].value) as number)} ${centerY - 7} v 14`} /><text x={(x(numeric(estimates[0].value) as number) + x(numeric(estimates[1].value) as number)) / 2} y={centerY - 22} textAnchor="middle">Δ = {difference === null ? '—' : labelNumber(difference)}</text></g> : null}
+    {estimates.map((item, index) => {
+      const value = numeric(item.value) as number
+      const itemY = centerY + (index % 2 === 0 ? -1 : 1) * 35
+      return <g className="estimate-point" key={String(item.label)}><line x1={x(value)} x2={x(value)} y1={centerY} y2={itemY} /><circle style={{ fill: COLORS[index % COLORS.length] }} cx={x(value)} cy={centerY} r="9" /><text x={x(value)} y={itemY + (index % 2 === 0 ? -4 : 13)} textAnchor="middle">{String(item.label)} {labelNumber(value)}</text></g>
     })}
+    <text className="uncertainty-note" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - MARGIN.bottom + 18} textAnchor="middle">Point estimates only — confidence intervals are not returned by this API.</text>
   </svg>
 }
 
