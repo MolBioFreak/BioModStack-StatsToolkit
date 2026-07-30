@@ -31,9 +31,8 @@ test('application layout compacts the oversized standalone hero without route sn
   assert.match(cssSource, /\.shell\.compact h1/)
 })
 
-test('standalone toolkit keeps a visible path back to the BioModStack plane', () => {
-  assert.match(mainSource, /<a className="bms-return-link" href="\/">/)
-  assert.match(mainSource, /Back to BioModStack/)
-  assert.doesNotMatch(mainSource, /target="_blank"/)
-  assert.match(cssSource, /\.bms-return-link/)
+test('standalone toolkit does not invent a second BioModStack navigation system', () => {
+  assert.doesNotMatch(mainSource, /Back to BioModStack/)
+  assert.doesNotMatch(mainSource, /bms-return-link/)
+  assert.doesNotMatch(cssSource, /\.bms-return-link/)
 })

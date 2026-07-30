@@ -34,9 +34,6 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 h1 { margin: 0.18rem 0 0; font-size: clamp(2.3rem, 5vw, 4.4rem); letter-spacing: -0.055em; }
 .subtitle { max-width: 760px; margin: 0.6rem 0 0; color: #a6bdb4; font-size: 1.02rem; line-height: 1.55; }
 .runtime-summary { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0.65rem; }
-.bms-return-link { display: inline-flex; align-items: center; gap: 0.45rem; min-height: 2.65rem; padding: 0.62rem 0.9rem; color: #dff8ee; font-weight: 760; text-decoration: none; border: 1px solid #3b6c5b; border-radius: 0.72rem; background: rgba(23, 53, 43, 0.82); }
-.bms-return-link:hover { color: #ffffff; border-color: #65e2b4; background: rgba(36, 82, 67, 0.95); }
-.bms-return-link:focus-visible { outline: 3px solid rgba(101, 226, 180, 0.42); outline-offset: 2px; }
 .status-pill { border-radius: 999px; padding: 0.45rem 0.8rem; font-size: 0.84rem; font-weight: 760; }
 .status-pill.ok { color: #75e8bc; background: rgba(60, 211, 153, 0.13); }
 .status-pill.waiting { color: #ffd287; background: rgba(245, 174, 65, 0.12); }
