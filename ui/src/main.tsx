@@ -94,10 +94,10 @@ function App() {
     setLoading(true)
     try {
       const [live, ready, registry, catalog] = await Promise.all([
-        getJson<Health>('/health/live'),
-        getJson<Health>('/health/ready'),
-        getJson<CapabilityRegistry>('/api/v1/capabilities'),
-        getJson<ToolCatalog>('/api/v1/tools'),
+        getJson<Health>('health/live'),
+        getJson<Health>('health/ready'),
+        getJson<CapabilityRegistry>('api/v1/capabilities'),
+        getJson<ToolCatalog>('api/v1/tools'),
       ])
       setState({ live, ready, registry, catalog })
       setSelectedToolId((current) =>
