@@ -60,9 +60,11 @@ npm ci
 npm run dev
 ```
 
-The browser workbench discovers the executable tool catalog, per-tool request schemas, examples, and execution URLs at runtime. A user can select any allowlisted tool, edit the example JSON, run the analysis, inspect the structured result, and view the exact request schema. Validation and scientific errors are displayed from the API's structured `detail`; the browser performs no duplicate statistical computation.
+The browser workbench discovers the executable tool catalog, per-tool request schemas, examples, and execution URLs at runtime. Each of the nine tools opens as a guided workflow with labeled numeric controls and paste-ready measurement fields. CSV/TSV import is available for inference, regression, quality, and response-surface data; the imported values are converted into the same validated JSON request used by programmatic clients.
 
-The browser uses relative, same-origin URLs. The Vite development server and production web container proxy `/health/*` and `/api/*` to the API; no cross-origin browser API override is supported.
+Completed analyses render tool-specific scientific views rather than a generic response card: sample distributions and paired changes, regression fit and residual diagnostics, individuals/control and capability views, DOE run matrices and factor space, and two-factor response-surface maps with fit, residual, and coefficient diagnostics. Users can download the plotted analysis table as CSV plus the exact request and result as JSON. Advanced JSON and the exact request schema remain available as explicit disclosure panels. Validation and scientific errors are displayed from the API's structured `detail`; the browser invokes the registered API kernels and does not implement a second set of statistical algorithms.
+
+The browser uses document-relative, same-origin URLs so the same bundle works at `/stats/` locally and through a namespaced Tailnet mount. The Vite development server and production web container expose only the exact health, capability, and tool routes needed by the workbench; no cross-origin browser API override or broad API proxy is supported.
 
 ## Validation
 

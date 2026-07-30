@@ -1,39 +1,35 @@
-import { StrictMode, useCallback, useEffect, useRef, useState } from 'react'
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
+import {
+  buildAnalysisCsv,
+  buildVisualization,
+  type JsonObject,
+} from './analysisWorkbench'
+import { GuidedToolForm } from './GuidedToolForm'
 import { nextPlatformStateAfterFailure } from './platformState'
+import { ScientificVisualization } from './ScientificVisualization'
 import {
   createLatestRequestGuard,
   executeTool,
   formatJson,
+  parseToolInput,
   toolApiUrl,
 } from './toolExecution'
 
-type Dependency = {
-  id: string
-  ready: boolean
-  detail: string
-}
-
+type Dependency = { id: string; ready: boolean; detail: string }
 type Health = {
   status: 'alive' | 'ready' | 'not_ready'
   service: string
   version: string
   dependencies?: Dependency[]
 }
-
-type Capability = {
-  id: string
-  version: string
-  summary: string
-}
-
+type Capability = { id: string; version: string; summary: string }
 type CapabilityRegistry = {
   api_version: string
   registry_version: string
   capabilities: Capability[]
 }
-
 type ToolSummary = {
   id: string
   kind: 'tool'
@@ -42,21 +38,14 @@ type ToolSummary = {
   contract_url: string
   execute_url: string
 }
-
-type ToolCatalog = {
-  api_version: string
-  registry_version: string
-  tools: ToolSummary[]
-}
-
+type ToolCatalog = { api_version: string; registry_version: string; tools: ToolSummary[] }
 type ToolDetail = {
   api_version: string
   tool: ToolSummary
   request_schema: Record<string, unknown>
-  example_request: Record<string, unknown>
+  example_request: JsonObject
   execute_url: string
 }
-
 type PlatformState = {
   live: Health
   ready: Health
@@ -64,10 +53,58 @@ type PlatformState = {
   catalog: ToolCatalog
 }
 
+const TOOL_PRESENTATION: Record<string, { label: string; family: string; short: string }> = {
+  'doe.generate_design': {
+    label: 'Generate experimental design',
+    family: 'Design of experiments',
+    short: 'Create factorial, response-surface, or screening run matrices.',
+  },
+  'doe.fit_quadratic_response_surface': {
+    label: 'Fit response surface',
+    family: 'Design of experiments',
+    short: 'Model a measured response over a coded-factor design.',
+  },
+  'inference.one_sample_t': {
+    label: 'One-sample comparison',
+    family: 'Statistical inference',
+    short: 'Compare one sample mean with a reference value.',
+  },
+  'inference.paired_t': {
+    label: 'Paired comparison',
+    family: 'Statistical inference',
+    short: 'Compare matched before/after or paired measurements.',
+  },
+  'inference.welch_t': {
+    label: 'Independent-group comparison',
+    family: 'Statistical inference',
+    short: 'Compare two independent groups without assuming equal variance.',
+  },
+  'models.simple_ols': {
+    label: 'Linear regression',
+    family: 'Regression',
+    short: 'Fit and diagnose a simple X-to-Y linear model.',
+  },
+  'quality.individuals_limits': {
+    label: 'Individuals control chart',
+    family: 'Quality engineering',
+    short: 'Visualize ordered measurements against statistical control limits.',
+  },
+  'quality.individuals_capability': {
+    label: 'Individuals capability',
+    family: 'Quality engineering',
+    short: 'Estimate within/overall capability from individual observations.',
+  },
+  'quality.process_capability': {
+    label: 'Subgroup process capability',
+    family: 'Quality engineering',
+    short: 'Estimate Cp/Cpk and Pp/Ppk from consecutive subgroups.',
+  },
+}
+
+const FAMILY_ORDER = ['Statistical inference', 'Regression', 'Quality engineering', 'Design of experiments']
+
 async function getJson<T>(path: string): Promise<T> {
-  const response = await fetch(path, {
-    headers: { Accept: 'application/json' },
-  })
+  const response = await fetch(path, { headers: { Accept: 'application/json' } })
   const body = (await response.json()) as T
   if (!response.ok && response.status !== 503) {
     throw new Error(`Request failed with status ${response.status}`)
@@ -75,13 +112,36 @@ async function getJson<T>(path: string): Promise<T> {
   return body
 }
 
+function downloadJson(filename: string, value: unknown) {
+  const blob = new Blob([`${formatJson(value)}\n`], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.click()
+  URL.revokeObjectURL(url)
+}
+
+function downloadCsv(filename: string, value: string) {
+  const blob = new Blob([value], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.click()
+  URL.revokeObjectURL(url)
+}
+
 function App() {
   const [state, setState] = useState<PlatformState | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [platformError, setPlatformError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [selectedToolId, setSelectedToolId] = useState<string | null>(null)
   const [toolDetail, setToolDetail] = useState<ToolDetail | null>(null)
-  const [toolInput, setToolInput] = useState('')
+  const [toolRequest, setToolRequest] = useState<JsonObject | null>(null)
+  const [advancedInput, setAdvancedInput] = useState('')
+  const [formRevision, setFormRevision] = useState(0)
+  const [executedRequest, setExecutedRequest] = useState<JsonObject | null>(null)
   const [toolResult, setToolResult] = useState<unknown>(null)
   const [toolError, setToolError] = useState<string | null>(null)
   const [loadingTool, setLoadingTool] = useState(false)
@@ -103,22 +163,20 @@ function App() {
       setSelectedToolId((current) =>
         current && catalog.tools.some((tool) => tool.id === current)
           ? current
-          : (catalog.tools[0]?.id ?? null),
+          : (catalog.tools.find((tool) => tool.id === 'inference.one_sample_t')?.id ?? catalog.tools[0]?.id ?? null),
       )
-      setError(null)
+      setPlatformError(null)
     } catch (requestError) {
       setState((previousState) => nextPlatformStateAfterFailure(previousState))
       setSelectedToolId(null)
       setToolDetail(null)
-      setError(requestError instanceof Error ? requestError.message : 'Unable to reach platform')
+      setPlatformError(requestError instanceof Error ? requestError.message : 'Unable to reach platform')
     } finally {
       setLoading(false)
     }
   }, [executionGuard])
 
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
+  useEffect(() => { void refresh() }, [refresh])
 
   useEffect(() => {
     if (!selectedToolId || !state) {
@@ -126,18 +184,15 @@ function App() {
       return
     }
     const selectedTool = state.catalog.tools.find((tool) => tool.id === selectedToolId)
-    if (!selectedTool) {
-      setToolDetail(null)
-      return
-    }
+    if (!selectedTool) return
     let active = true
     executionGuard.invalidate()
     setExecuting(false)
     setLoadingTool(true)
     setToolError(null)
     setToolResult(null)
-    void Promise.resolve()
-      .then(() => getJson<ToolDetail>(toolApiUrl(selectedTool.id, selectedTool.contract_url, 'contract')))
+    setExecutedRequest(null)
+    void getJson<ToolDetail>(toolApiUrl(selectedTool.id, selectedTool.contract_url, 'contract'))
       .then((detail) => {
         if (!active) return
         if (detail.tool.id !== selectedTool.id) {
@@ -145,37 +200,85 @@ function App() {
         }
         toolApiUrl(selectedTool.id, detail.execute_url, 'execute')
         setToolDetail(detail)
-        setToolInput(formatJson(detail.example_request))
+        setToolRequest(detail.example_request)
+        setAdvancedInput(formatJson(detail.example_request))
+        setFormRevision((revision) => revision + 1)
       })
       .catch((requestError: unknown) => {
         if (!active) return
         setToolDetail(null)
-        setToolError(
-          requestError instanceof Error ? requestError.message : 'Unable to load tool contract',
-        )
+        setToolError(requestError instanceof Error ? requestError.message : 'Unable to load tool contract')
       })
-      .finally(() => {
-        if (active) setLoadingTool(false)
-      })
-    return () => {
-      active = false
-    }
+      .finally(() => { if (active) setLoadingTool(false) })
+    return () => { active = false }
   }, [executionGuard, selectedToolId, state])
 
-  const runSelectedTool = useCallback(async () => {
+  const groupedTools = useMemo(() => {
+    const groups = new Map<string, ToolSummary[]>()
+    for (const family of FAMILY_ORDER) groups.set(family, [])
+    for (const tool of state?.catalog.tools ?? []) {
+      const family = TOOL_PRESENTATION[tool.id]?.family ?? 'Other'
+      groups.set(family, [...(groups.get(family) ?? []), tool])
+    }
+    return [...groups.entries()].filter(([, tools]) => tools.length > 0)
+  }, [state])
+
+  const selectTool = (toolId: string) => {
+    executionGuard.invalidate()
+    setExecuting(false)
+    setSelectedToolId(toolId)
+  }
+
+  const updateRequest = (request: JsonObject) => {
+    setToolRequest(request)
+    setAdvancedInput(formatJson(request))
+    setToolResult(null)
+    setExecutedRequest(null)
+    setToolError(null)
+  }
+
+  const applyAdvancedJson = () => {
+    try {
+      const request = parseToolInput(advancedInput)
+      setToolRequest(request)
+      setFormRevision((revision) => revision + 1)
+      setToolResult(null)
+      setExecutedRequest(null)
+      setToolError(null)
+    } catch (requestError) {
+      setToolError(requestError instanceof Error ? requestError.message : 'Invalid JSON request')
+    }
+  }
+
+  const resetExample = () => {
     if (!toolDetail) return
+    setToolRequest(toolDetail.example_request)
+    setAdvancedInput(formatJson(toolDetail.example_request))
+    setFormRevision((revision) => revision + 1)
+    setToolResult(null)
+    setExecutedRequest(null)
+    setToolError(null)
+  }
+
+  const runSelectedTool = useCallback(async () => {
+    if (!toolDetail || !toolRequest) return
+    const requestSnapshot = structuredClone(toolRequest)
     const isCurrentRequest = executionGuard.begin()
     setExecuting(true)
     setToolError(null)
     setToolResult(null)
+    setExecutedRequest(null)
     try {
       const result = await executeTool(
         toolDetail.tool.id,
         toolDetail.execute_url,
-        toolInput,
+        formatJson(requestSnapshot),
         (url, init) => fetch(url, init),
       )
-      if (isCurrentRequest()) setToolResult(result)
+      if (isCurrentRequest()) {
+        setToolResult(result)
+        setExecutedRequest(requestSnapshot)
+      }
     } catch (requestError) {
       if (isCurrentRequest()) {
         setToolError(requestError instanceof Error ? requestError.message : 'Execution failed')
@@ -183,202 +286,133 @@ function App() {
     } finally {
       if (isCurrentRequest()) setExecuting(false)
     }
-  }, [executionGuard, toolDetail, toolInput])
+  }, [executionGuard, toolDetail, toolRequest])
 
   const isReady = state?.ready.status === 'ready'
-  const requiredFields = Array.isArray(toolDetail?.request_schema.required)
-    ? toolDetail.request_schema.required.join(', ')
-    : 'none'
+  const presentation = selectedToolId ? TOOL_PRESENTATION[selectedToolId] : null
+  const visualization = toolResult && executedRequest && selectedToolId
+    ? buildVisualization(selectedToolId, executedRequest, toolResult)
+    : null
 
   return (
     <main className="shell">
       <header className="hero">
         <div>
-          <p className="eyebrow">BioModStack</p>
           <h1>BioModStack Stats Toolkit</h1>
           <p className="subtitle">
-            Discover, configure, and execute deterministic statistical tools through the versioned
-            API contract.
+            Guided statistical analysis for real measurements, with purpose-built scientific charts and an exact versioned API underneath.
           </p>
         </div>
-        <button type="button" onClick={() => void refresh()} disabled={loading}>
-          {loading ? 'Checking…' : 'Refresh platform'}
-        </button>
+        <div className="runtime-summary">
+          <span className={`status-pill ${isReady ? 'ok' : 'waiting'}`}>{isReady ? 'Ready' : loading ? 'Checking' : 'Not ready'}</span>
+          <button className="secondary-button" type="button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh'}</button>
+        </div>
       </header>
 
-      {error ? <p className="alert">Platform unavailable: {error}</p> : null}
+      {platformError ? <p className="alert">Platform unavailable: {platformError}</p> : null}
 
-      <section aria-labelledby="status-heading">
-        <div className="section-heading">
-          <h2 id="status-heading">Runtime status</h2>
-          <span className={`status-pill ${isReady ? 'ok' : 'waiting'}`}>
-            {isReady ? 'Ready' : loading ? 'Checking' : 'Not ready'}
-          </span>
-        </div>
-        <div className="status-grid">
-          <article className="card">
-            <p className="card-label">Process</p>
-            <strong>{state?.live.status ?? 'unknown'}</strong>
-            <span>Version {state?.live.version ?? '—'}</span>
-          </article>
-          <article className="card">
-            <p className="card-label">Executable tools</p>
-            <strong>{state?.catalog.tools.length ?? 0}</strong>
-            <span>Static allowlist exposed through JSON HTTP</span>
-          </article>
-          <article className="card">
-            <p className="card-label">API contract</p>
-            <strong>{state?.catalog.api_version ?? '—'}</strong>
-            <span>Registry {state?.catalog.registry_version ?? '—'}</span>
-          </article>
-        </div>
-      </section>
-
-      <section aria-labelledby="workbench-heading">
-        <div className="section-heading">
-          <div>
-            <h2 id="workbench-heading">Analysis workbench</h2>
-            <p className="section-copy">Select a tool, edit its discovered example, and run it.</p>
+      <section className="workspace" aria-labelledby="workbench-heading">
+        <aside className="tool-sidebar">
+          <div className="sidebar-heading">
+            <p className="eyebrow">Analyses</p>
+            <h2 id="workbench-heading">Choose a workflow</h2>
+            <p>{state?.catalog.tools.length ?? 0} validated tools</p>
           </div>
-          <span>{state?.catalog.tools.length ?? 0} available</span>
-        </div>
-
-        <div className="workbench">
-          <nav className="tool-list" aria-label="Statistical tools">
-            {state?.catalog.tools.map((tool) => (
-              <button
-                className={`tool-option ${selectedToolId === tool.id ? 'active' : ''}`}
-                key={tool.id}
-                type="button"
-                aria-pressed={selectedToolId === tool.id}
-                onClick={() => {
-                  executionGuard.invalidate()
-                  setExecuting(false)
-                  setSelectedToolId(tool.id)
-                }}
-              >
-                <strong>{tool.id}</strong>
-                <span>{tool.summary}</span>
-              </button>
-            ))}
-            {!loading && state?.catalog.tools.length === 0 ? (
-              <p className="empty">No executable tools are currently registered.</p>
-            ) : null}
-          </nav>
-
-          <div className="analysis-panel">
-            {loadingTool ? <p className="empty">Loading tool contract…</p> : null}
-            {toolDetail ? (
-              <>
-                <div className="tool-heading">
-                  <div>
-                    <p className="eyebrow">Selected tool</p>
-                    <h3>{toolDetail.tool.id}</h3>
-                    <p>{toolDetail.tool.summary}</p>
-                  </div>
-                  <span className="version-chip">v{toolDetail.tool.version}</span>
-                </div>
-
-                <div className="contract-summary">
-                  <span>
-                    Required: <strong>{requiredFields}</strong>
-                  </span>
-                  <span>
-                    Additional fields:{' '}
-                    <strong>
-                      {toolDetail.request_schema.additionalProperties === false
-                        ? 'rejected'
-                        : 'allowed'}
-                    </strong>
-                  </span>
-                </div>
-
-                <label className="input-label" htmlFor="tool-input">
-                  Request JSON
-                </label>
-                <textarea
-                  id="tool-input"
-                  spellCheck={false}
-                  value={toolInput}
-                  onChange={(event) => setToolInput(event.target.value)}
-                />
-                <div className="action-row">
-                  <button
-                    type="button"
-                    onClick={() => void runSelectedTool()}
-                    disabled={executing || loadingTool || !isReady}
-                  >
-                    {executing ? 'Running…' : 'Run analysis'}
-                  </button>
-                  <button
-                    className="secondary-button"
-                    type="button"
-                    onClick={() => {
-                      setToolInput(formatJson(toolDetail.example_request))
-                      setToolError(null)
-                      setToolResult(null)
-                    }}
-                    disabled={executing}
-                  >
-                    Reset example
-                  </button>
-                </div>
-
-                {toolError ? (
-                  <p className="alert" role="alert">
-                    Analysis failed: {toolError}
-                  </p>
-                ) : null}
-
-                <div className="result-panel" aria-live="polite">
-                  <div className="result-heading">
-                    <h4>Result</h4>
-                    <span>{toolResult ? 'Completed' : 'Waiting for execution'}</span>
-                  </div>
-                  {toolResult ? (
-                    <pre>{formatJson(toolResult)}</pre>
-                  ) : (
-                    <p className="empty-result">
-                      Validated result and tool identity will appear here.
-                    </p>
-                  )}
-                </div>
-
-                <details className="schema-panel">
-                  <summary>View machine-readable request schema</summary>
-                  <pre>{formatJson(toolDetail.request_schema)}</pre>
-                </details>
-              </>
-            ) : !loadingTool ? (
-              <p className="empty">Select an available tool to load its execution contract.</p>
-            ) : null}
-          </div>
-        </div>
-      </section>
-
-      <section aria-labelledby="capabilities-heading">
-        <div className="section-heading">
-          <h2 id="capabilities-heading">Platform capabilities</h2>
-          <span>{state?.registry.capabilities.length ?? 0} registered</span>
-        </div>
-        <div className="capability-list">
-          {state?.registry.capabilities.map((capability) => (
-            <article className="capability" key={capability.id}>
-              <div>
-                <h3>{capability.id}</h3>
-                <p>{capability.summary}</p>
-              </div>
-              <span>v{capability.version}</span>
-            </article>
+          {groupedTools.map(([family, tools]) => (
+            <div className="tool-family" key={family}>
+              <h3>{family}</h3>
+              {tools.map((tool) => {
+                const item = TOOL_PRESENTATION[tool.id]
+                return <button className={`tool-option ${selectedToolId === tool.id ? 'active' : ''}`} key={tool.id} type="button" aria-pressed={selectedToolId === tool.id} onClick={() => selectTool(tool.id)}>
+                  <strong>{item?.label ?? tool.id}</strong>
+                  <span>{item?.short ?? tool.summary}</span>
+                </button>
+              })}
+            </div>
           ))}
+        </aside>
+
+        <div className="analysis-panel">
+          {loadingTool ? <p className="empty">Loading analysis contract…</p> : null}
+          {toolDetail && toolRequest ? (
+            <>
+              <div className="tool-heading">
+                <div>
+                  <p className="eyebrow">{presentation?.family ?? 'Analysis'}</p>
+                  <h3>{presentation?.label ?? toolDetail.tool.id}</h3>
+                  <p>{presentation?.short ?? toolDetail.tool.summary}</p>
+                </div>
+                <span className="version-chip">v{toolDetail.tool.version}</span>
+              </div>
+
+              <GuidedToolForm
+                key={`${toolDetail.tool.id}-${formRevision}`}
+                toolId={toolDetail.tool.id}
+                schema={toolDetail.request_schema}
+                request={toolRequest}
+                onRequestChange={updateRequest}
+                onValidationError={setToolError}
+              />
+
+              <div className="run-bar">
+                <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || Boolean(toolError)}>
+                  {executing ? 'Running analysis…' : 'Run analysis'}
+                </button>
+                <button className="secondary-button" type="button" onClick={resetExample} disabled={executing}>Reset example</button>
+                <span>{isReady ? 'Executes through the same allowlisted API used by agents.' : 'Runtime is not ready.'}</span>
+              </div>
+
+              {toolError ? <p className="alert" role="alert">Analysis unavailable: {toolError}</p> : null}
+
+              {visualization ? (
+                <>
+                  <ScientificVisualization model={visualization} />
+                  <div className="export-row">
+                    <button className="secondary-button" type="button" onClick={() => {
+                      if (executedRequest) {
+                        downloadCsv(
+                          `${toolDetail.tool.id}-analysis.csv`,
+                          buildAnalysisCsv(toolDetail.tool.id, executedRequest, toolResult),
+                        )
+                      }
+                    }}>Download analysis CSV</button>
+                    <button className="secondary-button" type="button" onClick={() => downloadJson(`${toolDetail.tool.id}-result.json`, toolResult)}>Download result JSON</button>
+                    <button className="secondary-button" type="button" onClick={() => downloadJson(`${toolDetail.tool.id}-request.json`, executedRequest)}>Download request JSON</button>
+                  </div>
+                </>
+              ) : (
+                <div className="result-empty">
+                  <div className="empty-illustration"><span /><span /><span /></div>
+                  <div><h4>Charts and diagnostics will appear here</h4><p>Configure the analysis above and run it to see a result-specific scientific view.</p></div>
+                </div>
+              )}
+
+              <details className="advanced-panel">
+                <summary>Advanced JSON request</summary>
+                <div className="advanced-content">
+                  <p>Edit the exact machine-readable request only when the guided controls are insufficient.</p>
+                  <textarea id="advanced-input" spellCheck={false} value={advancedInput} onChange={(event) => setAdvancedInput(event.target.value)} />
+                  <div className="action-row"><button className="secondary-button" type="button" onClick={applyAdvancedJson}>Apply JSON to guided setup</button></div>
+                </div>
+              </details>
+
+              {toolResult ? <details className="schema-panel"><summary>Raw execution response</summary><pre>{formatJson(toolResult)}</pre></details> : null}
+              <details className="schema-panel"><summary>Machine-readable request schema</summary><pre>{formatJson(toolDetail.request_schema)}</pre></details>
+            </>
+          ) : !loadingTool ? <p className="empty">Select an analysis to begin.</p> : null}
         </div>
       </section>
+
+      <details className="platform-details">
+        <summary>Runtime and registered capability details</summary>
+        <div className="status-grid">
+          <article className="card"><p className="card-label">Process</p><strong>{state?.live.status ?? 'unknown'}</strong><span>Version {state?.live.version ?? '—'}</span></article>
+          <article className="card"><p className="card-label">Executable tools</p><strong>{state?.catalog.tools.length ?? 0}</strong><span>Static API allowlist</span></article>
+          <article className="card"><p className="card-label">API contract</p><strong>{state?.catalog.api_version ?? '—'}</strong><span>Registry {state?.catalog.registry_version ?? '—'}</span></article>
+        </div>
+      </details>
     </main>
   )
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>)

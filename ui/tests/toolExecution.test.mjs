@@ -24,11 +24,11 @@ test('accepts only the exact same-origin URL for the selected tool', () => {
   const toolId = 'inference.one_sample_t'
   assert.equal(
     toolApiUrl(toolId, `/api/v1/tools/${toolId}`, 'contract'),
-    `/api/v1/tools/${toolId}`,
+    `api/v1/tools/${toolId}`,
   )
   assert.equal(
     toolApiUrl(toolId, `/api/v1/tools/${toolId}/execute`, 'execute'),
-    `/api/v1/tools/${toolId}/execute`,
+    `api/v1/tools/${toolId}/execute`,
   )
   for (const unsafeUrl of [
     'https://attacker.example/collect',
@@ -76,7 +76,7 @@ test('posts the parsed object to the discovered execution URL', async () => {
     result: { statistic: 1.5 },
   })
   assert.equal(calls.length, 1)
-  assert.equal(calls[0].url, '/api/v1/tools/inference.one_sample_t/execute')
+  assert.equal(calls[0].url, 'api/v1/tools/inference.one_sample_t/execute')
   assert.equal(calls[0].init.method, 'POST')
   assert.equal(calls[0].init.headers.Accept, 'application/json')
   assert.equal(calls[0].init.headers['Content-Type'], 'application/json')

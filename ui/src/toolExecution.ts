@@ -40,7 +40,7 @@ export function toolApiUrl(toolId: string, candidate: string, kind: ToolUrlKind)
   if (candidate !== expected) {
     throw new Error(`invalid ${kind === 'execute' ? 'execution' : 'contract'} URL for ${toolId}`)
   }
-  return candidate
+  return candidate.slice(1)
 }
 
 export function createLatestRequestGuard(): {
