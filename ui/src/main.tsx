@@ -147,6 +147,7 @@ function App() {
   const [loadingTool, setLoadingTool] = useState(false)
   const [executing, setExecuting] = useState(false)
   const executionGuard = useRef(createLatestRequestGuard()).current
+  const autoExecutedTool = useRef<string | null>(null)
 
   const refresh = useCallback(async () => {
     executionGuard.invalidate()
@@ -288,6 +289,17 @@ function App() {
     }
   }, [executionGuard, toolDetail, toolRequest])
 
+  useEffect(() => {
+    if (
+      !toolDetail
+      || !toolRequest
+      || state?.ready.status !== 'ready'
+      || autoExecutedTool.current === toolDetail.tool.id
+    ) return
+    autoExecutedTool.current = toolDetail.tool.id
+    void runSelectedTool()
+  }, [runSelectedTool, state?.ready.status, toolDetail, toolRequest])
+
   const isReady = state?.ready.status === 'ready'
   const presentation = selectedToolId ? TOOL_PRESENTATION[selectedToolId] : null
   const visualization = toolResult && executedRequest && selectedToolId
@@ -295,7 +307,7 @@ function App() {
     : null
 
   return (
-    <main className="shell">
+    <main className="shell compact">
       <header className="hero">
         <div>
           <h1>BioModStack Stats Toolkit</h1>
@@ -326,6 +338,7 @@ function App() {
                 return <button className={`tool-option ${selectedToolId === tool.id ? 'active' : ''}`} key={tool.id} type="button" aria-pressed={selectedToolId === tool.id} onClick={() => selectTool(tool.id)}>
                   <strong>{item?.label ?? tool.id}</strong>
                   <span>{item?.short ?? tool.summary}</span>
+                  <span className="tool-action">Open workflow <b aria-hidden="true">→</b></span>
                 </button>
               })}
             </div>
@@ -345,27 +358,19 @@ function App() {
                 <span className="version-chip">v{toolDetail.tool.version}</span>
               </div>
 
-              <GuidedToolForm
-                key={`${toolDetail.tool.id}-${formRevision}`}
-                toolId={toolDetail.tool.id}
-                schema={toolDetail.request_schema}
-                request={toolRequest}
-                onRequestChange={updateRequest}
-                onValidationError={setToolError}
-              />
-
-              <div className="run-bar">
-                <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || Boolean(toolError)}>
-                  {executing ? 'Running analysis…' : 'Run analysis'}
-                </button>
-                <button className="secondary-button" type="button" onClick={resetExample} disabled={executing}>Reset example</button>
-                <span>{isReady ? 'Executes through the same allowlisted API used by agents.' : 'Runtime is not ready.'}</span>
-              </div>
-
               {toolError ? <p className="alert" role="alert">Analysis unavailable: {toolError}</p> : null}
 
               {visualization ? (
                 <>
+                  <div className="example-result-banner">
+                    <div>
+                      <strong>Live example visualization</strong>
+                      <span>Calculated now through the real API—not a static mockup.</span>
+                    </div>
+                    <button type="button" onClick={() => document.getElementById('guided-setup')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+                      Use my data
+                    </button>
+                  </div>
                   <ScientificVisualization model={visualization} />
                   <div className="export-row">
                     <button className="secondary-button" type="button" onClick={() => {
@@ -383,9 +388,33 @@ function App() {
               ) : (
                 <div className="result-empty">
                   <div className="empty-illustration"><span /><span /><span /></div>
-                  <div><h4>Charts and diagnostics will appear here</h4><p>Configure the analysis above and run it to see a result-specific scientific view.</p></div>
+                  <div><h4>{executing ? 'Building the live example visualization…' : 'Visualization unavailable'}</h4><p>{executing ? 'The selected workflow runs automatically with validated example data.' : 'Check the runtime status or configure your own data below.'}</p></div>
                 </div>
               )}
+
+              <section id="guided-setup" className="guided-setup-section" aria-label="Configure analysis with your data">
+                <div className="custom-data-heading">
+                  <p className="eyebrow">Your data</p>
+                  <h4>Configure and rerun this analysis</h4>
+                  <p>Replace the example values, paste measurements, or import CSV/TSV data.</p>
+                </div>
+                <GuidedToolForm
+                  key={`${toolDetail.tool.id}-${formRevision}`}
+                  toolId={toolDetail.tool.id}
+                  schema={toolDetail.request_schema}
+                  request={toolRequest}
+                  onRequestChange={updateRequest}
+                  onValidationError={setToolError}
+                />
+
+                <div className="run-bar">
+                  <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || Boolean(toolError)}>
+                    {executing ? 'Running analysis…' : 'Run with my data'}
+                  </button>
+                  <button className="secondary-button" type="button" onClick={resetExample} disabled={executing}>Restore example values</button>
+                  <span>{isReady ? 'Executes through the same allowlisted API used by agents.' : 'Runtime is not ready.'}</span>
+                </div>
+              </section>
 
               <details className="advanced-panel">
                 <summary>Advanced JSON request</summary>
