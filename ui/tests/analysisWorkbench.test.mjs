@@ -5,10 +5,45 @@ import {
   buildAnalysisCsv,
   buildGuidedFields,
   buildVisualization,
+  initialRequestForTool,
   parseNumericSeries,
   requestFromDelimitedText,
   updateGuidedRequest,
 } from '../node_modules/.tmp/status-tests/analysisWorkbench.js'
+
+test('initial requests contain no seeded measurements or fabricated results', () => {
+  const examples = {
+    'inference.one_sample_t': { values: [9, 12, 11, 10], population_mean: 10, alpha: 0.05 },
+    'inference.paired_t': { before: [10, 11], after: [9, 10], alpha: 0.05 },
+    'inference.welch_t': { group1: [1, 2], group2: [3, 4], alpha: 0.05 },
+    'models.simple_ols': { x_values: [1, 2], y_values: [3, 5] },
+    'quality.individuals_limits': { values: [10, 11, 9] },
+    'quality.individuals_capability': { values: [10, 11], lower_specification: 8, upper_specification: 12, target: 10 },
+    'quality.process_capability': { values: [10, 11], subgroup_size: 2, lower_specification: 8, upper_specification: 12 },
+    'doe.fit_quadratic_response_surface': { design_rows: [{ A: -1 }], response: [3] },
+  }
+  for (const [toolId, example] of Object.entries(examples)) {
+    const request = initialRequestForTool(toolId, example)
+    for (const value of Object.values(request)) {
+      assert.ok(!Array.isArray(value) || value.length === 0, `${toolId} seeded an observation array`)
+    }
+  }
+  assert.deepEqual(
+    initialRequestForTool('doe.generate_design', { design_type: 'full_factorial', n_factors: 2, center_points: 1 }),
+    { design_type: 'full_factorial', n_factors: 2, center_points: 1 },
+  )
+})
+
+test('visual diagnostics state what decision they support', () => {
+  const model = buildVisualization(
+    'models.simple_ols',
+    { x_values: [1, 2, 3], y_values: [3, 5, 7.2] },
+    { result: { intercept: 0.87, slope: 2.1, r_squared: 0.998, slope_p_value: 0.002, slope_standard_error: 0.08, fitted: [2.97, 5.07, 7.17], residuals: [0.03, -0.07, 0.03] } },
+  )
+  assert.ok(model.panels.every((panel) => typeof panel.purpose === 'string' && panel.purpose.length > 30))
+  assert.equal(model.panels.find((panel) => panel.kind === 'scatter-fit').xLabel, 'Predictor (X)')
+  assert.equal(model.panels.find((panel) => panel.kind === 'residuals').yLabel, 'Residual (observed − fitted)')
+})
 
 test('parses pasted numeric series from commas tabs spaces and newlines', () => {
   assert.deepEqual(parseNumericSeries('1, 2\n3\t4 5'), [1, 2, 3, 4, 5])

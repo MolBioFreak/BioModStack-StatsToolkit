@@ -6,22 +6,19 @@ import test from 'node:test'
 const mainSource = readFileSync(resolve('src/main.tsx'), 'utf8')
 const cssSource = readFileSync(resolve('src/index.css'), 'utf8')
 
-test('first visit automatically renders a validated example visualization', () => {
-  assert.match(mainSource, /autoExecutedTool\.current/)
-  assert.match(mainSource, /void runSelectedTool\(\)/)
-  assert.match(mainSource, /Live example visualization/)
-  assert.ok(
-    mainSource.indexOf('<ScientificVisualization') < mainSource.indexOf('<GuidedToolForm'),
-    'visualization must be presented before the long configuration form',
-  )
+test('first visit waits for real user input instead of auto-running example data', () => {
+  assert.doesNotMatch(mainSource, /autoExecutedTool\.current/)
+  assert.doesNotMatch(mainSource, /Live example visualization/)
+  assert.doesNotMatch(mainSource, /Restore example values/)
+  assert.match(mainSource, /Enter real measurements to generate diagnostics/)
+  assert.match(mainSource, /No analysis has been run/)
 })
 
-test('workflow selection and custom-data actions are visually explicit', () => {
+test('workflow selection and real-data actions are visually explicit', () => {
   assert.match(mainSource, /Open workflow/)
-  assert.match(mainSource, /Use my data/)
-  assert.match(mainSource, /scrollIntoView/)
+  assert.match(mainSource, /Run analysis/)
   assert.match(cssSource, /\.tool-action/)
-  assert.match(cssSource, /\.example-result-banner/)
+  assert.doesNotMatch(cssSource, /\.example-result-banner/)
 })
 
 test('application layout compacts the oversized standalone hero without route sniffing', () => {

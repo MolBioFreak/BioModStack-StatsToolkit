@@ -39,6 +39,7 @@ export type VisualizationMetric = {
 export type VisualizationPanel = {
   kind: string
   title: string
+  purpose: string
   [key: string]: unknown
 }
 
@@ -116,6 +117,20 @@ function displayNumber(value: unknown, digits = 4): string {
     return numeric.toExponential(3)
   }
   return numeric.toLocaleString(undefined, { maximumFractionDigits: digits })
+}
+
+export function initialRequestForTool(toolId: string, example: JsonObject): JsonObject {
+  if (toolId === 'doe.generate_design') return JSON.parse(JSON.stringify(example)) as JsonObject
+  if (toolId === 'inference.one_sample_t') return { values: [], ...(finiteNumber(example.alpha) !== null ? { alpha: example.alpha } : {}) }
+  if (toolId === 'inference.paired_t') return { before: [], after: [], ...(finiteNumber(example.alpha) !== null ? { alpha: example.alpha } : {}) }
+  if (toolId === 'inference.welch_t') return { group1: [], group2: [], ...(finiteNumber(example.alpha) !== null ? { alpha: example.alpha } : {}) }
+  if (toolId === 'models.simple_ols') return { x_values: [], y_values: [] }
+  if (toolId === 'doe.fit_quadratic_response_surface') return { design_rows: [], response: [] }
+  if (toolId === 'quality.process_capability') {
+    return { values: [], ...(finiteNumber(example.subgroup_size) !== null ? { subgroup_size: example.subgroup_size } : {}) }
+  }
+  if (toolId === 'quality.individuals_limits' || toolId === 'quality.individuals_capability') return { values: [] }
+  return {}
 }
 
 export function parseNumericSeries(source: string): number[] {
@@ -334,10 +349,18 @@ function inferenceVisualization(
     )
   }
   const panels: VisualizationPanel[] = [
-    { kind: 'distribution', title: 'Sample distributions', groups },
+    {
+      kind: 'distribution',
+      title: 'Observed distributions and overlap',
+      purpose: 'Shows every submitted measurement, group overlap, spread, and the API-reported mean; isolated points can expose outliers or skew hidden by a single p-value.',
+      xLabel: 'Observed measurement',
+      groups,
+    },
     {
       kind: 'comparison',
-      title: toolId === 'inference.paired_t' ? 'Paired mean change' : 'Estimated means',
+      title: toolId === 'inference.paired_t' ? 'Before and after means' : 'Group mean comparison',
+      purpose: 'Compares the estimated group locations and any reference mean. The current API does not return confidence intervals, so this panel must not be read as an uncertainty interval.',
+      yLabel: 'Estimated mean',
       bars: groups.map((group) => ({ label: group.label, value: group.mean })),
       reference:
         toolId === 'inference.one_sample_t' ? finiteNumber(estimates.population_mean) : undefined,
@@ -348,7 +371,9 @@ function inferenceVisualization(
     const after = numberArray(request.after)
     panels.push({
       kind: 'paired-lines',
-      title: 'Within-pair change',
+      title: 'Within-pair direction and magnitude',
+      purpose: 'Connects measurements from the same experimental unit so direction, consistency, and unusually large pairwise changes remain visible instead of being collapsed into group means.',
+      yLabel: 'Observed measurement',
       pairs: before.map((value, index) => ({ index: index + 1, before: value, after: after[index] })),
     })
   }
@@ -380,20 +405,27 @@ function regressionVisualization(request: JsonObject, result: JsonObject): Visua
       metric('R²', result.r_squared, 'positive'),
       metric('Adjusted R²', result.adjusted_r_squared),
       metric('Slope', result.slope),
+      metric('Slope SE', result.slope_standard_error, 'neutral', 'Uncertainty of the slope estimate'),
       metric('Slope p-value', result.slope_p_value),
     ],
     panels: [
       {
         kind: 'scatter-fit',
-        title: 'Observed data and fitted line',
+        title: 'Observed response with fitted relationship',
+        purpose: 'Checks whether the fitted linear trend follows the actual observations across the predictor range; large vertical gaps are model errors and sparse X coverage limits interpretation.',
+        xLabel: 'Predictor (X)',
+        yLabel: 'Observed response (Y)',
         observed: xValues.map((x, index) => ({ x, y: yValues[index] })),
         fitted: xValues.map((x, index) => ({ x, y: fitted[index] })),
       },
       {
         kind: 'residuals',
-        title: 'Residual diagnostics',
+        title: 'Residuals versus fitted response',
+        purpose: 'Tests model adequacy: residuals should form an unstructured cloud around zero. Curvature, funnels, or isolated residuals indicate nonlinearity, unequal variance, or influential observations.',
+        xLabel: 'Fitted response',
+        yLabel: 'Residual (observed − fitted)',
         points: fitted.map((x, index) => ({ x, y: residuals[index], index: index + 1 })),
-        referenceLines: [{ axis: 'y', value: 0, label: 'Zero' }],
+        referenceLines: [{ axis: 'y', value: 0, label: 'Zero residual' }],
       },
     ],
     notes: warningsFrom(result),
@@ -423,7 +455,10 @@ function controlVisualization(request: JsonObject, result: JsonObject): Visualiz
     panels: [
       {
         kind: 'control-chart',
-        title: 'Individuals control chart',
+        title: 'Individuals chart in acquisition order',
+        purpose: 'Separates common-cause variation from special-cause signals. Red points cross statistical control limits; these limits describe process stability and are not specification limits.',
+        xLabel: 'Observation order',
+        yLabel: 'Measured value',
         points: values.map((value, index) => ({
           x: index + 1,
           y: value,
@@ -462,7 +497,9 @@ function capabilityVisualization(request: JsonObject, result: JsonObject): Visua
     panels: [
       {
         kind: 'capability-strip',
-        title: 'Specification position',
+        title: 'Process location inside the specification window',
+        purpose: 'Shows where each observation and the process mean fall relative to LSL, target, and USL. Specification limits come from requirements; capability indices summarize estimated process spread against them.',
+        xLabel: 'Measured value',
         lower: request.lower_specification,
         upper: request.upper_specification,
         target: request.target ?? result.target,
@@ -471,7 +508,9 @@ function capabilityVisualization(request: JsonObject, result: JsonObject): Visua
       },
       {
         kind: 'distribution',
-        title: 'Observed measurements',
+        title: 'Observed spread against specification limits',
+        purpose: 'Displays every submitted measurement against LSL, target, and USL to reveal centering, clustering, outliers, and observed nonconformance that aggregate Cp/Cpk values can hide.',
+        xLabel: 'Measured value',
         groups: [{ label: 'Measurements', values, mean: result.mean }],
         referenceLines: [
           { value: request.lower_specification, label: 'LSL' },
@@ -500,12 +539,19 @@ function designVisualization(request: JsonObject, result: JsonObject): Visualiza
       metric('Generator', String(result.method ?? '—')),
     ],
     panels: [
-      { kind: 'design-matrix', title: 'Run matrix', factorNames: names, matrix },
+      {
+        kind: 'design-matrix',
+        title: 'Exact coded run matrix',
+        purpose: 'Lists the generated factor settings in run order so the design can be executed, audited, randomized externally if required, and exported without inferring values from a picture.',
+        factorNames: names,
+        matrix,
+      },
       {
         kind: 'factor-space',
-        title: names.length >= 2 ? `${names[0]} × ${names[1]} factor space` : 'Factor levels',
+        title: names.length >= 2 ? `${names[0]} × ${names[1]} design coverage` : 'Factor-level coverage',
+        purpose: 'Checks whether planned runs cover corners, edges, and center points of the selected factor space; overlapping points represent replication rather than missing runs.',
         xLabel: names[0] ?? 'Factor',
-        yLabel: names[1] ?? 'Level',
+        yLabel: names[1] ?? 'Run order',
         points: matrix.map((row, index) => ({ x: row[0], y: names.length >= 2 ? row[1] : index + 1, run: index + 1 })),
       },
     ],
@@ -546,9 +592,13 @@ function responseSurfaceVisualization(request: JsonObject, result: JsonObject): 
     }
     panels.push({
       kind: 'surface-map',
-      title: `Predicted response: ${xFactor} × ${yFactor}`,
-      xLabel: xFactor,
-      yLabel: yFactor,
+      title: `Predicted response over ${xFactor} × ${yFactor}`,
+      purpose: 'Maps the model-predicted response across the coded design region. Color encodes predicted response, outlined circles are actual runs, and the cross marks the stationary point only when it lies inside the plotted region.',
+      xLabel: `${xFactor} (coded level)`,
+      yLabel: `${yFactor} (coded level)`,
+      xFactor,
+      yFactor,
+      responseLabel: 'Predicted response',
       cells,
       observed: rows.map((row, index) => ({ x: row[xFactor], y: row[yFactor], value: response[index] })),
       stationaryPoint: result.stationary_point,
@@ -559,17 +609,25 @@ function responseSurfaceVisualization(request: JsonObject, result: JsonObject): 
     {
       kind: 'observed-fitted',
       title: 'Observed versus fitted response',
+      purpose: 'Checks overall predictive agreement. Runs near the diagonal are reproduced well; systematic offsets or isolated points reveal lack of fit that R² alone can conceal.',
+      xLabel: 'Observed response',
+      yLabel: 'Fitted response',
       points: response.map((observed, index) => ({ observed, fitted: fitted[index], run: index + 1 })),
     },
     {
       kind: 'residuals',
-      title: 'Residuals by run',
+      title: 'Residuals by experimental run',
+      purpose: 'Checks run-order structure and unequal error. Residuals should vary without trend around zero; sequences, curvature, or extreme runs require investigation before optimization.',
+      xLabel: 'Experimental run',
+      yLabel: 'Residual (observed − fitted)',
       points: residuals.map((value, index) => ({ x: index + 1, y: value, index: index + 1 })),
-      referenceLines: [{ axis: 'y', value: 0, label: 'Zero' }],
+      referenceLines: [{ axis: 'y', value: 0, label: 'Zero residual' }],
     },
     {
       kind: 'coefficient-bars',
-      title: 'Model coefficients',
+      title: 'Signed model effects',
+      purpose: 'Shows direction and magnitude of fitted linear, quadratic, and interaction terms. Highlighting indicates p < 0.05 from the API, not practical importance or causal proof.',
+      xLabel: 'Coefficient estimate',
       bars: Object.entries(coefficients).map(([label, value]) => ({
         label,
         value,

@@ -28,6 +28,15 @@ function labelNumber(value: number): string {
   return value.toLocaleString(undefined, { maximumFractionDigits: 3 })
 }
 
+function quantile(values: number[], probability: number): number | null {
+  if (values.length === 0) return null
+  const sorted = [...values].sort((left, right) => left - right)
+  const position = (sorted.length - 1) * probability
+  const lower = Math.floor(position)
+  const upper = Math.ceil(position)
+  return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower)
+}
+
 function extent(values: number[], padding = 0.08): [number, number] {
   if (values.length === 0) return [0, 1]
   let minimum = Math.min(...values)
@@ -52,14 +61,21 @@ function ChartAxes({ xDomain, yDomain, xLabel, yLabel }: {
   yLabel?: string
 }) {
   const bottom = HEIGHT - MARGIN.bottom
+  const ticks = [0, 0.25, 0.5, 0.75, 1]
+  const x = (ratio: number) => MARGIN.left + ratio * (WIDTH - MARGIN.left - MARGIN.right)
+  const y = (ratio: number) => bottom - ratio * (bottom - MARGIN.top)
   return (
     <g className="chart-axes">
-      <line x1={MARGIN.left} y1={bottom} x2={WIDTH - MARGIN.right} y2={bottom} />
-      <line x1={MARGIN.left} y1={MARGIN.top} x2={MARGIN.left} y2={bottom} />
-      <text x={MARGIN.left} y={bottom + 20}>{labelNumber(xDomain[0])}</text>
-      <text x={WIDTH - MARGIN.right} y={bottom + 20} textAnchor="end">{labelNumber(xDomain[1])}</text>
-      <text x={MARGIN.left - 10} y={MARGIN.top + 4} textAnchor="end">{labelNumber(yDomain[1])}</text>
-      <text x={MARGIN.left - 10} y={bottom} textAnchor="end">{labelNumber(yDomain[0])}</text>
+      {ticks.map((ratio) => {
+        const value = yDomain[0] + ratio * (yDomain[1] - yDomain[0])
+        return <g className="axis-tick" key={`y-${ratio}`}><line x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(ratio)} y2={y(ratio)} /><text x={MARGIN.left - 10} y={y(ratio) + 4} textAnchor="end">{labelNumber(value)}</text></g>
+      })}
+      {ticks.map((ratio) => {
+        const value = xDomain[0] + ratio * (xDomain[1] - xDomain[0])
+        return <g className="axis-tick" key={`x-${ratio}`}><line x1={x(ratio)} x2={x(ratio)} y1={MARGIN.top} y2={bottom} /><text x={x(ratio)} y={bottom + 20} textAnchor="middle">{labelNumber(value)}</text></g>
+      })}
+      <line className="axis-baseline" x1={MARGIN.left} y1={bottom} x2={WIDTH - MARGIN.right} y2={bottom} />
+      <line className="axis-baseline" x1={MARGIN.left} y1={MARGIN.top} x2={MARGIN.left} y2={bottom} />
       {xLabel ? <text className="axis-label" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - 7} textAnchor="middle">{xLabel}</text> : null}
       {yLabel ? <text className="axis-label" transform={`translate(14 ${(MARGIN.top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{yLabel}</text> : null}
     </g>
@@ -161,15 +177,27 @@ function DistributionPanel({ panel }: { panel: VisualizationPanel }) {
         if (value === null) return null
         return <g className="reference-line" key={String(reference.label)}><line x1={x(value)} x2={x(value)} y1={MARGIN.top} y2={HEIGHT - MARGIN.bottom} /><text x={x(value) + 4} y={MARGIN.top + 11}>{String(reference.label)}</text></g>
       })}
+      <text className="axis-label" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - 7} textAnchor="middle">{String(panel.xLabel ?? 'Observed measurement')}</text>
       {groups.map((group, groupIndex) => {
         const values = asArray(group.values).map(numeric).filter((value): value is number => value !== null)
         const center = MARGIN.top + rowHeight * (groupIndex + 0.5)
         const mean = numeric(group.mean)
+        const minimum = values.length ? Math.min(...values) : null
+        const maximum = values.length ? Math.max(...values) : null
+        const q1 = quantile(values, 0.25)
+        const median = quantile(values, 0.5)
+        const q3 = quantile(values, 0.75)
         return <g key={String(group.label)}>
-          <text className="group-label" x={MARGIN.left} y={center - 24}>{String(group.label)}</text>
-          <line className="distribution-track" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={center} y2={center} />
-          {values.map((value, index) => <circle key={`${value}-${index}`} className="distribution-dot" style={{ fill: COLORS[groupIndex % COLORS.length] }} cx={x(value)} cy={center + ((index % 5) - 2) * 5} r="5"><title>{labelNumber(value)}</title></circle>)}
-          {mean !== null ? <g className="mean-marker"><line x1={x(mean)} x2={x(mean)} y1={center - 18} y2={center + 18} /><text x={x(mean) + 5} y={center + 28}>mean {labelNumber(mean)}</text></g> : null}
+          <text className="group-label" x={MARGIN.left} y={center - 29}>{String(group.label)}</text>
+          {minimum !== null && maximum !== null && q1 !== null && median !== null && q3 !== null ? <g className="distribution-box">
+            <line x1={x(minimum)} x2={x(maximum)} y1={center} y2={center} />
+            <line x1={x(minimum)} x2={x(minimum)} y1={center - 9} y2={center + 9} />
+            <line x1={x(maximum)} x2={x(maximum)} y1={center - 9} y2={center + 9} />
+            <rect x={x(q1)} y={center - 14} width={Math.max(x(q3) - x(q1), 2)} height="28" rx="4" />
+            <line className="median" x1={x(median)} x2={x(median)} y1={center - 14} y2={center + 14} />
+          </g> : null}
+          {values.map((value, index) => <circle key={`${value}-${index}`} className="distribution-dot" style={{ fill: COLORS[groupIndex % COLORS.length] }} cx={x(value)} cy={center + ((index % 5) - 2) * 4} r="4"><title>{`${labelNumber(value)}; Q1 ${q1 === null ? '—' : labelNumber(q1)}; median ${median === null ? '—' : labelNumber(median)}; Q3 ${q3 === null ? '—' : labelNumber(q3)}`}</title></circle>)}
+          {mean !== null ? <g className="mean-marker"><line x1={x(mean)} x2={x(mean)} y1={center - 19} y2={center + 19} /><text x={x(mean) + 5} y={center + 29}>mean {labelNumber(mean)}</text></g> : null}
         </g>
       })}
     </svg>
@@ -252,9 +280,9 @@ function SurfacePanel({ panel }: { panel: VisualizationPanel }) {
   const cellHeight = (HEIGHT - MARGIN.top - MARGIN.bottom) / 20 + 1
   const observed = asArray(panel.observed).map(asObject)
   const stationary = asObject(panel.stationaryPoint)
-  const stationaryX = numeric(stationary[String(panel.xLabel)])
-  const stationaryY = numeric(stationary[String(panel.yLabel)])
-  return <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Predicted response surface map">
+  const stationaryX = numeric(stationary[String(panel.xFactor)])
+  const stationaryY = numeric(stationary[String(panel.yFactor)])
+  return <><div className="surface-scale"><span>{String(panel.responseLabel ?? 'Predicted response')}</span><strong>{labelNumber(valueDomain[0])}</strong><i /><strong>{labelNumber(valueDomain[1])}</strong></div><svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Predicted response surface map">
     <ChartAxes xDomain={xDomain} yDomain={yDomain} xLabel={String(panel.xLabel)} yLabel={String(panel.yLabel)} />
     {cells.map((cell, index) => {
       const cellX = numeric(cell.x); const cellY = numeric(cell.y); const value = numeric(cell.value)
@@ -268,7 +296,7 @@ function SurfacePanel({ panel }: { panel: VisualizationPanel }) {
       return pointX === null || pointY === null ? null : <circle className="observed-surface-point" key={index} cx={x(pointX)} cy={y(pointY)} r="6"><title>{`Observed ${labelNumber(numeric(point.value) ?? 0)}`}</title></circle>
     })}
     {stationaryX !== null && stationaryY !== null && stationaryX >= xDomain[0] && stationaryX <= xDomain[1] && stationaryY >= yDomain[0] && stationaryY <= yDomain[1] ? <path className="stationary-point" d={`M ${x(stationaryX) - 7} ${y(stationaryY)} h 14 M ${x(stationaryX)} ${y(stationaryY) - 7} v 14`} /> : null}
-  </svg>
+  </svg></>
 }
 
 function CoefficientPanel({ panel }: { panel: VisualizationPanel }) {
@@ -299,23 +327,23 @@ function renderPanel(panel: VisualizationPanel) {
   if (panel.kind === 'surface-map') return <SurfacePanel panel={panel} />
   if (panel.kind === 'coefficient-bars') return <CoefficientPanel panel={panel} />
   if (panel.kind === 'scatter-fit') {
-    return <XYChart xLabel="X" yLabel="Y" series={[
+    return <XYChart xLabel={String(panel.xLabel)} yLabel={String(panel.yLabel)} series={[
       { label: 'Observed', points: asArray(panel.observed).map(asObject) as unknown as Point[] },
       { label: 'Fitted', points: asArray(panel.fitted).map(asObject) as unknown as Point[], line: true },
     ]} />
   }
   if (panel.kind === 'residuals') {
-    return <XYChart xLabel="Fitted value / run" yLabel="Residual" referenceLines={asArray(panel.referenceLines).map(asObject) as unknown as ReferenceLine[]} series={[{ label: 'Residual', points: asArray(panel.points).map(asObject) as unknown as Point[] }]} />
+    return <XYChart xLabel={String(panel.xLabel)} yLabel={String(panel.yLabel)} referenceLines={asArray(panel.referenceLines).map(asObject) as unknown as ReferenceLine[]} series={[{ label: 'Residual', points: asArray(panel.points).map(asObject) as unknown as Point[] }]} />
   }
   if (panel.kind === 'control-chart') {
-    return <XYChart xLabel="Observation" yLabel="Measurement" referenceLines={asArray(panel.referenceLines).map(asObject) as unknown as ReferenceLine[]} series={[{ label: 'Individuals', points: asArray(panel.points).map(asObject) as unknown as Point[], line: true }]} />
+    return <XYChart xLabel={String(panel.xLabel)} yLabel={String(panel.yLabel)} referenceLines={asArray(panel.referenceLines).map(asObject) as unknown as ReferenceLine[]} series={[{ label: 'Individuals', points: asArray(panel.points).map(asObject) as unknown as Point[], line: true }]} />
   }
   if (panel.kind === 'factor-space') {
     return <XYChart xLabel={String(panel.xLabel)} yLabel={String(panel.yLabel)} series={[{ label: 'Design runs', points: asArray(panel.points).map(asObject) as unknown as Point[] }]} />
   }
   if (panel.kind === 'observed-fitted') {
     const points = asArray(panel.points).map(asObject).map((point) => ({ x: numeric(point.observed) ?? 0, y: numeric(point.fitted) ?? 0 }))
-    return <XYChart xLabel="Observed" yLabel="Fitted" identity series={[{ label: 'Runs', points }]} />
+    return <XYChart xLabel={String(panel.xLabel)} yLabel={String(panel.yLabel)} identity series={[{ label: 'Runs', points }]} />
   }
   return <p className="empty-result">No visual renderer is registered for this result panel.</p>
 }
@@ -331,7 +359,7 @@ export function ScientificVisualization({ model }: { model: VisualizationModel }
       <span className="family-chip">{model.family}</span>
     </div>
     <div className="metric-grid">{model.metrics.map((item) => <MetricCard metric={item} key={item.label} />)}</div>
-    <div className="visual-grid">{model.panels.map((panel, index) => <article className={`visual-card visual-${panel.kind}`} key={`${panel.kind}-${index}`}><div className="visual-card-heading"><h5>{panel.title}</h5><span>{panel.kind.replaceAll('-', ' ')}</span></div>{renderPanel(panel)}</article>)}</div>
+    <div className="visual-grid">{model.panels.map((panel, index) => <article className={`visual-card visual-${panel.kind}`} key={`${panel.kind}-${index}`}><div className="visual-card-heading"><div><h5>{panel.title}</h5><p className="chart-purpose"><strong>Purpose:</strong> {panel.purpose}</p></div><span>{panel.kind.replaceAll('-', ' ')}</span></div>{renderPanel(panel)}</article>)}</div>
     {model.notes.length > 0 ? <div className="result-notes"><strong>Method notes</strong><ul>{model.notes.map((note) => <li key={note}>{note.replaceAll('_', ' ')}</li>)}</ul></div> : null}
   </section>
 }

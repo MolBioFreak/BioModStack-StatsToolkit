@@ -4,6 +4,7 @@ import './index.css'
 import {
   buildAnalysisCsv,
   buildVisualization,
+  initialRequestForTool,
   type JsonObject,
 } from './analysisWorkbench'
 import { GuidedToolForm } from './GuidedToolForm'
@@ -147,7 +148,6 @@ function App() {
   const [loadingTool, setLoadingTool] = useState(false)
   const [executing, setExecuting] = useState(false)
   const executionGuard = useRef(createLatestRequestGuard()).current
-  const autoExecutedTool = useRef<string | null>(null)
 
   const refresh = useCallback(async () => {
     executionGuard.invalidate()
@@ -200,9 +200,10 @@ function App() {
           throw new Error(`tool contract identity mismatch for ${selectedTool.id}`)
         }
         toolApiUrl(selectedTool.id, detail.execute_url, 'execute')
+        const initialRequest = initialRequestForTool(detail.tool.id, detail.example_request)
         setToolDetail(detail)
-        setToolRequest(detail.example_request)
-        setAdvancedInput(formatJson(detail.example_request))
+        setToolRequest(initialRequest)
+        setAdvancedInput(formatJson(initialRequest))
         setFormRevision((revision) => revision + 1)
       })
       .catch((requestError: unknown) => {
@@ -251,16 +252,6 @@ function App() {
     }
   }
 
-  const resetExample = () => {
-    if (!toolDetail) return
-    setToolRequest(toolDetail.example_request)
-    setAdvancedInput(formatJson(toolDetail.example_request))
-    setFormRevision((revision) => revision + 1)
-    setToolResult(null)
-    setExecutedRequest(null)
-    setToolError(null)
-  }
-
   const runSelectedTool = useCallback(async () => {
     if (!toolDetail || !toolRequest) return
     const requestSnapshot = structuredClone(toolRequest)
@@ -288,17 +279,6 @@ function App() {
       if (isCurrentRequest()) setExecuting(false)
     }
   }, [executionGuard, toolDetail, toolRequest])
-
-  useEffect(() => {
-    if (
-      !toolDetail
-      || !toolRequest
-      || state?.ready.status !== 'ready'
-      || autoExecutedTool.current === toolDetail.tool.id
-    ) return
-    autoExecutedTool.current = toolDetail.tool.id
-    void runSelectedTool()
-  }, [runSelectedTool, state?.ready.status, toolDetail, toolRequest])
 
   const isReady = state?.ready.status === 'ready'
   const presentation = selectedToolId ? TOOL_PRESENTATION[selectedToolId] : null
@@ -362,15 +342,6 @@ function App() {
 
               {visualization ? (
                 <>
-                  <div className="example-result-banner">
-                    <div>
-                      <strong>Live example visualization</strong>
-                      <span>Calculated now through the real API—not a static mockup.</span>
-                    </div>
-                    <button type="button" onClick={() => document.getElementById('guided-setup')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
-                      Use my data
-                    </button>
-                  </div>
                   <ScientificVisualization model={visualization} />
                   <div className="export-row">
                     <button className="secondary-button" type="button" onClick={() => {
@@ -388,15 +359,15 @@ function App() {
               ) : (
                 <div className="result-empty">
                   <div className="empty-illustration"><span /><span /><span /></div>
-                  <div><h4>{executing ? 'Building the live example visualization…' : 'Visualization unavailable'}</h4><p>{executing ? 'The selected workflow runs automatically with validated example data.' : 'Check the runtime status or configure your own data below.'}</p></div>
+                  <div><h4>{executing ? 'Running analysis…' : 'No analysis has been run'}</h4><p>{executing ? 'The deterministic API is evaluating the submitted request.' : 'Enter real measurements to generate diagnostics. No sample results are shown automatically.'}</p></div>
                 </div>
               )}
 
               <section id="guided-setup" className="guided-setup-section" aria-label="Configure analysis with your data">
                 <div className="custom-data-heading">
                   <p className="eyebrow">Your data</p>
-                  <h4>Configure and rerun this analysis</h4>
-                  <p>Replace the example values, paste measurements, or import CSV/TSV data.</p>
+                  <h4>Enter measurements and analysis settings</h4>
+                  <p>Paste measurements directly or import CSV/TSV data. Results appear only after you explicitly run this request.</p>
                 </div>
                 <GuidedToolForm
                   key={`${toolDetail.tool.id}-${formRevision}`}
@@ -409,10 +380,9 @@ function App() {
 
                 <div className="run-bar">
                   <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || Boolean(toolError)}>
-                    {executing ? 'Running analysis…' : 'Run with my data'}
+                    {executing ? 'Running analysis…' : 'Run analysis'}
                   </button>
-                  <button className="secondary-button" type="button" onClick={resetExample} disabled={executing}>Restore example values</button>
-                  <span>{isReady ? 'Executes through the same allowlisted API used by agents.' : 'Runtime is not ready.'}</span>
+                  <span>{isReady ? 'Runs only the measurements and settings shown above through the allowlisted API.' : 'Runtime is not ready.'}</span>
                 </div>
               </section>
 
