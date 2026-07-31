@@ -581,7 +581,7 @@ class MetadataStore:
         source_id = str(payload.get("source_id") or new_id("src"))
         with self._write() as connection:
             connection.execute(
-                """INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     source_id,
                     payload["workspace_id"],
