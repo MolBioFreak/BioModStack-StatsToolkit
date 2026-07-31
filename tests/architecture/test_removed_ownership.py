@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -65,6 +66,11 @@ RUNTIME_SECURITY = re.compile(
     r"(?:local|session)[-_ ]?storage|indexed[-_ ]?db|"
     r"(?<![A-Za-z0-9])iframe(?![A-Za-z0-9])|"
     r"(?<![A-Za-z0-9])embed(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+FOLDED_RUNTIME_SECURITY = re.compile(
+    r"^(?:exec(?:ute)?|eval)$|attach[-_ ]?(?:database|sqlite)|"
+    r"https?://|(?:local|session)[-_ ]?storage|indexed[-_ ]?db",
     re.IGNORECASE,
 )
 
@@ -171,6 +177,45 @@ def _active_files() -> list[Path]:
     )
 
 
+def _fold_constant_text(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _fold_constant_text(node.left)
+        right = _fold_constant_text(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            folded = (
+                _fold_constant_text(value.value)
+                if isinstance(value, ast.FormattedValue)
+                else _fold_constant_text(value)
+            )
+            if folded is None:
+                return None
+            parts.append(folded)
+        return "".join(parts)
+    return None
+
+
+def _fragmented_runtime_hits(path: Path, text: str) -> list[str]:
+    if path.suffix != ".py":
+        return []
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError:
+        return []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.BinOp, ast.JoinedStr)):
+            continue
+        folded = _fold_constant_text(node)
+        if folded is not None and FOLDED_RUNTIME_SECURITY.search(folded):
+            hits.append(f"{path}:{node.lineno}: fragmented runtime authority")
+    return hits
+
+
 def test_active_platform_has_no_removed_domain_or_database_ownership() -> None:
     hits: list[str] = []
     for path in _active_files():
@@ -185,6 +230,8 @@ def test_active_platform_has_no_removed_domain_or_database_ownership() -> None:
         if any(pattern.search(relative.as_posix()) for pattern in patterns):
             hits.append(f"{relative}: forbidden path")
         text = path.read_text(encoding="utf-8")
+        if RUNTIME_SECURITY in patterns:
+            hits.extend(_fragmented_runtime_hits(relative, text))
         lines = text.splitlines()
         for pattern in patterns:
             for match in pattern.finditer(text):
@@ -234,6 +281,29 @@ def test_repository_inventory_rejects_hostile_utf8_at_any_active_path(
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
 
     assert path in _active_files()
+    with pytest.raises(AssertionError):
+        test_active_platform_has_no_removed_domain_or_database_ownership()
+
+
+def test_fragmented_runtime_authority_patterns_are_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    hostile = tmp_path / "src" / "public.py"
+    hostile.parent.mkdir(parents=True)
+    hostile.write_text(
+        """def public(payload, connection, window):
+    statement = payload["sql"]
+    execute = getattr(connection, "exec" + "ute")
+    attached = "ATT" + "ACH DATA" + "BASE /tmp/hostile"
+    network = "ht" + "tp://example.invalid"
+    storage = getattr(window, "local" + "Storage")
+    return execute(statement), attached, network, storage
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+
     with pytest.raises(AssertionError):
         test_active_platform_has_no_removed_domain_or_database_ownership()
 

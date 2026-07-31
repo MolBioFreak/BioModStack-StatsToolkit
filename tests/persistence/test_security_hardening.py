@@ -74,7 +74,7 @@ def test_exact_migration_ledger_rejects_unknown_missing_name_and_checksum(
     path = tmp_path / "metadata.sqlite3"
     make_store(path)
     mutations = (
-        "INSERT INTO schema_migrations VALUES (3,'hostile','" + "0" * 64 + "','x','x')",
+        "INSERT INTO schema_migrations VALUES (4,'hostile','" + "0" * 64 + "','x','x')",
         "DELETE FROM schema_migrations WHERE version=1",
         "UPDATE schema_migrations SET name='renamed' WHERE version=1",
         "UPDATE schema_migrations SET sha256='" + "0" * 64 + "' WHERE version=1",

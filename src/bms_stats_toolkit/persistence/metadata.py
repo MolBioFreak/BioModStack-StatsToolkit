@@ -22,7 +22,7 @@ import uuid
 
 from bms_stats_toolkit.config import reject_symlink_components
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_WORKSPACE_ID = "ws_default"
 TERMINAL_STATUSES = {"completed", "rejected", "failed", "recovery_required"}
 ALLOWED_TRANSITIONS = {
@@ -103,7 +103,7 @@ class MetadataStore:
             raise RuntimeError(
                 f"metadata database uses newer schema {version}; supported {SCHEMA_VERSION}"
             )
-        if version not in {0, 1, SCHEMA_VERSION}:
+        if version not in range(SCHEMA_VERSION + 1):
             raise RuntimeError(f"unsupported metadata schema upgrade from {version}")
         for migration_version, name, filename in self._migration_definitions():
             if migration_version <= version:
@@ -143,6 +143,7 @@ class MetadataStore:
         return (
             (1, "initial", "001_initial.sql"),
             (2, "dataset_saga_lineage", "002_dataset_saga_lineage.sql"),
+            (3, "run_evidence_fingerprints", "003_run_evidence_fingerprints.sql"),
         )
 
     def _verify_migration_ledger(self) -> None:
@@ -357,6 +358,29 @@ class MetadataStore:
         if offset < 0 or not 1 <= limit <= 500:
             raise ValueError("pagination requires offset >= 0 and 1 <= limit <= 500")
 
+    @staticmethod
+    def _validate_run_ownership(
+        connection: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        dataset_version_id: str | None,
+    ) -> None:
+        workspace = connection.execute(
+            "SELECT 1 FROM workspaces WHERE workspace_id=?", (workspace_id,)
+        ).fetchone()
+        if workspace is None:
+            raise KeyError("workspace does not exist")
+        if dataset_version_id is None:
+            return
+        dataset = connection.execute(
+            "SELECT workspace_id FROM dataset_versions WHERE dataset_version_id=?",
+            (dataset_version_id,),
+        ).fetchone()
+        if dataset is None:
+            raise KeyError("dataset version does not exist")
+        if dataset["workspace_id"] != workspace_id:
+            raise ValueError("dataset version ownership does not match run workspace")
+
     def create_run(
         self,
         *,
@@ -373,6 +397,11 @@ class MetadataStore:
         run_id = run_id or new_id("run")
         now = utc_now()
         with self._write() as connection:
+            self._validate_run_ownership(
+                connection,
+                workspace_id=workspace_id,
+                dataset_version_id=dataset_version_id,
+            )
             connection.execute(
                 """INSERT INTO runs
                    (run_id,workspace_id,dataset_version_id,rerun_of_run_id,tool_id,
@@ -400,6 +429,69 @@ class MetadataStore:
         run = self.get_run(run_id)
         assert run is not None
         return run
+
+    def create_rejected_run(
+        self,
+        *,
+        run_id: str,
+        workspace_id: str,
+        tool_id: str,
+        tool_version: str,
+        request_hash: str,
+        actor: str,
+        original_artifact: Mapping[str, Any],
+        error_artifact: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically persist a bounded parseable request as a terminal rejection."""
+        now = utc_now()
+        if original_artifact.get("kind") != "request_original":
+            raise ValueError("rejected run requires an original request artifact")
+        if error_artifact.get("kind") != "error":
+            raise ValueError("rejected run requires an error artifact")
+        with self._write() as connection:
+            self._validate_run_ownership(
+                connection, workspace_id=workspace_id, dataset_version_id=None
+            )
+            connection.execute(
+                """INSERT INTO runs
+                   (run_id,workspace_id,tool_id,tool_version,schema_version,status,
+                    canonical_request_hash,original_request_artifact_id,
+                    original_request_hash,error_artifact_id,error_hash,failed_at,
+                    created_at,application_version,error_count,revision)
+                   VALUES (?,?,?,?,?,'rejected',?,?,?,?,?,?,?,?,1,2)""",
+                (
+                    run_id,
+                    workspace_id,
+                    tool_id,
+                    tool_version,
+                    "1.0",
+                    request_hash,
+                    original_artifact["artifact_id"],
+                    original_artifact["sha256"],
+                    error_artifact["artifact_id"],
+                    error_artifact["sha256"],
+                    now,
+                    now,
+                    self.application_version,
+                ),
+            )
+            self._insert_artifact(connection, original_artifact)
+            self._insert_artifact(connection, error_artifact)
+            self._insert_event(
+                connection, run_id, None, "accepted", "run.accepted", {}, actor
+            )
+            self._insert_event(
+                connection,
+                run_id,
+                "accepted",
+                "rejected",
+                "run.rejected",
+                {},
+                actor,
+            )
+        rejected = self.get_run(run_id)
+        assert rejected is not None
+        return rejected
 
     def transition_run(
         self,
@@ -538,44 +630,98 @@ class MetadataStore:
                 or int(run["revision"]) != expected_revision
             ):
                 raise ValueError("completion compare-and-swap conflict")
-            required = (
-                (run["original_request_artifact_id"], run["original_request_hash"]),
-                (run["normalized_request_artifact_id"], run["normalized_request_hash"]),
-                (result_artifact_id, result_hash),
-            )
-            for artifact_id, expected_hash in required:
-                if not artifact_id or not expected_hash:
-                    raise RuntimeError(
-                        "completion requires every request/result artifact"
-                    )
-                artifact = connection.execute(
-                    "SELECT * FROM artifacts WHERE artifact_id=? AND run_id=?",
-                    (artifact_id, run_id),
-                ).fetchone()
-                if (
-                    artifact is None
-                    or artifact["sha256"] != expected_hash
-                    or artifact["availability_state"] != "present"
-                    or not artifact["immutable"]
-                    or not artifact_verifier(dict(artifact))
-                ):
-                    raise RuntimeError("completion artifact verification failed")
-            relations = [
-                *connection.execute(
-                    "SELECT * FROM run_inputs WHERE run_id=?", (run_id,)
-                ).fetchall(),
-                *connection.execute(
-                    "SELECT * FROM run_outputs "
-                    "WHERE run_id=? AND duckdb_relation_key IS NOT NULL",
+            artifacts = [
+                dict(item)
+                for item in connection.execute(
+                    "SELECT * FROM artifacts WHERE run_id=? ORDER BY artifact_id",
                     (run_id,),
-                ).fetchall(),
+                ).fetchall()
+            ]
+            artifact_by_id = {item["artifact_id"]: item for item in artifacts}
+            inputs = [
+                dict(item)
+                for item in connection.execute(
+                    "SELECT * FROM run_inputs WHERE run_id=? ORDER BY logical_role",
+                    (run_id,),
+                ).fetchall()
+            ]
+            outputs = [
+                dict(item)
+                for item in connection.execute(
+                    "SELECT * FROM run_outputs WHERE run_id=? ORDER BY output_name",
+                    (run_id,),
+                ).fetchall()
+            ]
+            required_artifacts: list[tuple[str | None, str | None, str]] = [
+                (
+                    run["original_request_artifact_id"],
+                    run["original_request_hash"],
+                    "request_original",
+                ),
+                (
+                    run["normalized_request_artifact_id"],
+                    run["normalized_request_hash"],
+                    "request_normalized",
+                ),
+                (result_artifact_id, result_hash, "result"),
+            ]
+            required_artifacts.extend(
+                (
+                    item["row_locator_artifact_id"],
+                    item["row_locator_sha256"],
+                    "table",
+                )
+                for item in inputs
+                if item["row_locator_artifact_id"] is not None
+            )
+            required_artifacts.extend(
+                (item["artifact_id"], item["sha256"], "table")
+                for item in outputs
+                if item["artifact_id"] is not None
+            )
+            required_ids = {item[0] for item in required_artifacts}
+            if (
+                None in required_ids
+                or not artifacts
+                or required_ids - artifact_by_id.keys()
+            ):
+                raise RuntimeError(
+                    "completion requires every registered artifact receipt"
+                )
+            relations = [
+                *inputs,
+                *(item for item in outputs if item["duckdb_relation_key"] is not None),
             ]
             if not relations:
                 raise RuntimeError(
                     "completion requires verified DuckDB relation receipts"
                 )
-            if any(not relation_verifier(dict(item)) for item in relations):
-                raise RuntimeError("completion DuckDB relation verification failed")
+
+            def verify_evidence() -> None:
+                for artifact in artifacts:
+                    if (
+                        artifact["run_id"] != run_id
+                        or artifact["availability_state"] != "present"
+                        or not artifact["immutable"]
+                        or not artifact["kind"]
+                        or not artifact["sha256"]
+                        or not artifact_verifier(artifact)
+                    ):
+                        raise RuntimeError("completion artifact verification failed")
+                for artifact_id, expected_hash, expected_kind in required_artifacts:
+                    artifact = artifact_by_id[str(artifact_id)]
+                    if (
+                        artifact["sha256"] != expected_hash
+                        or artifact["kind"] != expected_kind
+                    ):
+                        raise RuntimeError("completion artifact receipt mismatch")
+                if any(not relation_verifier(item) for item in relations):
+                    raise RuntimeError("completion DuckDB relation verification failed")
+
+            # A second full pass is intentional.  Callers hold the artifact and analytical
+            # store guards while this SQLite IMMEDIATE transaction holds metadata stable.
+            verify_evidence()
+            verify_evidence()
             assignments = ["status='completed'", "revision=revision+1"]
             parameters: list[Any] = []
             for key, value in values.items():
@@ -671,7 +817,8 @@ class MetadataStore:
                 """INSERT INTO run_inputs
                    (run_id,logical_role,source_type,dataset_version_id,column_id,
                     duckdb_relation_key,duckdb_column_key,row_locator_artifact_id,
-                    item_count,content_fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    item_count,content_fingerprint,schema_fingerprint,row_locator_sha256)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 tuple(
                     payload.get(key)
                     for key in (
@@ -685,6 +832,8 @@ class MetadataStore:
                         "row_locator_artifact_id",
                         "item_count",
                         "content_fingerprint",
+                        "schema_fingerprint",
+                        "row_locator_sha256",
                     )
                 ),
             )
@@ -694,8 +843,9 @@ class MetadataStore:
             connection.execute(
                 """INSERT INTO run_outputs
                    (run_id,output_name,output_type,duckdb_relation_key,artifact_id,
-                    sha256,media_type,item_count,schema_json)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                    sha256,media_type,item_count,schema_json,schema_fingerprint,
+                    content_fingerprint)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     payload["run_id"],
                     payload["output_name"],
@@ -706,6 +856,8 @@ class MetadataStore:
                     payload.get("media_type"),
                     payload.get("item_count"),
                     canonical_json(payload.get("schema", {})),
+                    payload.get("schema_fingerprint"),
+                    payload.get("content_fingerprint"),
                 ),
             )
 
@@ -728,6 +880,32 @@ class MetadataStore:
     def _insert_artifact(
         connection: sqlite3.Connection, artifact: Mapping[str, Any]
     ) -> None:
+        workspace_id = artifact.get("workspace_id")
+        run_id = artifact.get("run_id")
+        dataset_version_id = artifact.get("dataset_version_id")
+        if run_id is not None:
+            run = connection.execute(
+                "SELECT workspace_id,dataset_version_id FROM runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if run is None:
+                raise KeyError("artifact run does not exist")
+            if workspace_id != run["workspace_id"]:
+                raise ValueError("artifact ownership does not match run workspace")
+            if (
+                dataset_version_id is not None
+                and dataset_version_id != run["dataset_version_id"]
+            ):
+                raise ValueError("artifact ownership does not match run dataset")
+        if dataset_version_id is not None:
+            dataset = connection.execute(
+                "SELECT workspace_id FROM dataset_versions WHERE dataset_version_id=?",
+                (dataset_version_id,),
+            ).fetchone()
+            if dataset is None:
+                raise KeyError("artifact dataset version does not exist")
+            if workspace_id != dataset["workspace_id"]:
+                raise ValueError("artifact ownership does not match dataset workspace")
         connection.execute(
             """INSERT INTO artifacts
                (artifact_id,workspace_id,run_id,dataset_version_id,kind,media_type,
@@ -823,6 +1001,11 @@ class MetadataStore:
                     "replay" if existing[0] == request_hash else "conflict",
                     dict(row),
                 )
+            self._validate_run_ownership(
+                connection,
+                workspace_id=workspace_id,
+                dataset_version_id=dataset_version_id,
+            )
             connection.execute(
                 """INSERT INTO runs
                    (run_id,workspace_id,dataset_version_id,rerun_of_run_id,tool_id,

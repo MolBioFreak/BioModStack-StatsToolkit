@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -70,6 +71,7 @@ class AnalyticsStore:
                    row_count BIGINT NOT NULL,
                    column_count BIGINT NOT NULL,
                    schema_fingerprint VARCHAR NOT NULL,
+                   content_fingerprint VARCHAR NOT NULL,
                    registered_at VARCHAR NOT NULL)
             """
         )
@@ -80,6 +82,7 @@ class AnalyticsStore:
                    relation_name VARCHAR NOT NULL UNIQUE,
                    source_dataset_version_id VARCHAR,
                    item_count BIGINT NOT NULL,
+                   schema_fingerprint VARCHAR NOT NULL,
                    content_fingerprint VARCHAR NOT NULL,
                    PRIMARY KEY(run_id, logical_role))
             """
@@ -93,9 +96,30 @@ class AnalyticsStore:
                    parquet_sha256 VARCHAR,
                    item_count BIGINT NOT NULL,
                    schema_fingerprint VARCHAR NOT NULL,
+                   content_fingerprint VARCHAR NOT NULL,
                    PRIMARY KEY(run_id, output_name))
             """
         )
+        self._upgrade_registry_receipts()
+
+    def _upgrade_registry_receipts(self) -> None:
+        """Add fail-closed receipt columns to databases from the prior candidate."""
+        upgrades = (
+            ("bms_dataset_registry", "content_fingerprint"),
+            ("bms_run_input_registry", "schema_fingerprint"),
+            ("bms_run_output_registry", "content_fingerprint"),
+        )
+        for table, column in upgrades:
+            present = self._connection.execute(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema='main' AND table_name=? AND column_name=?",
+                [table, column],
+            ).fetchone()
+            if present is None:
+                self._connection.sql(
+                    f"ALTER TABLE {self._quoted(table)} "
+                    f"ADD COLUMN {self._quoted(column)} VARCHAR"
+                )
 
     @staticmethod
     def _relation(prefix: str, *identity: str) -> str:
@@ -127,6 +151,48 @@ class AnalyticsStore:
             )
         finally:
             self._connection.unregister(temporary)
+
+    def _live_relation_table(self, relation: str) -> pa.Table:
+        described = self._connection.sql(
+            f"DESCRIBE {self._quoted(relation)}"
+        ).fetchall()
+        columns = [str(row[0]) for row in described]
+        order = ""
+        for candidate in ("ordinal", "row_locator"):
+            if candidate in columns:
+                order = f" ORDER BY {self._quoted(candidate)}"
+                break
+        return self._connection.sql(
+            f"SELECT * FROM {self._quoted(relation)}{order}"
+        ).to_arrow_table()
+
+    def _relation_fingerprints(self, relation: str) -> dict[str, Any]:
+        described = self._connection.sql(
+            f"DESCRIBE {self._quoted(relation)}"
+        ).fetchall()
+        schema = [
+            {
+                "name": str(row[0]),
+                "physical_type": str(row[1]),
+                "nullable": str(row[2]).upper() == "YES",
+            }
+            for row in described
+        ]
+        schema_fingerprint = hashlib.sha256(
+            json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        table = self._live_relation_table(relation)
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table.combine_chunks())
+        content_fingerprint = hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
+        return {
+            "row_count": table.num_rows,
+            "column_count": table.num_columns,
+            "schema": schema,
+            "schema_fingerprint": schema_fingerprint,
+            "content_fingerprint": content_fingerprint,
+        }
 
     def register_dataset(
         self,
@@ -165,29 +231,22 @@ class AnalyticsStore:
                 table = pq.read_table(pa.BufferReader(payload))
             except Exception as exc:
                 raise ValueError("verified artifact is not readable Parquet") from exc
-            schema_fingerprint = hashlib.sha256(
-                json.dumps(
-                    [
-                        (field.name, str(field.type), field.nullable)
-                        for field in table.schema
-                    ],
-                    separators=(",", ":"),
-                ).encode()
-            ).hexdigest()
             self._connection.sql("BEGIN TRANSACTION")
             try:
                 self._materialize_arrow(relation, table)
+                fingerprints = self._relation_fingerprints(relation)
                 self._connection.execute(
                     """INSERT INTO bms_dataset_registry
-                       VALUES (?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
                     [
                         dataset_version_id,
                         workspace_id,
                         relation,
                         expected_sha256,
-                        table.num_rows,
-                        table.num_columns,
-                        schema_fingerprint,
+                        fingerprints["row_count"],
+                        fingerprints["column_count"],
+                        fingerprints["schema_fingerprint"],
+                        fingerprints["content_fingerprint"],
                         utc_now(),
                     ],
                 )
@@ -220,22 +279,21 @@ class AnalyticsStore:
             }
         )
         relation = self._relation("ri", run_id, role)
-        fingerprint = hashlib.sha256(
-            table.to_pandas().to_json(orient="records", double_precision=15).encode()
-        ).hexdigest()
         with self._lock:
             self._connection.sql("BEGIN TRANSACTION")
             try:
                 self._materialize_arrow(relation, table)
+                fingerprints = self._relation_fingerprints(relation)
                 self._connection.execute(
-                    "INSERT INTO bms_run_input_registry VALUES (?,?,?,?,?,?)",
+                    "INSERT INTO bms_run_input_registry VALUES (?,?,?,?,?,?,?)",
                     [
                         run_id,
                         role,
                         relation,
                         source_dataset_version_id,
                         len(values),
-                        fingerprint,
+                        fingerprints["schema_fingerprint"],
+                        fingerprints["content_fingerprint"],
                     ],
                 )
                 self._connection.sql("COMMIT")
@@ -259,13 +317,13 @@ class AnalyticsStore:
             else frame
         )
         relation = self._relation("ro", run_id, name)
-        schema_fingerprint = hashlib.sha256(str(table.schema).encode()).hexdigest()
         with self._lock:
             self._connection.sql("BEGIN TRANSACTION")
             try:
                 self._materialize_arrow(relation, table)
+                fingerprints = self._relation_fingerprints(relation)
                 self._connection.execute(
-                    "INSERT INTO bms_run_output_registry VALUES (?,?,?,?,?,?,?)",
+                    "INSERT INTO bms_run_output_registry VALUES (?,?,?,?,?,?,?,?)",
                     [
                         run_id,
                         name,
@@ -273,7 +331,8 @@ class AnalyticsStore:
                         relation,
                         parquet_sha256,
                         table.num_rows,
-                        schema_fingerprint,
+                        fingerprints["schema_fingerprint"],
+                        fingerprints["content_fingerprint"],
                     ],
                 )
                 self._connection.sql("COMMIT")
@@ -483,14 +542,132 @@ class AnalyticsStore:
 
     def verify_relation(self, relation: str, *, expected_rows: int) -> dict[str, Any]:
         with self._lock:
-            if not self._known_relation(relation):
-                return {"ok": False, "reason": "not_registered"}
-            count = int(
-                self._connection.sql(
-                    f"SELECT count(*) FROM {self._quoted(relation)}"
-                ).fetchone()[0]
-            )
-            return {"ok": count == expected_rows, "row_count": count}
+            registry: dict[str, Any] | None = None
+            row = self._connection.execute(
+                """SELECT dataset_version_id,workspace_id,relation_name,row_count,
+                          column_count,schema_fingerprint,content_fingerprint,
+                          parquet_sha256
+                   FROM bms_dataset_registry WHERE relation_name=?""",
+                [relation],
+            ).fetchone()
+            if row is not None:
+                registry = {
+                    "registry_type": "dataset",
+                    "dataset_version_id": str(row[0]),
+                    "workspace_id": str(row[1]),
+                    "relation_name": str(row[2]),
+                    "row_count": int(row[3]),
+                    "column_count": int(row[4]),
+                    "schema_fingerprint": row[5],
+                    "content_fingerprint": row[6],
+                    "parquet_sha256": str(row[7]),
+                }
+            if registry is None:
+                row = self._connection.execute(
+                    """SELECT run_id,logical_role,relation_name,item_count,
+                              schema_fingerprint,content_fingerprint,
+                              source_dataset_version_id
+                       FROM bms_run_input_registry WHERE relation_name=?""",
+                    [relation],
+                ).fetchone()
+                if row is not None:
+                    registry = {
+                        "registry_type": "run_input",
+                        "run_id": str(row[0]),
+                        "logical_role": str(row[1]),
+                        "relation_name": str(row[2]),
+                        "row_count": int(row[3]),
+                        "schema_fingerprint": row[4],
+                        "content_fingerprint": row[5],
+                        "source_dataset_version_id": row[6],
+                    }
+            if registry is None:
+                row = self._connection.execute(
+                    """SELECT run_id,output_name,output_type,relation_name,
+                              parquet_sha256,item_count,schema_fingerprint,
+                              content_fingerprint
+                       FROM bms_run_output_registry WHERE relation_name=?""",
+                    [relation],
+                ).fetchone()
+                if row is not None:
+                    registry = {
+                        "registry_type": "run_output",
+                        "run_id": str(row[0]),
+                        "output_name": str(row[1]),
+                        "output_type": str(row[2]),
+                        "relation_name": str(row[3]),
+                        "parquet_sha256": row[4],
+                        "row_count": int(row[5]),
+                        "schema_fingerprint": row[6],
+                        "content_fingerprint": row[7],
+                    }
+            if registry is None:
+                return {
+                    "ok": False,
+                    "reason": "not_registered",
+                    "mismatches": ["registry"],
+                }
+            try:
+                actual = self._relation_fingerprints(relation)
+            except (duckdb.Error, RuntimeError):
+                return {
+                    **registry,
+                    "ok": False,
+                    "reason": "relation_unavailable",
+                    "mismatches": ["relation"],
+                }
+            mismatches: list[str] = []
+            if (
+                registry["row_count"] != expected_rows
+                or actual["row_count"] != expected_rows
+            ):
+                mismatches.append("row_count")
+            expected_columns = registry.get("column_count")
+            if (
+                expected_columns is not None
+                and actual["column_count"] != expected_columns
+            ):
+                mismatches.append("column_count")
+            for field in ("schema_fingerprint", "content_fingerprint"):
+                if not registry.get(field):
+                    mismatches.append(f"{field}_receipt")
+                elif actual[field] != registry[field]:
+                    mismatches.append(field)
+            return {
+                **registry,
+                **{f"actual_{key}": value for key, value in actual.items()},
+                "ok": not mismatches,
+                "mismatches": mismatches,
+            }
+
+    @contextmanager
+    def completion_guard(self) -> Any:
+        """Hold the analytical writer boundary through metadata terminal CAS."""
+        with self._lock:
+            yield
+
+    def integrity_status(self) -> dict[str, Any]:
+        """Perform bounded live query and exact internal catalog checks."""
+        with self._lock:
+            probe = int(self._connection.sql("SELECT 1").fetchone()[0])
+            version_rows = self._connection.sql(
+                "SELECT version FROM bms_schema_version ORDER BY version"
+            ).fetchall()
+            required = {
+                "bms_dataset_registry",
+                "bms_run_input_registry",
+                "bms_run_output_registry",
+                "bms_schema_version",
+            }
+            tables = {
+                str(row[0])
+                for row in self._connection.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema='main'"
+                ).fetchall()
+            }
+            ok = probe == 1 and version_rows == [(1,)] and required <= tables
+            return {"ok": ok, "schema_version": 1}
 
     def export_relation_parquet(self, relation: str) -> bytes:
         if not self._known_relation(relation):

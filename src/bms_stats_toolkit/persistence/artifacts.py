@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import errno
 import hashlib
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import threading
 import uuid
 from typing import Mapping
 
@@ -63,6 +65,7 @@ class ArtifactStore:
         reject_symlink_components(requested, label="artifact root")
         self.root = requested
         self.staging = self.root / ".staging"
+        self._lock = threading.RLock()
         self._root_fd = os.open(
             self.root,
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
@@ -71,15 +74,25 @@ class ArtifactStore:
         os.close(staging_fd)
 
     def close(self) -> None:
-        descriptor = getattr(self, "_root_fd", -1)
-        if descriptor >= 0:
-            os.close(descriptor)
-            self._root_fd = -1
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            descriptor = getattr(self, "_root_fd", -1)
+            if descriptor >= 0:
+                os.close(descriptor)
+                self._root_fd = -1
+
+    @contextmanager
+    def completion_guard(self):
+        """Exclude store-mediated publication/closure during terminal verification."""
+        with self._lock:
+            yield
 
     def __del__(self) -> None:  # pragma: no cover - best-effort resource cleanup
         try:
             self.close()
-        except OSError:
+        except (AttributeError, OSError):
             pass
 
     def _open_dir_chain(self, parts: tuple[str, ...], *, create: bool) -> int:
@@ -115,7 +128,7 @@ class ArtifactStore:
             raise RuntimeError("artifact relative path escapes trusted root")
         return tuple(relative.parts)
 
-    def put_bytes(
+    def _put_bytes(
         self,
         data: bytes,
         *,
@@ -176,6 +189,16 @@ class ArtifactStore:
             raise RuntimeError("artifact read-after-write verification failed")
         return receipt
 
+    def put_bytes(
+        self,
+        data: bytes,
+        *,
+        kind: str,
+        media_type: str,
+    ) -> ArtifactReceipt:
+        with self._lock:
+            return self._put_bytes(data, kind=kind, media_type=media_type)
+
     def put_json(self, payload: object, *, kind: str) -> ArtifactReceipt:
         data = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -228,6 +251,10 @@ class ArtifactStore:
             os.close(parent_fd)
 
     def read_verified(self, receipt: ArtifactReceipt | Mapping[str, object]) -> bytes:
+        with self._lock:
+            return self._read_verified(receipt)
+
+    def _read_verified(self, receipt: ArtifactReceipt | Mapping[str, object]) -> bytes:
         if isinstance(receipt, ArtifactReceipt):
             expected_hash = receipt.sha256
             expected_size = receipt.byte_size
@@ -243,6 +270,46 @@ class ArtifactStore:
         data = self._read_relative(relative)
         if len(data) != expected_size:
             raise RuntimeError("artifact size verification failed")
-        if hashlib.sha256(data).hexdigest() != expected_hash:
-            raise RuntimeError("artifact hash verification failed")
+        if (
+            len(data) != expected_size
+            or hashlib.sha256(data).hexdigest() != expected_hash
+        ):
+            raise RuntimeError("artifact integrity verification failed")
         return data
+
+    def integrity_status(self) -> dict[str, object]:
+        """Bounded live write/read/unlink probe beneath the trusted staging directory."""
+        with self._lock:
+            if self._root_fd < 0:
+                return {"ok": False, "reason": "closed"}
+            staging_fd = self._open_dir_chain((".staging",), create=False)
+            name = f"probe-{uuid.uuid4().hex}.tmp"
+            try:
+                descriptor = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=staging_fd,
+                )
+                try:
+                    os.write(descriptor, b"ready")
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                descriptor = os.open(
+                    name,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=staging_fd,
+                )
+                try:
+                    ok = os.read(descriptor, 6) == b"ready"
+                finally:
+                    os.close(descriptor)
+                return {"ok": ok}
+            finally:
+                try:
+                    os.unlink(name, dir_fd=staging_fd)
+                    os.fsync(staging_fd)
+                except FileNotFoundError:
+                    pass
+                os.close(staging_fd)

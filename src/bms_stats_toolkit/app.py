@@ -44,10 +44,13 @@ def create_app(
                 "metadata schema and transactional probe verified",
             ),
             "duckdb": lambda: (
-                services.analytics.registry_status()["schema_version"] == 1,
+                bool(services.analytics.integrity_status()["ok"]),
                 "analytical schema and query verified",
             ),
-            "artifacts": lambda: (True, "immutable artifact store configured"),
+            "artifacts": lambda: (
+                bool(services.artifacts.integrity_status()["ok"]),
+                "immutable artifact write/read/remove probe verified",
+            ),
             "reconciliation": lambda: (
                 services.reconciliation_complete,
                 "startup reconciliation complete",
@@ -79,6 +82,17 @@ def create_app(
     application.state.services = services
     application.state.service_error = service_error
     application.include_router(build_health_router(configured, checks))
+
+    @application.exception_handler(Exception)
+    async def internal_error_boundary(_: Request, __: Exception) -> JSONResponse:
+        message = "The service could not complete the request."
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": message,
+                "error": {"code": "internal_error", "message": message},
+            },
+        )
 
     def require_services() -> ServiceContainer:
         current = application.state.services
@@ -118,7 +132,23 @@ def create_app(
 
     @application.get("/api/v1/capabilities")
     def capabilities() -> dict[str, Any]:
-        ready = application.state.services is not None
+        current = application.state.services
+
+        def persistence_probe(probe: Any) -> bool:
+            try:
+                return bool(probe()["ok"])
+            except Exception:
+                return False
+
+        sqlite_ready = current is not None and persistence_probe(
+            current.metadata.integrity_status
+        )
+        duckdb_ready = current is not None and persistence_probe(
+            current.analytics.integrity_status
+        )
+        artifacts_ready = current is not None and persistence_probe(
+            current.artifacts.integrity_status
+        )
         return {
             "api_version": "v1",
             "registry_version": REGISTRY_VERSION,
@@ -127,15 +157,18 @@ def create_app(
                 "required": True,
                 "sqlite": {
                     "role": "metadata_control",
-                    "schema_version": 1,
-                    "ready": ready,
+                    "schema_version": 3,
+                    "ready": sqlite_ready,
                 },
                 "duckdb": {
                     "role": "analytical",
                     "schema_version": 1,
-                    "ready": ready,
+                    "ready": duckdb_ready,
                 },
-                "artifacts": {"role": "immutable_bytes", "ready": ready},
+                "artifacts": {
+                    "role": "immutable_bytes",
+                    "ready": artifacts_ready,
+                },
             },
             "execution": {
                 "durable_by_default": True,
@@ -440,7 +473,9 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=409, detail="run evidence is unavailable"
+            ) from exc
 
     @application.get("/api/v1/runs/{run_id}/events")
     def run_events(run_id: str) -> dict[str, Any]:
@@ -510,7 +545,10 @@ def create_app(
         try:
             data = current.artifacts.read_verified(artifact)
         except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=409,
+                detail="artifact evidence is unavailable or failed verification",
+            ) from exc
         return Response(
             content=data,
             media_type=artifact["media_type"],

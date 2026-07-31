@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 import platform
+import re
 from typing import TYPE_CHECKING, Any, Mapping
 
 import numpy as np
@@ -25,8 +26,10 @@ from bms_stats_toolkit.execution import (
 from bms_stats_toolkit.persistence.analytics import AnalyticsStore
 from bms_stats_toolkit.persistence.artifacts import ArtifactReceipt, ArtifactStore
 from bms_stats_toolkit.persistence.metadata import (
+    DEFAULT_WORKSPACE_ID,
     MetadataStore,
     canonical_json,
+    new_id,
     utc_now,
 )
 
@@ -61,6 +64,49 @@ _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
         "NumPy process-capability equations",
     ),
 }
+
+PUBLIC_VALIDATION_MESSAGE = "The statistical request was rejected."
+PUBLIC_EXECUTION_MESSAGE = "The statistical execution could not be completed."
+_RUN_REQUEST_FIELDS = frozenset(
+    {
+        "schema_version",
+        "workspace_id",
+        "dataset_version_id",
+        "tool_id",
+        "inputs",
+        "variables",
+        "parameters",
+    }
+)
+_SAFE_VALIDATION_DETAIL = re.compile(
+    r"^input(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\])*(?: "
+    r"(?:must|is missing required fields:|has unexpected fields:).*)$"
+)
+_SAFE_RESULT_DETAIL = re.compile(
+    r"^tool produced non-finite scientific output at "
+    r"result(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\])*; "
+    r"input scale or variation is unsupported$"
+)
+_SENSITIVE_VALIDATION_DETAIL = re.compile(
+    r"[/\\]|\b(?:attach|credential|delete|insert|password|secret|select|sqlite|token|update)\b",
+    re.IGNORECASE,
+)
+
+
+def _public_validation_detail(exc: BaseException) -> str:
+    detail = str(exc)
+    if (
+        len(detail) <= 300
+        and not _SENSITIVE_VALIDATION_DETAIL.search(detail)
+        and (
+            _SAFE_VALIDATION_DETAIL.fullmatch(detail)
+            or _SAFE_RESULT_DETAIL.fullmatch(detail)
+            or detail == "t-test is undefined for zero-variance data"
+        )
+    ):
+        return detail
+    return PUBLIC_VALIDATION_MESSAGE
+
 
 _FIXED_CHOICES: dict[str, dict[str, Any]] = {
     "inference.one_sample_t": {
@@ -278,9 +324,19 @@ class RunService:
         workspace_id = request.get("workspace_id", "ws_default")
         if not isinstance(workspace_id, str):
             raise ValueError("workspace_id must be a string")
+        if self.metadata.get_workspace(workspace_id) is None:
+            raise KeyError("workspace does not exist")
         dataset_version_id = request.get("dataset_version_id")
         if dataset_version_id is not None and not isinstance(dataset_version_id, str):
             raise ValueError("dataset_version_id must be a string")
+        if dataset_version_id is not None:
+            dataset = self.metadata.get_dataset_version(dataset_version_id)
+            if dataset is None:
+                raise KeyError("dataset version does not exist")
+            if dataset["workspace_id"] != workspace_id:
+                raise ValueError(
+                    "dataset version ownership does not match run workspace"
+                )
         inputs = request.get("inputs")
         dataset_bound: set[str] = set()
         if inputs is None and dataset_version_id is not None:
@@ -309,6 +365,65 @@ class RunService:
         if not isinstance(inputs, dict):
             raise ValueError("inputs must be an object")
         return workspace_id, tool_id, dict(inputs), dataset_version_id, dataset_bound
+
+    @staticmethod
+    def _validate_request_envelope(request: Mapping[str, Any]) -> None:
+        if set(request) - _RUN_REQUEST_FIELDS:
+            raise ValueError("unknown run request field")
+        if request.get("schema_version", "1.0") != "1.0":
+            raise ValueError("unsupported run request schema version")
+
+    def _reject_admission(
+        self,
+        request: Mapping[str, Any],
+        *,
+        original_bytes: bytes,
+        actor: str,
+    ) -> dict[str, Any]:
+        requested_workspace = request.get("workspace_id", DEFAULT_WORKSPACE_ID)
+        workspace_id = (
+            requested_workspace
+            if isinstance(requested_workspace, str)
+            and self.metadata.get_workspace(requested_workspace) is not None
+            else DEFAULT_WORKSPACE_ID
+        )
+        requested_tool = request.get("tool_id")
+        tool_id = (
+            requested_tool
+            if isinstance(requested_tool, str) and 1 <= len(requested_tool) <= 200
+            else "invalid.request"
+        )
+        run_id = new_id("run")
+        request_hash = hashlib.sha256(original_bytes).hexdigest()
+        original = self.artifacts.put_bytes(
+            original_bytes, kind="request_original", media_type="application/json"
+        )
+        error = {
+            "schema_version": "1.0",
+            "run_id": run_id,
+            "workspace_id": workspace_id,
+            "status": "rejected",
+            "error": {
+                "code": "validation_error",
+                "message": PUBLIC_VALIDATION_MESSAGE,
+            },
+        }
+        error_receipt = self.artifacts.put_json(error, kind="error")
+        self.metadata.create_rejected_run(
+            run_id=run_id,
+            workspace_id=workspace_id,
+            tool_id=tool_id,
+            tool_version="1.0.0",
+            request_hash=request_hash,
+            actor=actor,
+            original_artifact=original.as_record(
+                workspace_id=workspace_id, run_id=run_id
+            ),
+            error_artifact=error_receipt.as_record(
+                workspace_id=workspace_id, run_id=run_id
+            ),
+        )
+        return error
 
     def execute_legacy(
         self,
@@ -342,13 +457,22 @@ class RunService:
         rerun_of_run_id: str | None = None,
         legacy: bool = False,
     ) -> dict[str, Any]:
-        (
-            workspace_id,
-            tool_id,
-            inputs,
-            dataset_version_id,
-            dataset_bound,
-        ) = self._request_parts(request)
+        raw = (
+            original_bytes
+            if original_bytes is not None
+            else canonical_json(request).encode()
+        )
+        try:
+            self._validate_request_envelope(request)
+            (
+                workspace_id,
+                tool_id,
+                inputs,
+                dataset_version_id,
+                dataset_bound,
+            ) = self._request_parts(request)
+        except (KeyError, OverflowError, TypeError, ValueError):
+            return self._reject_admission(request, original_bytes=raw, actor=actor)
         canonical_request = {
             "schema_version": "1.0",
             "workspace_id": workspace_id,
@@ -391,11 +515,6 @@ class RunService:
                 rerun_of_run_id=rerun_of_run_id,
             )
         run_id = str(run["run_id"])
-        raw = (
-            original_bytes
-            if original_bytes is not None
-            else canonical_json(request).encode()
-        )
         original = self.artifacts.put_bytes(
             raw, kind="request_original", media_type="application/json"
         )
@@ -588,20 +707,20 @@ class RunService:
         actor: str,
         terminal_status: str,
     ) -> dict[str, Any]:
+        code = (
+            "validation_error" if terminal_status == "rejected" else "execution_error"
+        )
+        public_message = (
+            _public_validation_detail(exc)
+            if terminal_status == "rejected"
+            else PUBLIC_EXECUTION_MESSAGE
+        )
         error = {
             "schema_version": "1.0",
             "run_id": run_id,
             "workspace_id": workspace_id,
             "status": terminal_status,
-            "error": {
-                "code": (
-                    "validation_error"
-                    if terminal_status == "rejected"
-                    else "execution_error"
-                ),
-                "message": str(exc),
-                "type": type(exc).__name__,
-            },
+            "error": {"code": code, "message": public_message},
         }
         receipt = self.artifacts.put_json(error, kind="error")
         self.metadata.register_artifact(
@@ -658,12 +777,11 @@ class RunService:
             self.metadata.register_artifact(
                 parquet.as_record(workspace_id=workspace_id, run_id=run_id)
             )
-            registry_rows = self.analytics.query_relation(
-                relation, limit=max(1, len(value))
+            relation_receipt = self.analytics.verify_relation(
+                relation, expected_rows=len(value)
             )
-            fingerprint = hashlib.sha256(
-                canonical_json(registry_rows).encode()
-            ).hexdigest()
+            if not relation_receipt["ok"]:
+                raise RuntimeError("run input relation registration failed")
             self.metadata.record_run_input(
                 {
                     "run_id": run_id,
@@ -673,7 +791,9 @@ class RunService:
                     "duckdb_column_key": "value",
                     "row_locator_artifact_id": parquet.artifact_id,
                     "item_count": len(value),
-                    "content_fingerprint": fingerprint,
+                    "content_fingerprint": relation_receipt["content_fingerprint"],
+                    "schema_fingerprint": relation_receipt["schema_fingerprint"],
+                    "row_locator_sha256": parquet.sha256,
                 }
             )
             receipts.append(parquet)
@@ -743,6 +863,11 @@ class RunService:
                         column: str(dtype) for column, dtype in frame.dtypes.items()
                     },
                 }
+                relation_receipt = self.analytics.verify_relation(
+                    relation, expected_rows=len(value)
+                )
+                if not relation_receipt["ok"]:
+                    raise RuntimeError("run output relation registration failed")
                 self.metadata.record_run_output(
                     {
                         "run_id": run_id,
@@ -754,6 +879,8 @@ class RunService:
                         "media_type": parquet.media_type,
                         "item_count": len(value),
                         "schema": record["schema"],
+                        "schema_fingerprint": relation_receipt["schema_fingerprint"],
+                        "content_fingerprint": relation_receipt["content_fingerprint"],
                     }
                 )
                 receipts.append(parquet)

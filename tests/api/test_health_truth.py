@@ -50,7 +50,7 @@ def test_default_readiness_truthfully_reports_required_durable_stores(
             {
                 "id": "artifacts",
                 "ready": True,
-                "detail": "immutable artifact store configured",
+                "detail": "immutable artifact write/read/remove probe verified",
             },
             {
                 "id": "reconciliation",
