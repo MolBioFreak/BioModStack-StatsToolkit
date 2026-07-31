@@ -10,6 +10,7 @@ from bms_stats_toolkit.persistence.artifacts import ArtifactStore
 from bms_stats_toolkit.persistence.metadata import MetadataStore
 from bms_stats_toolkit.services.coordination import MutationGate
 from bms_stats_toolkit.services.datasets import DatasetService
+from bms_stats_toolkit.services.portable import PortableWorkspaceService
 from bms_stats_toolkit.services.reconciliation import ReconciliationService
 from bms_stats_toolkit.services.recovery import RecoveryService
 from bms_stats_toolkit.services.runs import RunService
@@ -28,6 +29,7 @@ class ServiceContainer:
     runs: RunService
     reconciler: ReconciliationService
     recovery: RecoveryService
+    portable: PortableWorkspaceService
     reconciliation_complete: bool = False
     reconciliation_report: dict[str, object] | None = None
 
@@ -68,6 +70,13 @@ class ServiceContainer:
         recovery = RecoveryService(
             settings, metadata, artifacts, analytics, coordination
         )
+        portable = PortableWorkspaceService(
+            settings=settings,
+            metadata=metadata,
+            analytics=analytics,
+            artifacts=artifacts,
+            coordination=coordination,
+        )
         container = cls(
             settings=settings,
             metadata=metadata,
@@ -79,6 +88,7 @@ class ServiceContainer:
             runs=runs,
             reconciler=reconciler,
             recovery=recovery,
+            portable=portable,
         )
         try:
             container.reconciliation_report = reconciler.reconcile()

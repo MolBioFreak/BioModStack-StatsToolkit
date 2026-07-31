@@ -176,9 +176,22 @@ def transform_operation_schema(settings: Settings) -> dict[str, Any]:
                 "column_id": deepcopy(column_id),
                 "operator": {
                     "type": "string",
-                    "enum": ["eq", "ne", "gt", "gte", "lt", "lte", "in"],
+                    "enum": ["eq", "ne", "gt", "gte", "lt", "lte"],
                 },
                 "value": {},
+            },
+            ("column_id", "operator", "value"),
+        ),
+        operation(
+            "filter",
+            {
+                "column_id": deepcopy(column_id),
+                "operator": {"const": "in"},
+                "value": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": settings.max_vector_items,
+                },
             },
             ("column_id", "operator", "value"),
         ),

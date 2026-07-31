@@ -69,6 +69,13 @@ class ApiResponseError(Exception):
         self.payload = payload
 
 
+class _RejectRedirects(loopback_http.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
+
+
 class LoopbackApiClient:
     """Bounded client for the one canonical REST persistence owner."""
 
@@ -94,6 +101,9 @@ class LoopbackApiClient:
         )
         self.base_url = f"http://{host}:{port}"
         self.maximum_response_bytes = maximum_response_bytes
+        self._opener = loopback_http.build_opener(
+            loopback_http.ProxyHandler({}), _RejectRedirects()
+        )
 
     def request(
         self,
@@ -153,7 +163,7 @@ class LoopbackApiClient:
             headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
         request = loopback_http.Request(url, data=body, headers=headers, method=method)
         try:
-            with loopback_http.urlopen(request, timeout=30) as response:
+            with self._opener.open(request, timeout=30) as response:
                 raw = response.read(self.maximum_response_bytes + 1)
                 if len(raw) > self.maximum_response_bytes:
                     raise McpError(
@@ -276,6 +286,11 @@ def build_tool_definitions(settings: Settings) -> tuple[dict[str, Any], ...]:
         (
             "stats_get_workspace",
             "Get one durable workspace.",
+            _object_schema({"workspace_id": deepcopy(_STRING_ID)}, ("workspace_id",)),
+        ),
+        (
+            "stats_export_workspace",
+            "Create a deterministic portable workspace bundle and download identity.",
             _object_schema({"workspace_id": deepcopy(_STRING_ID)}, ("workspace_id",)),
         ),
         (
@@ -572,6 +587,18 @@ class StdioMcpServer:
             if name == "stats_get_workspace":
                 workspace_id = quote(arguments["workspace_id"], safe="")
                 return self.api.request("GET", f"/api/v1/workspaces/{workspace_id}")
+            if name == "stats_export_workspace":
+                workspace_id = quote(arguments["workspace_id"], safe="")
+                result = self.api.request(
+                    "POST", f"/api/v1/workspaces/{workspace_id}/export", json_body={}
+                )
+                route = str(result.pop("download_url"))
+                result["download_identity"] = {
+                    "artifact_id": result["artifact_id"],
+                    "transport": "rest",
+                    "route": route,
+                }
+                return result
             if name == "stats_import_dataset":
                 content = arguments["content"]
                 if arguments["encoding"] == "base64":

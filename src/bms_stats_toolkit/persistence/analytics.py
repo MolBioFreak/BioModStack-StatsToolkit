@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import duckdb
 import pandas as pd
@@ -670,14 +670,192 @@ class AnalyticsStore:
             return {"ok": ok, "schema_version": 1}
 
     def export_relation_parquet(self, relation: str) -> bytes:
-        if not self._known_relation(relation):
-            raise KeyError("unknown analytical relation")
-        table = self._connection.sql(
-            f"SELECT * FROM {self._quoted(relation)}"
-        ).to_arrow_table()
-        sink = pa.BufferOutputStream()
-        pq.write_table(table, sink)
-        return sink.getvalue().to_pybytes()
+        with self._lock:
+            if not self._known_relation(relation):
+                raise KeyError("unknown analytical relation")
+            table = self._live_relation_table(relation)
+            sink = pa.BufferOutputStream()
+            pq.write_table(
+                table.combine_chunks(),
+                sink,
+                compression="NONE",
+                use_dictionary=False,
+                write_statistics=True,
+            )
+            return sink.getvalue().to_pybytes()
+
+    def _materialize_portable_relation(
+        self,
+        descriptor: Mapping[str, Any],
+        payload: bytes,
+        *,
+        max_relation_bytes: int,
+        allow_existing: bool,
+    ) -> str:
+        required = {
+            "registry_type",
+            "relation_name",
+            "row_count",
+            "schema_fingerprint",
+            "content_fingerprint",
+        }
+        registry_type = descriptor.get("registry_type")
+        extras = {
+            "dataset": {
+                "dataset_version_id",
+                "workspace_id",
+                "column_count",
+                "parquet_sha256",
+            },
+            "run_input": {"run_id", "logical_role", "source_dataset_version_id"},
+            "run_output": {"run_id", "output_name", "output_type", "parquet_sha256"},
+        }
+        if (
+            registry_type not in extras
+            or set(descriptor) != required | extras[registry_type]
+        ):
+            raise ValueError("portable bundle relation receipt schema is invalid")
+        relation = str(descriptor["relation_name"])
+        expected_relation = {
+            "dataset": self._relation("ds", str(descriptor.get("dataset_version_id"))),
+            "run_input": self._relation(
+                "ri", str(descriptor.get("run_id")), str(descriptor.get("logical_role"))
+            ),
+            "run_output": self._relation(
+                "ro", str(descriptor.get("run_id")), str(descriptor.get("output_name"))
+            ),
+        }[str(registry_type)]
+        if relation != expected_relation:
+            raise ValueError("portable bundle relation identity conflicts")
+        if self._known_relation(relation):
+            if not allow_existing:
+                raise ValueError("portable bundle relation identity conflicts")
+            existing = self.verify_relation(
+                relation, expected_rows=int(descriptor["row_count"])
+            )
+            compared = set(required | extras[str(registry_type)]) - {"column_count"}
+            if not existing["ok"] or any(
+                existing.get(field) != descriptor[field] for field in compared
+            ):
+                raise ValueError("portable bundle relation identity conflicts")
+            if (
+                registry_type == "dataset"
+                and existing.get("column_count") != descriptor["column_count"]
+            ):
+                raise ValueError("portable bundle relation identity conflicts")
+            return relation
+        try:
+            table = pq.read_table(pa.BufferReader(payload))
+        except Exception as exc:
+            raise ValueError(
+                "portable bundle relation is not readable Parquet"
+            ) from exc
+        if table.nbytes > max_relation_bytes:
+            raise ValueError("portable bundle relation exceeds decompressed limit")
+        self._materialize_arrow(relation, table)
+        actual = self._relation_fingerprints(relation)
+        for field in ("row_count", "schema_fingerprint", "content_fingerprint"):
+            if actual[field] != descriptor[field]:
+                raise ValueError(
+                    "portable bundle relation receipt contradicts its data"
+                )
+        if registry_type == "dataset":
+            if actual["column_count"] != descriptor["column_count"]:
+                raise ValueError(
+                    "portable bundle relation receipt contradicts its schema"
+                )
+            self._connection.execute(
+                "INSERT INTO bms_dataset_registry VALUES (?,?,?,?,?,?,?,?,?)",
+                [
+                    descriptor["dataset_version_id"],
+                    descriptor["workspace_id"],
+                    relation,
+                    descriptor["parquet_sha256"],
+                    descriptor["row_count"],
+                    descriptor["column_count"],
+                    descriptor["schema_fingerprint"],
+                    descriptor["content_fingerprint"],
+                    utc_now(),
+                ],
+            )
+        elif registry_type == "run_input":
+            self._connection.execute(
+                "INSERT INTO bms_run_input_registry VALUES (?,?,?,?,?,?,?)",
+                [
+                    descriptor["run_id"],
+                    descriptor["logical_role"],
+                    relation,
+                    descriptor["source_dataset_version_id"],
+                    descriptor["row_count"],
+                    descriptor["schema_fingerprint"],
+                    descriptor["content_fingerprint"],
+                ],
+            )
+        else:
+            self._connection.execute(
+                "INSERT INTO bms_run_output_registry VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    descriptor["run_id"],
+                    descriptor["output_name"],
+                    descriptor["output_type"],
+                    relation,
+                    descriptor["parquet_sha256"],
+                    descriptor["row_count"],
+                    descriptor["schema_fingerprint"],
+                    descriptor["content_fingerprint"],
+                ],
+            )
+        return relation
+
+    def import_portable_relations(
+        self,
+        relations: Sequence[tuple[Mapping[str, Any], bytes]],
+        *,
+        max_relation_bytes: int,
+        validate_only: bool = False,
+    ) -> list[str]:
+        """Validate or atomically publish a complete portable relation set."""
+        with self._lock:
+            self._connection.sql("BEGIN TRANSACTION")
+            imported: list[str] = []
+            try:
+                for descriptor, payload in relations:
+                    imported.append(
+                        self._materialize_portable_relation(
+                            descriptor,
+                            payload,
+                            max_relation_bytes=max_relation_bytes,
+                            allow_existing=validate_only,
+                        )
+                    )
+                self._connection.sql("ROLLBACK" if validate_only else "COMMIT")
+            except Exception:
+                self._connection.sql("ROLLBACK")
+                raise
+            return imported
+
+    def remove_portable_relations(self, relations: list[str]) -> None:
+        """Compensate a relation set when later metadata publication fails."""
+        with self._lock:
+            self._connection.sql("BEGIN TRANSACTION")
+            try:
+                for relation in relations:
+                    for registry in (
+                        "bms_dataset_registry",
+                        "bms_run_input_registry",
+                        "bms_run_output_registry",
+                    ):
+                        self._connection.execute(
+                            f"DELETE FROM {self._quoted(registry)} WHERE relation_name=?",
+                            [relation],
+                        )
+                    self._connection.sql(
+                        f"DROP TABLE IF EXISTS {self._quoted(relation)}"
+                    )
+                self._connection.sql("COMMIT")
+            except Exception:
+                self._connection.sql("ROLLBACK")
+                raise
 
     def registry_status(self) -> dict[str, int]:
         with self._lock:

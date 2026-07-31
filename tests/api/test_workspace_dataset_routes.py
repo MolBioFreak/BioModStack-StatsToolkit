@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from starlette.types import Message
 
 from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
@@ -123,6 +126,108 @@ def test_dataset_rest_inline_and_file_import_inspection_and_transform(
             ]
             == 3
         )
+
+
+def test_multipart_limit_precedes_form_parsing_for_declared_and_chunked_bodies(
+    tmp_path: Path,
+) -> None:
+    maximum = 256
+    application = create_app(
+        settings=Settings.from_root(
+            tmp_path / "state",
+            backup_root=tmp_path / "backups",
+            max_upload_bytes=maximum,
+        )
+    )
+    boundary = "bms-boundary"
+    payload = (
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="workspace_id"\r\n\r\n'
+            "ws_default\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="large.csv"\r\n'
+            "Content-Type: text/csv\r\n\r\n"
+        ).encode()
+        + (b"1,2\n" * 1024)
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
+
+    async def invoke(*, declared_length: bool) -> tuple[int, int, bytes]:
+        chunks = [payload[index : index + 64] for index in range(0, len(payload), 64)]
+        reads = 0
+        consumed = 0
+        messages: list[Message] = []
+
+        async def receive() -> Message:
+            nonlocal reads, consumed
+            reads += 1
+            chunk = chunks.pop(0) if chunks else b""
+            consumed += len(chunk)
+            return {
+                "type": "http.request",
+                "body": chunk,
+                "more_body": bool(chunks),
+            }
+
+        async def send(message: Message) -> None:
+            messages.append(message)
+
+        headers = [
+            (b"content-type", f"multipart/form-data; boundary={boundary}".encode()),
+        ]
+        if declared_length:
+            headers.append((b"content-length", str(len(payload)).encode()))
+        await application(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/v1/datasets/import",
+                "raw_path": b"/api/v1/datasets/import",
+                "query_string": b"",
+                "headers": headers,
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 18181),
+            },
+            receive,
+            send,
+        )
+        status = next(
+            message["status"]
+            for message in messages
+            if message["type"] == "http.response.start"
+        )
+        response = b"".join(
+            bytes(message.get("body", b""))
+            for message in messages
+            if message["type"] == "http.response.body"
+        )
+        assert reads == 0 if declared_length else reads > 0
+        return status, consumed, response
+
+    declared_status, declared_consumed, declared_response = asyncio.run(
+        invoke(declared_length=True)
+    )
+    assert declared_status == 413
+    assert declared_consumed == 0
+    assert (
+        json.loads(declared_response)["detail"]
+        == "request body exceeds configured maximum"
+    )
+
+    chunked_status, chunked_consumed, chunked_response = asyncio.run(
+        invoke(declared_length=False)
+    )
+    assert chunked_status == 413
+    assert maximum < chunked_consumed <= maximum + 64
+    assert chunked_consumed < len(payload)
+    assert (
+        json.loads(chunked_response)["detail"]
+        == "request body exceeds configured maximum"
+    )
 
 
 def test_canonical_dataset_bound_run_resolves_stable_column_ids(tmp_path: Path) -> None:

@@ -143,6 +143,62 @@ def test_validation_failure_is_a_durable_rejected_run(tmp_path: Path) -> None:
         assert detail.json()["error"]["code"] == "validation_error"
 
 
+def test_completed_runtime_and_admission_rejections_expose_stored_deployment_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = Settings.from_root(
+        tmp_path / "state",
+        backup_root=tmp_path / "backups",
+        source_revision=SOURCE_REVISION,
+        image_digest=IMAGE_DIGEST,
+    )
+    with TestClient(create_app(settings=settings)) as first:
+        completed = first.post(
+            "/api/v1/runs",
+            json={
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [9, 10, 11], "population_mean": 10},
+            },
+        ).json()
+        runtime_rejected = first.post(
+            "/api/v1/runs",
+            json={
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [10, 10], "population_mean": 10},
+            },
+        ).json()
+        admission_rejected = first.post(
+            "/api/v1/runs",
+            json={
+                "workspace_id": "ws_default",
+                "tool_id": "unknown.tool",
+                "inputs": {},
+            },
+        ).json()
+        assert runtime_rejected["status"] == "rejected"
+        assert admission_rejected["status"] == "rejected"
+
+    monkeypatch.setenv("BMS_STATS_SOURCE_REVISION", "f" * 40)
+    monkeypatch.setenv("BMS_STATS_IMAGE_DIGEST", "sha256:" + "e" * 64)
+    expected = {
+        "source_revision": SOURCE_REVISION,
+        "image_digest": IMAGE_DIGEST,
+    }
+    with TestClient(create_app(settings=settings)) as reopened:
+        listed = {
+            item["run_id"]: item
+            for item in reopened.get("/api/v1/runs?limit=10").json()["runs"]
+        }
+        for created in (completed, runtime_rejected, admission_rejected):
+            detail = reopened.get(f"/api/v1/runs/{created['run_id']}").json()
+            assert detail["deployment"] == expected
+            assert listed[created["run_id"]]["deployment"] == expected
+            if detail["status"] == "rejected":
+                assert detail["provenance"]["runtime"] == expected
+
+
 def test_idempotency_replays_across_independent_app_instances_and_conflicts(
     tmp_path: Path,
 ) -> None:

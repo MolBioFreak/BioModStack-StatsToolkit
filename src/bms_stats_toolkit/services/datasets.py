@@ -1396,8 +1396,10 @@ class DatasetService:
                 elif operator == "not_null":
                     mask = series.notna()
                 elif operator == "in":
-                    if not isinstance(value, list):
-                        raise ValueError("in filter requires a bounded value list")
+                    if not isinstance(value, list) or not value:
+                        raise ValueError(
+                            "in filter requires a non-empty bounded value list"
+                        )
                     if len(value) > self.settings.max_vector_items:
                         raise ValueError(
                             "filter value list exceeds configured vector limit"

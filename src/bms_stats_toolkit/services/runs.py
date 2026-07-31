@@ -409,9 +409,19 @@ class RunService:
             "run_id": run_id,
             "workspace_id": workspace_id,
             "status": "rejected",
+            "deployment": {
+                "source_revision": self.source_revision,
+                "image_digest": self.image_digest,
+            },
             "error": {
                 "code": "validation_error",
                 "message": PUBLIC_VALIDATION_MESSAGE,
+            },
+            "provenance": {
+                "runtime": {
+                    "source_revision": self.source_revision,
+                    "image_digest": self.image_digest,
+                }
             },
         }
         error_receipt = self.artifacts.put_json(error, kind="error")
@@ -422,6 +432,8 @@ class RunService:
             tool_version="1.0.0",
             request_hash=request_hash,
             actor=actor,
+            source_revision=self.source_revision,
+            image_digest=self.image_digest,
             original_artifact=original.as_record(
                 workspace_id=workspace_id, run_id=run_id
             ),
@@ -541,6 +553,8 @@ class RunService:
                 updates={
                     "original_request_artifact_id": original.artifact_id,
                     "original_request_hash": original.sha256,
+                    "source_revision": self.source_revision,
+                    "image_digest": self.image_digest,
                 },
             )
             current_status = "validating"
@@ -608,6 +622,10 @@ class RunService:
                 "workspace_id": workspace_id,
                 "rerun_of_run_id": rerun_of_run_id,
                 "status": "completed",
+                "deployment": {
+                    "source_revision": self.source_revision,
+                    "image_digest": self.image_digest,
+                },
                 "tool": {"id": tool_id, "version": "1.0.0"},
                 "tool_id": tool_id,
                 "tool_version": "1.0.0",
@@ -731,7 +749,17 @@ class RunService:
             "run_id": run_id,
             "workspace_id": workspace_id,
             "status": terminal_status,
+            "deployment": {
+                "source_revision": self.source_revision,
+                "image_digest": self.image_digest,
+            },
             "error": {"code": code, "message": public_message},
+            "provenance": {
+                "runtime": {
+                    "source_revision": self.source_revision,
+                    "image_digest": self.image_digest,
+                }
+            },
         }
         receipt = self.artifacts.put_json(error, kind="error")
         self.metadata.register_artifact(
@@ -985,6 +1013,10 @@ class RunService:
             "sha256": artifact["sha256"],
             "size_bytes": artifact["size_bytes"],
         }
+        payload["deployment"] = {
+            "source_revision": run["source_revision"],
+            "image_digest": run["image_digest"],
+        }
         return payload
 
     @staticmethod
@@ -1002,6 +1034,10 @@ class RunService:
             "started_at": run["started_at"],
             "completed_at": run["completed_at"],
             "failed_at": run["failed_at"],
+            "deployment": {
+                "source_revision": run["source_revision"],
+                "image_digest": run["image_digest"],
+            },
         }
 
     def list(

@@ -22,7 +22,7 @@ import uuid
 
 from bms_stats_toolkit.config import reject_symlink_components
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_WORKSPACE_ID = "ws_default"
 TERMINAL_STATUSES = {"completed", "rejected", "failed", "recovery_required"}
 ALLOWED_TRANSITIONS = {
@@ -32,6 +32,23 @@ ALLOWED_TRANSITIONS = {
     "running": {"materializing", "rejected", "failed", "recovery_required"},
     "materializing": {"completed", "failed", "recovery_required"},
 }
+PORTABLE_TABLES = (
+    "workspaces",
+    "sources",
+    "datasets",
+    "dataset_versions",
+    "columns",
+    "column_lineage",
+    "row_lineage",
+    "runs",
+    "run_parameters",
+    "run_inputs",
+    "run_outputs",
+    "artifacts",
+    "run_events",
+    "idempotency_claims",
+    "audit_records",
+)
 
 
 def utc_now() -> str:
@@ -144,6 +161,7 @@ class MetadataStore:
             (1, "initial", "001_initial.sql"),
             (2, "dataset_saga_lineage", "002_dataset_saga_lineage.sql"),
             (3, "run_evidence_fingerprints", "003_run_evidence_fingerprints.sql"),
+            (4, "portable_workspaces", "004_portable_workspaces.sql"),
         )
 
     def _verify_migration_ledger(self) -> None:
@@ -439,6 +457,8 @@ class MetadataStore:
         tool_version: str,
         request_hash: str,
         actor: str,
+        source_revision: str,
+        image_digest: str,
         original_artifact: Mapping[str, Any],
         error_artifact: Mapping[str, Any],
     ) -> dict[str, Any]:
@@ -457,8 +477,9 @@ class MetadataStore:
                    (run_id,workspace_id,tool_id,tool_version,schema_version,status,
                     canonical_request_hash,original_request_artifact_id,
                     original_request_hash,error_artifact_id,error_hash,failed_at,
-                    created_at,application_version,error_count,revision)
-                   VALUES (?,?,?,?,?,'rejected',?,?,?,?,?,?,?,?,1,2)""",
+                    created_at,application_version,source_revision,image_digest,
+                    error_count,revision)
+                   VALUES (?,?,?,?,?,'rejected',?,?,?,?,?,?,?,?,?,?,1,2)""",
                 (
                     run_id,
                     workspace_id,
@@ -473,6 +494,8 @@ class MetadataStore:
                     now,
                     now,
                     self.application_version,
+                    source_revision,
+                    image_digest,
                 ),
             )
             self._insert_artifact(connection, original_artifact)
@@ -1803,6 +1826,339 @@ class MetadataStore:
                 utc_now(),
             ),
         )
+
+    def export_workspace_snapshot(self, workspace_id: str) -> dict[str, Any]:
+        """Read one complete workspace projection under the metadata writer lock."""
+        queries = {
+            "workspaces": (
+                "SELECT * FROM workspaces WHERE workspace_id=?",
+                (workspace_id,),
+            ),
+            "sources": ("SELECT * FROM sources WHERE workspace_id=?", (workspace_id,)),
+            "datasets": (
+                "SELECT * FROM datasets WHERE workspace_id=?",
+                (workspace_id,),
+            ),
+            "dataset_versions": (
+                "SELECT * FROM dataset_versions WHERE workspace_id=?",
+                (workspace_id,),
+            ),
+            "columns": (
+                "SELECT c.* FROM columns c JOIN dataset_versions v "
+                "ON v.dataset_version_id=c.dataset_version_id WHERE v.workspace_id=?",
+                (workspace_id,),
+            ),
+            "column_lineage": (
+                "SELECT l.* FROM column_lineage l JOIN dataset_versions v "
+                "ON v.dataset_version_id=l.child_dataset_version_id WHERE v.workspace_id=?",
+                (workspace_id,),
+            ),
+            "row_lineage": (
+                "SELECT l.* FROM row_lineage l JOIN dataset_versions v "
+                "ON v.dataset_version_id=l.child_dataset_version_id WHERE v.workspace_id=?",
+                (workspace_id,),
+            ),
+            "runs": ("SELECT * FROM runs WHERE workspace_id=?", (workspace_id,)),
+            "run_parameters": (
+                "SELECT p.* FROM run_parameters p JOIN runs r ON r.run_id=p.run_id "
+                "WHERE r.workspace_id=?",
+                (workspace_id,),
+            ),
+            "run_inputs": (
+                "SELECT i.* FROM run_inputs i JOIN runs r ON r.run_id=i.run_id "
+                "WHERE r.workspace_id=?",
+                (workspace_id,),
+            ),
+            "run_outputs": (
+                "SELECT o.* FROM run_outputs o JOIN runs r ON r.run_id=o.run_id "
+                "WHERE r.workspace_id=?",
+                (workspace_id,),
+            ),
+            "artifacts": (
+                "SELECT * FROM artifacts WHERE workspace_id=? "
+                "AND kind NOT IN ('workspace_bundle','workspace_bundle_source')",
+                (workspace_id,),
+            ),
+            "run_events": (
+                "SELECT e.* FROM run_events e JOIN runs r ON r.run_id=e.run_id "
+                "WHERE r.workspace_id=?",
+                (workspace_id,),
+            ),
+            "idempotency_claims": (
+                "SELECT c.* FROM idempotency_claims c JOIN runs r ON r.run_id=c.run_id "
+                "WHERE r.workspace_id=?",
+                (workspace_id,),
+            ),
+            "audit_records": (
+                "SELECT * FROM audit_records WHERE workspace_id=? "
+                "AND operation NOT IN ('workspace.export','workspace.import')",
+                (workspace_id,),
+            ),
+        }
+        with self._writer_lock:
+            connection = self._connect(readonly=True)
+            try:
+                connection.execute("BEGIN")
+                tables = {
+                    table: sorted(
+                        (
+                            dict(row)
+                            for row in connection.execute(sql, parameters).fetchall()
+                        ),
+                        key=canonical_json,
+                    )
+                    for table, (sql, parameters) in queries.items()
+                }
+                connection.commit()
+            finally:
+                connection.close()
+        if len(tables["workspaces"]) != 1:
+            raise KeyError("workspace does not exist")
+        return {"schema_version": "1.0", "tables": tables}
+
+    @staticmethod
+    def _table_columns(connection: sqlite3.Connection, table: str) -> tuple[str, ...]:
+        return tuple(
+            str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")
+        )
+
+    @classmethod
+    def _insert_portable_rows(
+        cls,
+        connection: sqlite3.Connection,
+        table: str,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> None:
+        columns = cls._table_columns(connection, table)
+        if not columns:
+            raise ValueError("portable bundle references an unknown metadata table")
+        placeholders = ",".join("?" for _ in columns)
+        column_sql = ",".join(columns)
+        for row in rows:
+            if set(row) != set(columns):
+                raise ValueError(f"portable bundle {table} row schema is invalid")
+            connection.execute(
+                f"INSERT INTO {table} ({column_sql}) VALUES ({placeholders})",
+                tuple(row[column] for column in columns),
+            )
+
+    def validate_portable_snapshot(self, snapshot: Mapping[str, Any]) -> None:
+        """Validate a metadata graph in an isolated in-memory SQLite schema."""
+        if (
+            set(snapshot) != {"schema_version", "tables"}
+            or snapshot.get("schema_version") != "1.0"
+        ):
+            raise ValueError("portable bundle metadata schema is invalid")
+        tables = snapshot.get("tables")
+        if not isinstance(tables, Mapping) or set(tables) != set(PORTABLE_TABLES):
+            raise ValueError("portable bundle metadata table inventory is invalid")
+        if any(not isinstance(tables[table], list) for table in PORTABLE_TABLES):
+            raise ValueError("portable bundle metadata rows must be arrays")
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("PRAGMA foreign_keys=ON")
+            for _, _, filename in self._migration_definitions():
+                migration = (
+                    files("bms_stats_toolkit.persistence.migrations")
+                    .joinpath(filename)
+                    .read_text(encoding="utf-8")
+                )
+                connection.executescript(migration)
+            connection.execute("BEGIN")
+            connection.execute("PRAGMA defer_foreign_keys=ON")
+            for table in PORTABLE_TABLES:
+                self._insert_portable_rows(connection, table, tables[table])
+            if len(tables["workspaces"]) != 1:
+                raise ValueError("portable bundle must contain exactly one workspace")
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise ValueError("portable bundle metadata provenance is inconsistent")
+            connection.commit()
+        except sqlite3.Error as exc:
+            connection.rollback()
+            raise ValueError(
+                "portable bundle metadata provenance is inconsistent"
+            ) from exc
+        finally:
+            connection.close()
+
+    def record_workspace_export(
+        self,
+        *,
+        workspace_id: str,
+        artifact: Mapping[str, Any],
+        bundle_sha256: str,
+        manifest_sha256: str,
+    ) -> dict[str, Any]:
+        export_id = new_id("wex")
+        created_at = utc_now()
+        with self._write() as connection:
+            if (
+                connection.execute(
+                    "SELECT 1 FROM workspaces WHERE workspace_id=?", (workspace_id,)
+                ).fetchone()
+                is None
+            ):
+                raise KeyError("workspace does not exist")
+            self._insert_artifact(connection, artifact)
+            connection.execute(
+                "INSERT INTO workspace_exports VALUES (?,?,?,?,?,?,?)",
+                (
+                    export_id,
+                    workspace_id,
+                    artifact["artifact_id"],
+                    bundle_sha256,
+                    manifest_sha256,
+                    artifact["size_bytes"],
+                    created_at,
+                ),
+            )
+            self._insert_audit(
+                connection,
+                "workspace.export",
+                workspace_id,
+                export_id,
+                "completed",
+                {"bundle_sha256": bundle_sha256},
+                "rest",
+            )
+        return {
+            "export_id": export_id,
+            "workspace_id": workspace_id,
+            "artifact_id": artifact["artifact_id"],
+            "bundle_sha256": bundle_sha256,
+            "manifest_sha256": manifest_sha256,
+            "byte_count": artifact["size_bytes"],
+            "created_at": created_at,
+        }
+
+    def list_workspace_exports(self, workspace_id: str) -> list[dict[str, Any]]:
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                "SELECT * FROM workspace_exports WHERE workspace_id=? "
+                "ORDER BY created_at,export_id",
+                (workspace_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_portable_import_by_key(self, key: str) -> dict[str, Any] | None:
+        with self._connect(readonly=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM portable_imports WHERE idempotency_key=?", (key,)
+            ).fetchone()
+        return self._row(row)
+
+    def publish_portable_import(
+        self,
+        *,
+        snapshot: Mapping[str, Any],
+        import_id: str,
+        idempotency_key: str,
+        bundle_sha256: str,
+        manifest_sha256: str,
+        source_workspace_id: str,
+        target_workspace_id: str,
+        bundle_artifact: Mapping[str, Any],
+        mappings: Sequence[Mapping[str, str]],
+    ) -> dict[str, Any]:
+        """Atomically publish a prevalidated portable metadata graph and claim."""
+        tables = snapshot["tables"]
+        workspace = dict(tables["workspaces"][0])
+        if workspace["workspace_id"] != target_workspace_id:
+            raise ValueError("portable bundle target workspace mapping is inconsistent")
+        created_at = utc_now()
+        with self._write() as connection:
+            existing_claim = connection.execute(
+                "SELECT bundle_sha256 FROM portable_imports WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing_claim is not None:
+                raise ValueError("portable import idempotency key already exists")
+            existing_workspace = connection.execute(
+                "SELECT * FROM workspaces WHERE workspace_id=?", (target_workspace_id,)
+            ).fetchone()
+            if existing_workspace is None:
+                self._insert_portable_rows(connection, "workspaces", [workspace])
+            else:
+                scoped_count = sum(
+                    int(
+                        connection.execute(
+                            f"SELECT count(*) FROM {table} WHERE workspace_id=?",
+                            (target_workspace_id,),
+                        ).fetchone()[0]
+                    )
+                    for table in ("sources", "datasets", "runs", "artifacts")
+                )
+                if target_workspace_id != DEFAULT_WORKSPACE_ID or scoped_count:
+                    raise ValueError("portable bundle workspace identity conflicts")
+                assignments = ",".join(
+                    f"{column}=?" for column in workspace if column != "workspace_id"
+                )
+                connection.execute(
+                    f"UPDATE workspaces SET {assignments} WHERE workspace_id=?",
+                    tuple(
+                        workspace[column]
+                        for column in workspace
+                        if column != "workspace_id"
+                    )
+                    + (target_workspace_id,),
+                )
+            connection.execute("PRAGMA defer_foreign_keys=ON")
+            for table in PORTABLE_TABLES:
+                if table == "workspaces":
+                    continue
+                self._insert_portable_rows(connection, table, tables[table])
+            self._insert_artifact(connection, bundle_artifact)
+            connection.execute(
+                "INSERT INTO portable_imports VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    import_id,
+                    idempotency_key,
+                    bundle_sha256,
+                    manifest_sha256,
+                    source_workspace_id,
+                    target_workspace_id,
+                    bundle_artifact["artifact_id"],
+                    "completed",
+                    created_at,
+                ),
+            )
+            for mapping in mappings:
+                connection.execute(
+                    "INSERT INTO portable_id_mappings VALUES (?,?,?,?)",
+                    (
+                        import_id,
+                        mapping["entity_type"],
+                        mapping["source_id"],
+                        mapping["target_id"],
+                    ),
+                )
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise ValueError(
+                    "portable bundle publication violates metadata integrity"
+                )
+            self._insert_audit(
+                connection,
+                "workspace.import",
+                target_workspace_id,
+                import_id,
+                "completed",
+                {
+                    "bundle_sha256": bundle_sha256,
+                    "source_workspace_id": source_workspace_id,
+                },
+                "rest",
+            )
+        return {
+            "import_id": import_id,
+            "status": "completed",
+            "source_workspace_id": source_workspace_id,
+            "workspace_id": target_workspace_id,
+            "bundle_sha256": bundle_sha256,
+            "manifest_sha256": manifest_sha256,
+            "bundle_artifact_id": bundle_artifact["artifact_id"],
+            "created_at": created_at,
+            "replayed": False,
+        }
 
     def backup_to(self, destination: str | Path) -> Path:
         target = reject_symlink_components(destination, label="backup path")

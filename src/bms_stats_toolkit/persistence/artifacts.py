@@ -199,6 +199,52 @@ class ArtifactStore:
         with self._lock:
             return self._put_bytes(data, kind=kind, media_type=media_type)
 
+    @staticmethod
+    def _validate_digest(sha256: str) -> None:
+        if len(sha256) != 64 or any(
+            character not in "0123456789abcdef" for character in sha256
+        ):
+            raise ValueError("invalid SHA-256 digest")
+
+    def contains_digest(self, sha256: str) -> bool:
+        """Check an exact descriptor-bound content-addressed object."""
+        self._validate_digest(sha256)
+        with self._lock:
+            try:
+                parent_fd = self._open_dir_chain(("sha256", sha256[:2]), create=False)
+            except FileNotFoundError:
+                return False
+            try:
+                try:
+                    status = os.stat(sha256, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                if not stat.S_ISREG(status.st_mode):
+                    raise RuntimeError("artifact object is not a regular file")
+                return True
+            finally:
+                os.close(parent_fd)
+
+    def delete_digest(self, sha256: str) -> None:
+        """Compensate a new object; callers must prove it was not pre-existing."""
+        self._validate_digest(sha256)
+        with self._lock:
+            try:
+                parent_fd = self._open_dir_chain(("sha256", sha256[:2]), create=False)
+            except FileNotFoundError:
+                return
+            try:
+                try:
+                    status = os.stat(sha256, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                if not stat.S_ISREG(status.st_mode):
+                    raise RuntimeError("artifact object is not a regular file")
+                os.unlink(sha256, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+
     def put_json(self, payload: object, *, kind: str) -> ArtifactReceipt:
         data = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), allow_nan=False

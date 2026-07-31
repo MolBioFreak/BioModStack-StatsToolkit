@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.types import Message
 
 from bms_stats_toolkit.config import Settings, get_settings
 from bms_stats_toolkit.execution import TOOL_HANDLERS, tool_contract
@@ -17,6 +18,57 @@ from bms_stats_toolkit.services.container import ServiceContainer
 from bms_stats_toolkit.services.runs import IdempotencyConflict
 
 MAX_EXECUTION_BODY_BYTES = 1024 * 1024
+MAX_MULTIPART_FIELDS = 2
+MAX_MULTIPART_FILES = 1
+MAX_MULTIPART_FIELD_BYTES = 4096
+MAX_UPLOAD_FILENAME_CHARS = 255
+
+
+def _content_length(request: Request) -> int | None:
+    raw = request.headers.get("content-length")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="invalid Content-Length") from exc
+    if value < 0:
+        raise HTTPException(status_code=422, detail="invalid Content-Length")
+    return value
+
+
+def _bounded_request(request: Request, maximum_bytes: int) -> Request:
+    declared = _content_length(request)
+    if declared is not None and declared > maximum_bytes:
+        raise HTTPException(
+            status_code=413, detail="request body exceeds configured maximum"
+        )
+    consumed = 0
+    receive = request.receive
+
+    async def bounded_receive() -> Message:
+        nonlocal consumed
+        message = await receive()
+        if message.get("type") == "http.request":
+            consumed += len(message.get("body", b""))
+            if consumed > maximum_bytes:
+                raise HTTPException(
+                    status_code=413, detail="request body exceeds configured maximum"
+                )
+        return message
+
+    return Request(request.scope, receive=bounded_receive)
+
+
+async def _bounded_upload_form(request: Request, maximum_bytes: int) -> Any:
+    form = await _bounded_request(request, maximum_bytes).form(
+        max_files=MAX_MULTIPART_FILES,
+        max_fields=MAX_MULTIPART_FIELDS,
+        max_part_size=min(maximum_bytes, MAX_MULTIPART_FIELD_BYTES),
+    )
+    if set(form) - {"workspace_id", "name", "file"}:
+        raise HTTPException(status_code=422, detail="unexpected multipart field")
+    return form
 
 
 def create_app(
@@ -313,6 +365,68 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"offset": offset, "limit": limit, "workspaces": items}
 
+    @application.post("/api/v1/workspaces/{workspace_id}/export", status_code=201)
+    async def export_workspace(workspace_id: str, request: Request) -> dict[str, Any]:
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 64 * 1024:
+                raise HTTPException(status_code=413, detail="request body is too large")
+            body.extend(chunk)
+        if body:
+            try:
+                parsed = json.loads(body)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=422, detail="body must be empty JSON"
+                ) from exc
+            if parsed != {}:
+                raise HTTPException(
+                    status_code=422, detail="body must be an empty object"
+                )
+        try:
+            return require_services().portable.export_workspace(workspace_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404, detail="workspace does not exist"
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.post("/api/v1/workspaces/import", status_code=201)
+    async def import_workspace(request: Request) -> dict[str, Any]:
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip()
+        if media_type != "application/vnd.bms-stats-workspace":
+            raise HTTPException(
+                status_code=415,
+                detail="Content-Type must be application/vnd.bms-stats-workspace",
+            )
+        idempotency_key = request.headers.get("Idempotency-Key")
+        if idempotency_key is None:
+            raise HTTPException(status_code=422, detail="Idempotency-Key is required")
+        body = bytearray()
+        bounded = _bounded_request(request, configured.max_upload_bytes)
+        async for chunk in bounded.stream():
+            if len(body) + len(chunk) > configured.max_upload_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        "portable bundle must not exceed "
+                        f"{configured.max_upload_bytes} bytes"
+                    ),
+                )
+            body.extend(chunk)
+        try:
+            return require_services().portable.import_workspace(
+                bytes(body), idempotency_key=idempotency_key
+            )
+        except ValueError as exc:
+            status = 409 if "conflict" in str(exc) else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @application.get("/api/v1/workspaces/{workspace_id}")
     def get_workspace(workspace_id: str) -> dict[str, Any]:
         item = require_services().workspaces.get(workspace_id)
@@ -361,17 +475,20 @@ def create_app(
                     "sha256": result["source_artifact"].sha256,
                 }
                 return result
-            form = await request.form()
+            form = await _bounded_upload_form(request, configured.max_upload_bytes)
             upload: Any = form.get("file")
             if upload is None or not hasattr(upload, "read"):
                 raise ValueError("multipart import requires a file")
+            filename = str(getattr(upload, "filename", "dataset"))
+            if len(filename) > MAX_UPLOAD_FILENAME_CHARS:
+                raise ValueError("upload filename is too long")
             data = await upload.read(configured.max_upload_bytes + 1)
             result = current.datasets.import_bytes(
                 workspace_id=str(form.get("workspace_id", "ws_default")),
                 name=str(
                     form.get("name", getattr(upload, "filename", "Imported dataset"))
                 ),
-                filename=str(getattr(upload, "filename", "dataset")),
+                filename=filename,
                 payload=data,
             )
             result["source"] = {

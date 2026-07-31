@@ -58,7 +58,26 @@ BMS_STATS_API_BASE_URL=http://127.0.0.1:18181 \
 PYTHONPATH=src python -m bms_stats_toolkit.mcp
 ```
 
-Installed packages also provide `bms-stats-mcp`. The adapter is a bounded client of the canonical API: it forwards only fixed `/api/v1/` operations and does not open the durable stores itself. It communicates only through newline-delimited UTF-8 JSON-RPC on stdin/stdout, starts no listener, and requires no additional Compose port. The configured API origin must be plain HTTP on literal loopback (`127.0.0.1` or `::1`); callers cannot supply an origin or arbitrary route.
+Installed packages also provide `bms-stats-mcp`. The adapter is a bounded client of the canonical API: it forwards only fixed `/api/v1/` operations and does not open the durable stores itself. It communicates only through newline-delimited UTF-8 JSON-RPC on stdin/stdout, starts no listener, and requires no additional Compose port. The configured API origin must be plain HTTP on literal loopback (`127.0.0.1` or `::1`); callers cannot supply an origin or arbitrary route. The client disables environment proxies and rejects redirects so the effective destination remains the configured loopback owner.
+
+### Portable workspaces
+
+Export creates a deterministic immutable bundle artifact and returns its durable receipt. Download the receipt's `artifact_id` through `GET /api/v1/artifacts/{artifact_id}`. The equivalent MCP operation is `stats_export_workspace`.
+
+```bash
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' \
+  http://127.0.0.1:18181/api/v1/workspaces/ws_default/export
+```
+
+Import accepts bundle bytes only—never a caller-controlled host path—and requires an idempotency key. The service validates archive structure, member bounds, canonical manifest, hashes, immutable artifacts, relation receipts, and collisions before publication. Reusing a key is safe only for the exact same verified bundle.
+
+```bash
+curl -sS -X POST \
+  -H 'Content-Type: application/vnd.bms-stats-workspace' \
+  -H 'Idempotency-Key: operator-selected-stable-key' \
+  --data-binary @workspace.bmsstats \
+  http://127.0.0.1:18181/api/v1/workspaces/import
+```
 
 ## Local development
 

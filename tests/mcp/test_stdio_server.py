@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+from types import SimpleNamespace
 from typing import Any, Generator
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -25,6 +28,7 @@ EXPECTED_MCP_TOOLS = (
     "stats_create_workspace",
     "stats_list_workspaces",
     "stats_get_workspace",
+    "stats_export_workspace",
     "stats_import_dataset",
     "stats_list_datasets",
     "stats_get_dataset",
@@ -58,7 +62,7 @@ class ApiProcess:
             "PYTHONDONTWRITEBYTECODE": "1",
             "BMS_STATS_STATE_ROOT": str(self.state),
             "BMS_STATS_BACKUP_ROOT": str(self.backups),
-            "BMS_STATS_MAX_UPLOAD_BYTES": "256",
+            "BMS_STATS_MAX_UPLOAD_BYTES": "2000000",
             "BMS_STATS_MAX_EXECUTION_BODY_BYTES": "65536",
         }
         self.process = subprocess.Popen(
@@ -247,7 +251,6 @@ def test_stdio_and_rest_share_one_owner_and_exact_durable_ids(
     assert (
         api.json("GET", f"/api/v1/workspaces/{workspace['workspace_id']}") == workspace
     )
-
     completed = mcp.call(
         "stats_run_tool",
         {
@@ -264,6 +267,99 @@ def test_stdio_and_rest_share_one_owner_and_exact_durable_ids(
     assert {item["artifact_id"] for item in durable["artifacts"]} == {
         item["artifact_id"] for item in completed["artifacts"]
     }
+
+
+def test_loopback_client_ignores_proxy_environment_and_rejects_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_address = socket.gethostbyname(socket.gethostname())
+
+    def start_server(
+        *, redirect_to: str | None = None
+    ) -> tuple[ThreadingHTTPServer, list[str]]:
+        requests: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requests.append(self.path)
+                if redirect_to is not None:
+                    self.send_response(302)
+                    self.send_header("Location", redirect_to)
+                    self.end_headers()
+                    return
+                payload = b'{"via":"unexpected-network-hop"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, requests
+
+    def unavailable_call(base_url: str) -> None:
+        fake_api = SimpleNamespace(
+            state=tmp_path / "state",
+            backups=tmp_path / "backups",
+            base_url=base_url,
+        )
+        client = McpProcess(fake_api)  # type: ignore[arg-type]
+        try:
+            initialized = client.request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            )
+            assert initialized["result"]["serverInfo"]["name"] == "bms-stats-toolkit"
+            response = client.request(
+                "tools/call", {"name": "stats_get_capabilities", "arguments": {}}
+            )
+            assert response["error"]["code"] == -32603
+            assert response["error"]["message"] in {
+                "Canonical Stats API is unavailable.",
+                "Canonical Stats API could not complete the operation.",
+            }
+            assert host_address not in json.dumps(response)
+            assert client.request("ping")["result"] == {}
+            assert client.process.poll() is None
+        finally:
+            client.close()
+
+    proxy, proxy_requests = start_server()
+    try:
+        proxy_url = f"http://{host_address}:{proxy.server_port}"
+        monkeypatch.setenv("http_proxy", proxy_url)
+        monkeypatch.setenv("HTTP_PROXY", proxy_url)
+        monkeypatch.setenv("no_proxy", "")
+        monkeypatch.setenv("NO_PROXY", "")
+        unavailable_call("http://127.0.0.1:9")
+        assert proxy_requests == []
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+
+    for name in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    sink, sink_requests = start_server()
+    redirect, redirect_requests = start_server(
+        redirect_to=f"http://{host_address}:{sink.server_port}/sink"
+    )
+    try:
+        unavailable_call(f"http://127.0.0.1:{redirect.server_port}")
+        assert redirect_requests == ["/api/v1/capabilities"]
+        assert sink_requests == []
+    finally:
+        redirect.shutdown()
+        redirect.server_close()
+        sink.shutdown()
+        sink.server_close()
 
 
 def test_static_tool_list_matches_compact_spec_and_nine_kernel_enum(
@@ -352,6 +448,12 @@ def test_transform_schema_matches_the_dataset_runtime_contract() -> None:
             "column_id": "col_a",
             "operator": "not_null",
         },
+        "filter_in": {
+            "type": "filter",
+            "column_id": "col_a",
+            "operator": "in",
+            "value": [1, 2],
+        },
         "select": {"type": "select", "column_ids": ["col_a"]},
         "rename": {"type": "rename", "mapping": {"col_a": "renamed"}},
         "derive": {
@@ -412,6 +514,7 @@ def test_transform_schema_matches_the_dataset_runtime_contract() -> None:
         {"type": "date_part", "column_id": "col_a", "part": "quarter"},
         {"type": "filter", "column_id": "col_a", "operator": "not_in", "value": [1]},
         {"type": "filter", "column_id": "col_a", "operator": "contains", "value": "x"},
+        {"type": "filter", "column_id": "col_a", "operator": "in", "value": 1},
         {"type": "sample", "seed": 1, "n": 1, "fraction": 0.5},
     )
     for operation in unsupported:
@@ -453,6 +556,41 @@ def test_process_workflow_is_durable_and_field_equivalent(mcp: McpProcess) -> No
     )
     assert preview["total"] == 3
     assert len(preview["rows"]) == 2
+    schema = mcp.call("stats_get_dataset_schema", {"dataset_version_id": version_id})
+    value_column = next(
+        item["column_id"]
+        for item in schema["columns"]
+        if item["display_name"] == "value"
+    )
+    filtered = mcp.call(
+        "stats_transform_dataset",
+        {
+            "dataset_version_id": version_id,
+            "operation": {
+                "type": "filter",
+                "column_id": value_column,
+                "operator": "in",
+                "value": [1, 3],
+            },
+        },
+    )
+    assert filtered["shape"]["rows"] == 2
+    scalar_in = mcp.request(
+        "tools/call",
+        {
+            "name": "stats_transform_dataset",
+            "arguments": {
+                "dataset_version_id": version_id,
+                "operation": {
+                    "type": "filter",
+                    "column_id": value_column,
+                    "operator": "in",
+                    "value": 1,
+                },
+            },
+        },
+    )
+    assert scalar_in["error"]["code"] == -32602
     assert (
         mcp.call("stats_get_dataset", {"dataset_version_id": version_id})[
             "dataset_version_id"
@@ -492,6 +630,16 @@ def test_process_workflow_is_durable_and_field_equivalent(mcp: McpProcess) -> No
     assert artifact["artifact_id"] == completed["storage_receipt"]["artifact_id"]
     assert artifact["download_identity"]["artifact_id"] == artifact["artifact_id"]
     assert "relative_path" not in artifact
+
+    exported_workspace = mcp.call(
+        "stats_export_workspace", {"workspace_id": workspace["workspace_id"]}
+    )
+    assert exported_workspace["workspace_id"] == workspace["workspace_id"]
+    assert (
+        exported_workspace["download_identity"]["artifact_id"]
+        == exported_workspace["artifact_id"]
+    )
+    assert "path" not in json.dumps(exported_workspace).lower()
 
     rerun = mcp.call("stats_rerun", {"run_id": run_id})
     assert rerun["status"] == "completed"
