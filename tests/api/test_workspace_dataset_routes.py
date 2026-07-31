@@ -248,19 +248,21 @@ def test_canonical_dataset_bound_run_resolves_stable_column_ids(tmp_path: Path) 
         columns = {
             item["display_name"]: item["column_id"] for item in dataset["columns"]
         }
+        request = {
+            "schema_version": "1.0",
+            "workspace_id": "ws_default",
+            "dataset_version_id": dataset["dataset_version_id"],
+            "tool_id": "models.simple_ols",
+            "variables": {
+                "x_values": [columns["x"]],
+                "y_values": [columns["y"]],
+            },
+            "parameters": {"missing_policy": "error"},
+        }
         run = client.post(
             "/api/v1/runs",
-            json={
-                "schema_version": "1.0",
-                "workspace_id": "ws_default",
-                "dataset_version_id": dataset["dataset_version_id"],
-                "tool_id": "models.simple_ols",
-                "variables": {
-                    "x_values": [columns["x"]],
-                    "y_values": [columns["y"]],
-                },
-                "parameters": {"missing_policy": "error"},
-            },
+            json=request,
+            headers={"Idempotency-Key": "dataset-original"},
         )
         assert run.status_code == 200, run.text
         payload = run.json()
@@ -271,3 +273,105 @@ def test_canonical_dataset_bound_run_resolves_stable_column_ids(tmp_path: Path) 
             f"/api/v1/runs/{payload['run_id']}/inputs/x_values?limit=10"
         ).json()["rows"]
         assert [row["value"] for row in selected] == [1.0, 2.0, 3.0, 4.0]
+
+        assert payload["dataset_version_id"] == dataset["dataset_version_id"]
+        assert payload["request"] == {
+            **request,
+            "tool_version": "1.0.0",
+        }
+        assert "inputs" not in payload["request"]
+
+        replay = client.post(
+            "/api/v1/runs",
+            json=request,
+            headers={"Idempotency-Key": "dataset-original"},
+        )
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["run_id"] == payload["run_id"]
+
+        request_with_different_provenance = {
+            **request,
+            "parameters": {},
+        }
+        conflict = client.post(
+            "/api/v1/runs",
+            json=request_with_different_provenance,
+            headers={"Idempotency-Key": "dataset-original"},
+        )
+        assert conflict.status_code == 409, conflict.text
+
+        rerun = client.post(
+            f"/api/v1/runs/{payload['run_id']}/rerun",
+            headers={"Idempotency-Key": "dataset-rerun"},
+        )
+        assert rerun.status_code == 200, rerun.text
+        repeated_rerun = client.post(
+            f"/api/v1/runs/{payload['run_id']}/rerun",
+            headers={"Idempotency-Key": "dataset-rerun"},
+        )
+        assert repeated_rerun.status_code == 200, repeated_rerun.text
+        assert repeated_rerun.json()["run_id"] == rerun.json()["run_id"]
+
+        rerun_payload = rerun.json()
+        assert rerun_payload["rerun_of_run_id"] == payload["run_id"]
+        assert rerun_payload["dataset_version_id"] == dataset["dataset_version_id"]
+        assert rerun_payload["dataset"] == {
+            "dataset_version_id": dataset["dataset_version_id"]
+        }
+        assert rerun_payload["request"] == payload["request"]
+        assert "inputs" not in rerun_payload["request"]
+        assert rerun_payload["provenance"] == payload["provenance"]
+        assert client.get(f"/api/v1/runs/{rerun_payload['run_id']}/lineage").json() == {
+            "run_id": rerun_payload["run_id"],
+            "rerun_of_run_id": payload["run_id"],
+            "rerun_run_ids": [],
+            "dataset_version_id": dataset["dataset_version_id"],
+        }
+
+        request_artifact = next(
+            item
+            for item in client.get(
+                f"/api/v1/runs/{rerun_payload['run_id']}/artifacts"
+            ).json()["artifacts"]
+            if item["kind"] == "request_original"
+        )
+        persisted_request = client.get(
+            f"/api/v1/artifacts/{request_artifact['artifact_id']}"
+        ).json()
+        assert persisted_request == request
+        assert "inputs" not in persisted_request
+
+        second_original = client.post(
+            "/api/v1/runs",
+            json=request,
+            headers={"Idempotency-Key": "dataset-original-second"},
+        )
+        assert second_original.status_code == 200, second_original.text
+        assert second_original.json()["run_id"] != payload["run_id"]
+        lineage_conflict = client.post(
+            f"/api/v1/runs/{second_original.json()['run_id']}/rerun",
+            headers={"Idempotency-Key": "dataset-rerun"},
+        )
+        assert lineage_conflict.status_code == 409, lineage_conflict.text
+
+
+def test_inline_rerun_retains_inline_inputs_without_dataset_authority(
+    tmp_path: Path,
+) -> None:
+    with app_client(tmp_path) as client:
+        original = client.post(
+            "/api/v1/runs",
+            json={
+                "schema_version": "1.0",
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [9, 10, 11], "population_mean": 10},
+            },
+        )
+        assert original.status_code == 200, original.text
+        rerun = client.post(f"/api/v1/runs/{original.json()['run_id']}/rerun")
+        assert rerun.status_code == 200, rerun.text
+        request = rerun.json()["request"]
+        assert request["dataset_version_id"] is None
+        assert request["inputs"]["values"] == [9, 10, 11]
+        assert "variables" not in request

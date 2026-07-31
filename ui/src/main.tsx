@@ -345,19 +345,22 @@ function App() {
   const executing = durable.runStatus === 'loading'
   const presentation = selectedToolId ? TOOL_PRESENTATION[selectedToolId] : null
   const selectedRun = durable.selectedRun
+  const completedRun = selectedRun?.status === 'completed' ? selectedRun : null
   const selectedRunInputs = inputsFromRun(selectedRun)
-  const visualization = selectedRun?.status === 'completed'
-    && selectedRun.tool_id
+  const visualization = completedRun
+    && completedRun.tool_id
     && selectedRunInputs
-    && selectedRun.result !== undefined
-    ? buildVisualization(selectedRun.tool_id, selectedRunInputs, selectedRun.result)
+    ? buildVisualization(completedRun.tool_id, selectedRunInputs, completedRun.result)
     : null
   const receiptTimestamp = selectedRun?.completed_at
     ?? selectedRun?.failed_at
     ?? selectedRun?.started_at
     ?? selectedRun?.created_at
   const receiptFailure = selectedRun ? FAILURE_STATUSES.has(selectedRun.status) : false
-  const receiptMessage = durable.executionFailure?.message ?? selectedRun?.error?.message ?? null
+  const persistedError = selectedRun?.status === 'rejected' || selectedRun?.status === 'failed'
+    ? selectedRun.error.message
+    : null
+  const receiptMessage = durable.executionFailure?.message ?? persistedError
   const previewColumns = durable.datasetPreview?.rows[0]
     ? Object.keys(durable.datasetPreview.rows[0])
     : durable.datasetDetail?.columns.map((column) => column.column_id) ?? []
@@ -587,14 +590,14 @@ function App() {
                 </section>
               ) : null}
 
-              {visualization && selectedRunInputs && selectedRun?.tool_id ? (
+              {visualization && selectedRunInputs && completedRun?.tool_id ? (
                 <>
                   <ScientificVisualization model={visualization} />
                   <div className="secondary-export">
                     <div><strong>Local visualization export</strong><span>Secondary convenience export generated from the selected saved run; use Saved artifacts above as the durable source.</span></div>
                     <button className="secondary-button" type="button" onClick={() => downloadCsv(
-                      `${selectedRun.tool_id}-visualization.csv`,
-                      buildAnalysisCsv(selectedRun.tool_id!, selectedRunInputs, selectedRun.result),
+                      `${completedRun.tool_id}-visualization.csv`,
+                      buildAnalysisCsv(completedRun.tool_id, selectedRunInputs, completedRun.result),
                     )}>Local visualization CSV (secondary)</button>
                   </div>
                 </>

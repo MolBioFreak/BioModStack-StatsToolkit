@@ -61,21 +61,28 @@ export type ArtifactMetadata = {
 }
 export type StorageReceipt = { artifact_id: string; sha256: string; size_bytes: number }
 export type DeploymentProvenance = { source_revision: string; image_digest: string }
-export type RunSummary = {
-  schema_version: string
+type RunSummaryFields = {
+  schema_version: '1.0'
   run_id: string
   workspace_id: string
   dataset_version_id: string | null
   rerun_of_run_id: string | null
   tool_id: string
   tool_version: string
-  status: RunStatus
   created_at: string
   started_at: string | null
   completed_at: string | null
   failed_at: string | null
-  deployment: DeploymentProvenance
 }
+
+export type RunSummary = RunSummaryFields & (
+  | { status: 'accepted'; deployment: null }
+  | { status: 'recovery_required'; deployment: DeploymentProvenance | null }
+  | {
+      status: Exclude<RunStatus, 'accepted' | 'recovery_required'>
+      deployment: DeploymentProvenance
+    }
+)
 export type RunProvenance = {
   kernel: { module: string; callable: string; version: string }
   engine: { package: string; method: string; version: string }
@@ -91,49 +98,61 @@ export type DeploymentOnlyRunProvenance = { runtime: DeploymentProvenance }
 export type PersistedRunError = { code: string; message: string }
 export type RecoveryReceipt = { summary: string; explanation: string }
 export type ActiveRunStatus = Exclude<RunStatus, 'completed' | 'rejected' | 'failed' | 'recovery_required'>
-type RunDetailBase = Omit<RunSummary, 'tool_id' | 'tool_version' | 'created_at' | 'status'> & {
+type RunDetailBase = {
+  schema_version: '1.0'
+  run_id: string
+  workspace_id: string
+  dataset_version_id: string | null
+  rerun_of_run_id: string | null
   tool_id: string | null
   tool_version: string | null
   created_at: string | null
+  started_at: string | null
+  completed_at: string | null
+  failed_at: string | null
   tool?: { id: string; version: string }
   dataset?: { dataset_version_id: string; [key: string]: unknown } | null
   request?: JsonObject
   parameters?: Record<string, ParameterReceipt>
   population?: JsonObject
-  result?: unknown
   diagnostics?: unknown[]
   warnings?: unknown[]
-  provenance?: RunProvenance | DeploymentOnlyRunProvenance
   outputs?: unknown[]
   artifacts?: ArtifactMetadata[]
-  storage_receipt?: StorageReceipt
-  error_storage_receipt?: StorageReceipt
-  error?: PersistedRunError
-  recovery?: RecoveryReceipt
 }
-export type ActiveRunDetail = RunDetailBase & {
-  status: ActiveRunStatus
-}
+export type ActiveRunDetail = RunDetailBase & (
+  | { status: 'accepted'; deployment: null }
+  | {
+      status: Exclude<ActiveRunStatus, 'accepted'>
+      deployment: DeploymentProvenance
+    }
+)
 export type CompletedRunDetail = RunDetailBase & {
   status: 'completed'
+  tool_id: string
+  tool_version: string
+  deployment: DeploymentProvenance
   provenance: RunProvenance
   result: JsonObject
   storage_receipt: StorageReceipt
 }
 export type RejectedRunDetail = RunDetailBase & {
   status: 'rejected'
+  deployment: DeploymentProvenance
   provenance: DeploymentOnlyRunProvenance
   error: PersistedRunError
   error_storage_receipt: StorageReceipt
 }
 export type FailedRunDetail = RunDetailBase & {
   status: 'failed'
+  deployment: DeploymentProvenance
   provenance: DeploymentOnlyRunProvenance
   error: PersistedRunError
   error_storage_receipt: StorageReceipt
 }
 export type RecoveryRequiredRunDetail = RunDetailBase & {
   status: 'recovery_required'
+  deployment: DeploymentProvenance | null
   recovery: RecoveryReceipt
 }
 export type RunDetail =
@@ -217,6 +236,11 @@ function nullableString(record: Record<string, unknown>, key: string, context: s
   if (value === null || value === undefined) return null
   if (typeof value !== 'string') throw new Error(`Malformed ${context} response`)
   return value
+}
+
+function requiredNullableString(record: Record<string, unknown>, key: string, context: string): string | null {
+  if (!Object.prototype.hasOwnProperty.call(record, key)) throw new Error(`Malformed ${context} response`)
+  return nullableString(record, key, context)
 }
 
 function finiteNumber(record: Record<string, unknown>, key: string, context: string): number {
@@ -367,9 +391,9 @@ function parseRunSummary(value: unknown): RunSummary {
   const toolVersion = typeof value.tool_version === 'string'
     ? value.tool_version
     : isRecord(value.tool) && typeof value.tool.version === 'string' ? value.tool.version : null
-  if (!toolId || !toolVersion) throw new Error('Malformed run response')
+  if (!toolId || !toolVersion || value.schema_version !== '1.0') throw new Error('Malformed run response')
   return {
-    schema_version: requiredString(value, 'schema_version', 'run'),
+    schema_version: '1.0',
     run_id: requiredString(value, 'run_id', 'run'),
     workspace_id: requiredString(value, 'workspace_id', 'run'),
     dataset_version_id: nullableString(value, 'dataset_version_id', 'run') ?? (
@@ -385,8 +409,8 @@ function parseRunSummary(value: unknown): RunSummary {
     started_at: nullableString(value, 'started_at', 'run'),
     completed_at: nullableString(value, 'completed_at', 'run'),
     failed_at: nullableString(value, 'failed_at', 'run'),
-    deployment: parseDeployment(value.deployment),
-  }
+    deployment: parseLifecycleDeployment(value.status, value.deployment),
+  } as RunSummary
 }
 
 function parseStorageReceipt(value: unknown): StorageReceipt | undefined {
@@ -418,6 +442,18 @@ function parseDeployment(value: unknown): DeploymentProvenance {
     source_revision: requiredString(value, 'source_revision', 'run'),
     image_digest: requiredString(value, 'image_digest', 'run'),
   }
+}
+
+function parseLifecycleDeployment(
+  status: RunStatus,
+  value: unknown,
+): DeploymentProvenance | null {
+  if (status === 'accepted') {
+    if (value !== null) throw new Error('Malformed run response')
+    return null
+  }
+  if (status === 'recovery_required' && value === null) return null
+  return parseDeployment(value)
 }
 
 function sameDeployment(left: DeploymentProvenance, right: DeploymentProvenance): boolean {
@@ -467,6 +503,32 @@ function assertAbsent(record: Record<string, unknown>, keys: string[]): void {
   if (keys.some((key) => record[key] !== undefined)) throw new Error('Malformed run response')
 }
 
+function completedDatasetAuthority(
+  record: Record<string, unknown>,
+  dataset: { dataset_version_id: string; [key: string]: unknown } | null | undefined,
+  request: JsonObject | undefined,
+): string | null {
+  const datasetVersionId = requiredNullableString(record, 'dataset_version_id', 'run')
+  if (!request) throw new Error('Malformed run response')
+  const requestDatasetVersionId = requiredNullableString(request, 'dataset_version_id', 'run')
+  if (datasetVersionId === null) {
+    if (
+      dataset !== null
+      || requestDatasetVersionId !== null
+      || !isRecord(request.inputs)
+      || request.variables !== undefined
+    ) throw new Error('Malformed run response')
+    return null
+  }
+  if (
+    dataset?.dataset_version_id !== datasetVersionId
+    || requestDatasetVersionId !== datasetVersionId
+    || !isRecord(request.variables)
+    || request.inputs !== undefined
+  ) throw new Error('Malformed run response')
+  return datasetVersionId
+}
+
 function parsePersistedRunError(value: unknown): PersistedRunError | undefined {
   if (value === undefined) return undefined
   if (!isRecord(value)) throw new Error('Malformed run response')
@@ -494,6 +556,7 @@ function parseRecoveryReceipt(value: unknown): RecoveryReceipt | undefined {
 
 function parseRunDetail(value: unknown): RunDetail {
   if (!isRecord(value) || !isRunStatus(value.status)) throw new Error('Malformed run response')
+  if (value.schema_version !== '1.0') throw new Error('Malformed run response')
   const tool = value.tool === undefined
     ? undefined
     : isRecord(value.tool)
@@ -511,7 +574,7 @@ function parseRunDetail(value: unknown): RunDetail {
   const recovery = parseRecoveryReceipt(value.recovery)
   const storageReceipt = parseStorageReceipt(value.storage_receipt)
   const errorStorageReceipt = parseStorageReceipt(value.error_storage_receipt)
-  const deployment = parseDeployment(value.deployment)
+  const deployment = parseLifecycleDeployment(value.status, value.deployment)
   const request = value.request === undefined
     ? undefined
     : isRecord(value.request) ? value.request : (() => { throw new Error('Malformed run response') })()
@@ -528,7 +591,7 @@ function parseRunDetail(value: unknown): RunDetail {
     ? undefined
     : Array.isArray(value.outputs) ? value.outputs : (() => { throw new Error('Malformed run response') })()
   const common: RunDetailBase = {
-    schema_version: requiredString(value, 'schema_version', 'run'),
+    schema_version: '1.0',
     run_id: requiredString(value, 'run_id', 'run'),
     workspace_id: requiredString(value, 'workspace_id', 'run'),
     dataset_version_id: nullableString(value, 'dataset_version_id', 'run') ?? dataset?.dataset_version_id ?? null,
@@ -544,25 +607,27 @@ function parseRunDetail(value: unknown): RunDetail {
     request,
     parameters: parseParameters(value.parameters),
     population,
-    result: value.result,
     diagnostics,
     warnings,
     outputs,
     artifacts,
-    storage_receipt: storageReceipt,
-    error_storage_receipt: errorStorageReceipt,
-    error,
-    recovery,
-    deployment,
   }
 
   switch (value.status) {
     case 'completed': {
       assertAbsent(value, ['error', 'recovery', 'error_storage_receipt'])
-      if (!isRecord(value.result) || !storageReceipt) throw new Error('Malformed run response')
+      if (!toolId || !toolVersion || !isRecord(value.result) || !storageReceipt) {
+        throw new Error('Malformed run response')
+      }
+      if (!deployment) throw new Error('Malformed run response')
+      const datasetVersionId = completedDatasetAuthority(value, dataset, request)
       return {
         ...common,
         status: 'completed',
+        tool_id: toolId,
+        tool_version: toolVersion,
+        dataset_version_id: datasetVersionId,
+        deployment,
         provenance: parseFullProvenance(value.provenance, deployment),
         result: value.result,
         storage_receipt: storageReceipt,
@@ -571,9 +636,11 @@ function parseRunDetail(value: unknown): RunDetail {
     case 'rejected': {
       assertAbsent(value, ['result', 'recovery', 'storage_receipt'])
       if (!error || !errorStorageReceipt) throw new Error('Malformed run response')
+      if (!deployment) throw new Error('Malformed run response')
       return {
         ...common,
         status: 'rejected',
+        deployment,
         provenance: parseDeploymentOnlyProvenance(value.provenance, deployment),
         error,
         error_storage_receipt: errorStorageReceipt,
@@ -582,9 +649,11 @@ function parseRunDetail(value: unknown): RunDetail {
     case 'failed': {
       assertAbsent(value, ['result', 'recovery', 'storage_receipt'])
       if (!error || !errorStorageReceipt) throw new Error('Malformed run response')
+      if (!deployment) throw new Error('Malformed run response')
       return {
         ...common,
         status: 'failed',
+        deployment,
         provenance: parseDeploymentOnlyProvenance(value.provenance, deployment),
         error,
         error_storage_receipt: errorStorageReceipt,
@@ -593,15 +662,21 @@ function parseRunDetail(value: unknown): RunDetail {
     case 'recovery_required': {
       assertAbsent(value, ['result', 'error', 'provenance', 'storage_receipt', 'error_storage_receipt'])
       if (!recovery) throw new Error('Malformed run response')
-      return { ...common, status: 'recovery_required', recovery }
+      return { ...common, status: 'recovery_required', deployment, recovery }
     }
-    case 'accepted':
+    case 'accepted': {
+      if (deployment !== null) throw new Error('Malformed run response')
+      assertAbsent(value, ['result', 'error', 'recovery', 'provenance', 'storage_receipt', 'error_storage_receipt'])
+      return { ...common, status: 'accepted', deployment: null }
+    }
     case 'validating':
     case 'prepared':
     case 'running':
-    case 'materializing':
+    case 'materializing': {
+      if (!deployment) throw new Error('Malformed run response')
       assertAbsent(value, ['result', 'error', 'recovery', 'provenance', 'storage_receipt', 'error_storage_receipt'])
-      return { ...common, status: value.status }
+      return { ...common, status: value.status, deployment }
+    }
   }
 }
 

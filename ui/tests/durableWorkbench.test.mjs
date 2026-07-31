@@ -367,10 +367,13 @@ test('a fresh controller reproduces a selected run only through GET run detail',
 
 test('fresh controllers reload every real terminal outcome with identical deployment authority', async () => {
   for (const fixtureName of [
+    'run-accepted.json',
     'run-completed.json',
+    'run-completed-dataset.json',
     'run-runtime-rejected.json',
     'run-admission-rejected.json',
     'run-failed.json',
+    'run-recovery-required-early.json',
     'run-recovery-required.json',
   ]) {
     const expected = parseRunResponse(fixture(fixtureName))
@@ -412,6 +415,39 @@ test('rerun posts to the server then reloads the returned run instead of recalcu
     ['get', 'run_new'],
   ])
   assert.equal(controller.snapshot.selectedRun.run_id, 'run_new')
+})
+
+test('dataset-backed UI rerun reloads the authoritative child without creating a mixed request', async () => {
+  const original = parseRunResponse(fixture('run-completed-dataset.json'))
+  const childFixture = fixture('run-completed-dataset.json')
+  childFixture.run_id = 'run_completed_dataset_rerun_fixture'
+  childFixture.rerun_of_run_id = original.run_id
+  const child = parseRunResponse(childFixture)
+  const calls = []
+  const controller = new DurableWorkbenchController(baseApi({
+    getRun: async (runId) => {
+      calls.push(['get', runId])
+      return runId === original.run_id ? original : child
+    },
+    rerunRun: async (runId) => {
+      calls.push(['rerun', runId])
+      return child
+    },
+  }))
+
+  await controller.loadRun(original.run_id)
+  const selected = await controller.rerunSelected()
+
+  assert.equal(selected.run_id, child.run_id)
+  assert.equal(selected.rerun_of_run_id, original.run_id)
+  assert.equal(selected.dataset_version_id, 'dsv_regression_fixture')
+  assert.equal(selected.request.dataset_version_id, 'dsv_regression_fixture')
+  assert.equal(selected.request.inputs, undefined)
+  assert.deepEqual(calls, [
+    ['get', original.run_id],
+    ['rerun', original.run_id],
+    ['get', child.run_id],
+  ])
 })
 
 test('opening run B fences a late rerun response for run A from selection state', async () => {

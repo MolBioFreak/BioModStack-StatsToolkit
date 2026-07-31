@@ -670,9 +670,16 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
 
     @application.post("/api/v1/runs/{run_id}/rerun")
-    def rerun(run_id: str) -> Any:
+    def rerun(run_id: str, request: Request) -> Any:
         try:
-            return execution_response(require_services().runs.rerun(run_id))
+            return execution_response(
+                require_services().runs.rerun(
+                    run_id,
+                    idempotency_key=request.headers.get("Idempotency-Key"),
+                )
+            )
+        except IdempotencyConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
         except ValueError as exc:

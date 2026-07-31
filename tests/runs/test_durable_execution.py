@@ -253,6 +253,45 @@ def test_completed_runtime_and_admission_rejections_expose_stored_deployment_ide
                 assert detail["provenance"]["runtime"] == expected
 
 
+def test_accepted_and_early_recovery_envelopes_do_not_invent_deployment(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    application = create_app(settings=settings)
+    metadata = application.state.services.metadata
+    accepted = metadata.create_run(
+        workspace_id="ws_default",
+        tool_id="inference.one_sample_t",
+        tool_version="1.0.0",
+        request_hash="a" * 64,
+        actor="test",
+    )
+
+    with TestClient(application) as client:
+        response = client.get(f"/api/v1/runs/{accepted['run_id']}")
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "accepted"
+        assert response.json()["deployment"] is None
+
+        with sqlite3.connect(metadata.path) as connection:
+            connection.execute(
+                "UPDATE runs SET created_at=? WHERE run_id=?",
+                ("2000-01-01T00:00:00.000000Z", accepted["run_id"]),
+            )
+        reconciliation = application.state.services.reconciler.reconcile()
+        assert reconciliation["recovery_required_ids"] == [accepted["run_id"]]
+
+        recovery = client.get(f"/api/v1/runs/{accepted['run_id']}")
+        assert recovery.status_code == 200, recovery.text
+        payload = recovery.json()
+        assert payload["status"] == "recovery_required"
+        assert payload["deployment"] is None
+        assert payload["recovery"] == {
+            "summary": "Recorded execution evidence requires operator recovery.",
+            "explanation": "Execution stopped before result materialization began.",
+        }
+
+
 def test_idempotency_replays_across_independent_app_instances_and_conflicts(
     tmp_path: Path,
 ) -> None:

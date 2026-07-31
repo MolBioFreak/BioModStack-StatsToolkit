@@ -603,6 +603,30 @@ def test_process_workflow_is_durable_and_field_equivalent(mcp: McpProcess) -> No
         for item in schema["columns"]
         if item["display_name"] == "value"
     )
+
+    dataset_run = mcp.call(
+        "stats_run_tool",
+        {
+            "schema_version": "1.0",
+            "workspace_id": workspace["workspace_id"],
+            "dataset_version_id": version_id,
+            "tool_id": "inference.one_sample_t",
+            "variables": {"values": [value_column]},
+            "parameters": {"population_mean": 2},
+        },
+    )
+    assert dataset_run["status"] == "completed"
+    assert dataset_run["dataset_version_id"] == version_id
+    assert dataset_run["request"]["dataset_version_id"] == version_id
+    assert "inputs" not in dataset_run["request"]
+    dataset_rerun = mcp.call("stats_rerun", {"run_id": dataset_run["run_id"]})
+    assert dataset_rerun["status"] == "completed"
+    assert dataset_rerun["rerun_of_run_id"] == dataset_run["run_id"]
+    assert dataset_rerun["dataset_version_id"] == version_id
+    assert dataset_rerun["request"] == dataset_run["request"]
+    assert "inputs" not in dataset_rerun["request"]
+    assert dataset_rerun["provenance"] == dataset_run["provenance"]
+
     filtered = mcp.call(
         "stats_transform_dataset",
         {

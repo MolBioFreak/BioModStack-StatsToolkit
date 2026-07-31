@@ -38,13 +38,14 @@ const completedRun = {
   schema_version: '1.0',
   run_id: 'run_123',
   workspace_id: 'ws_default',
+  dataset_version_id: null,
   status: 'completed',
   deployment: { source_revision: 'abc', image_digest: 'sha256:def' },
   tool: { id: 'inference.one_sample_t', version: '1.0.0' },
   tool_id: 'inference.one_sample_t',
   tool_version: '1.0.0',
   dataset: null,
-  request: { inputs: { values: [1, 2, 3], population_mean: 1 } },
+  request: { dataset_version_id: null, inputs: { values: [1, 2, 3], population_mean: 1 } },
   parameters: { alpha: { value: 0.05, source: 'defaulted' } },
   population: { rows_total: 3, rows_used: 3, rows_excluded: 0, exclusion_reasons: {} },
   result: { statistic: 1.5 },
@@ -269,6 +270,87 @@ test('real API terminal outcome fixtures preserve exact deployment authority wit
   assert.equal(recovery.recovery.explanation, 'A persisted result artifact failed integrity verification.')
 })
 
+test('accepted and early-recovery server envelopes preserve unavailable deployment authority', async () => {
+  const responses = new Map([
+    ['run_accepted_fixture', fixture('run-accepted.json')],
+    ['run_recovery_required_early_fixture', fixture('run-recovery-required-early.json')],
+  ])
+  const api = new DurableApi(async (url) => jsonResponse(200, responses.get(url.split('/').at(-1))))
+
+  const accepted = await api.getRun('run_accepted_fixture')
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.deployment, null)
+
+  const recovery = await api.getRun('run_recovery_required_early_fixture')
+  assert.equal(recovery.status, 'recovery_required')
+  assert.equal(recovery.deployment, null)
+  assert.equal(recovery.recovery.summary, 'Recorded execution evidence requires operator recovery.')
+  assert.equal(recovery.recovery.explanation, 'Execution stopped before result materialization began.')
+
+  const acceptedMarkup = renderToStaticMarkup(createElement(RunProvenanceReceipt, { run: accepted }))
+  const recoveryMarkup = renderToStaticMarkup(createElement(RunProvenanceReceipt, { run: recovery }))
+  assert.doesNotMatch(acceptedMarkup, /Deployment runtime|Source revision|Image digest|unavailable/i)
+  assert.match(recoveryMarkup, /Recovery required/)
+  assert.match(recoveryMarkup, /Execution stopped before result materialization began\./)
+  assert.doesNotMatch(recoveryMarkup, /Deployment runtime|Source revision|Image digest|unavailable/i)
+})
+
+test('lifecycle envelopes reject contradictory deployment availability', () => {
+  const acceptedWithDeployment = fixture('run-accepted.json')
+  acceptedWithDeployment.deployment = fixture('run-recovery-required.json').deployment
+  assert.throws(() => parseRunResponse(acceptedWithDeployment), /Malformed run response/)
+
+  const completedWithoutDeployment = fixture('run-completed.json')
+  completedWithoutDeployment.deployment = null
+  assert.throws(() => parseRunResponse(completedWithoutDeployment), /Malformed run response/)
+
+  const partialRecoveryDeployment = fixture('run-recovery-required.json')
+  partialRecoveryDeployment.deployment.image_digest = null
+  assert.throws(() => parseRunResponse(partialRecoveryDeployment), /Malformed run response/)
+})
+
+test('completed dataset identities and request authority must be explicit and mutually consistent', () => {
+  const inline = fixture('run-completed.json')
+  assert.equal(parseRunResponse(inline).dataset_version_id, null)
+
+  const dataset = fixture('run-completed-dataset.json')
+  const parsed = parseRunResponse(dataset)
+  assert.equal(parsed.dataset_version_id, 'dsv_regression_fixture')
+  assert.equal(parsed.dataset.dataset_version_id, 'dsv_regression_fixture')
+  assert.equal(parsed.request.dataset_version_id, 'dsv_regression_fixture')
+  assert.equal(parsed.request.inputs, undefined)
+
+  for (const mutate of [
+    (run) => { delete run.dataset_version_id },
+    (run) => { run.dataset_version_id = null },
+    (run) => { run.dataset = null },
+    (run) => { run.dataset.dataset_version_id = 'dsv_other' },
+    (run) => { delete run.request.dataset_version_id },
+    (run) => { run.request.dataset_version_id = 'dsv_other' },
+    (run) => { delete run.request.variables },
+    (run) => { run.request.variables = null },
+    (run) => { run.request.inputs = { x_values: [1], y_values: [2] } },
+  ]) {
+    const response = fixture('run-completed-dataset.json')
+    mutate(response)
+    assert.throws(() => parseRunResponse(response), /Malformed run response/)
+  }
+
+  for (const mutate of [
+    (run) => { delete run.dataset_version_id },
+    (run) => { delete run.dataset },
+    (run) => { delete run.request.dataset_version_id },
+    (run) => { run.dataset = { dataset_version_id: 'dsv_unexpected' } },
+    (run) => { run.request.dataset_version_id = 'dsv_unexpected' },
+    (run) => { delete run.request.inputs },
+    (run) => { run.request.variables = {} },
+  ]) {
+    const response = fixture('run-completed.json')
+    mutate(response)
+    assert.throws(() => parseRunResponse(response), /Malformed run response/)
+  }
+})
+
 test('completed terminal outcome without a result cannot become UI authority', () => {
   const response = fixture('run-completed.json')
   delete response.result
@@ -285,6 +367,7 @@ test('every nonterminal status uses an explicit envelope and rejects terminal ev
   for (const status of ['accepted', 'validating', 'prepared', 'running', 'materializing']) {
     const response = fixture('run-recovery-required.json')
     response.status = status
+    response.deployment = status === 'accepted' ? null : response.deployment
     delete response.recovery
     response.failed_at = null
     const parsed = parseRunResponse(response)

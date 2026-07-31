@@ -44,20 +44,22 @@ export function RunProvenanceReceipt({ run }: { run: RunDetail }) {
           </article>
         </>
       ) : null}
-      <article>
-        <h5>Deployment runtime</h5>
-        <dl>
-          <div><dt>Source revision</dt><dd><code>{run.deployment.source_revision}</code></dd></div>
-          <div><dt>Image digest</dt><dd><code>{run.deployment.image_digest}</code></dd></div>
-          {completed ? (
-            <>
-              <div><dt>Python</dt><dd>{completed.runtime.python}</dd></div>
-              <div><dt>NumPy</dt><dd>{completed.runtime.numpy}</dd></div>
-              <div><dt>Application</dt><dd>{completed.runtime.application}</dd></div>
-            </>
-          ) : null}
-        </dl>
-      </article>
+      {run.deployment ? (
+        <article>
+          <h5>Deployment runtime</h5>
+          <dl>
+            <div><dt>Source revision</dt><dd><code>{run.deployment.source_revision}</code></dd></div>
+            <div><dt>Image digest</dt><dd><code>{run.deployment.image_digest}</code></dd></div>
+            {completed ? (
+              <>
+                <div><dt>Python</dt><dd>{completed.runtime.python}</dd></div>
+                <div><dt>NumPy</dt><dd>{completed.runtime.numpy}</dd></div>
+                <div><dt>Application</dt><dd>{completed.runtime.application}</dd></div>
+              </>
+            ) : null}
+          </dl>
+        </article>
+      ) : null}
     </div>
   )
 }

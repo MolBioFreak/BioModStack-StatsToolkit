@@ -2,6 +2,7 @@
   "schema_version": "1.0",
   "run_id": "run_completed_fixture",
   "workspace_id": "ws_default",
+  "dataset_version_id": null,
   "rerun_of_run_id": null,
   "status": "completed",
   "deployment": {

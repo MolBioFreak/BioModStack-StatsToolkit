@@ -386,6 +386,31 @@ class RunService:
         return workspace_id, tool_id, dict(inputs), dataset_version_id, dataset_bound
 
     @staticmethod
+    def _request_receipt(
+        request: Mapping[str, Any],
+        *,
+        normalized: Mapping[str, Any],
+        workspace_id: str,
+        tool_id: str,
+        dataset_version_id: str | None,
+    ) -> dict[str, Any]:
+        if dataset_version_id is None:
+            return dict(normalized)
+        variables = request.get("variables")
+        parameters = request.get("parameters", {})
+        if not isinstance(variables, dict) or not isinstance(parameters, dict):
+            raise ValueError("dataset request authority is incomplete")
+        return {
+            "schema_version": "1.0",
+            "workspace_id": workspace_id,
+            "dataset_version_id": dataset_version_id,
+            "tool_id": tool_id,
+            "tool_version": normalized["tool_version"],
+            "variables": dict(variables),
+            "parameters": dict(parameters),
+        }
+
+    @staticmethod
     def _validate_request_envelope(request: Mapping[str, Any]) -> None:
         if set(request) - _RUN_REQUEST_FIELDS:
             raise ValueError("unknown run request field")
@@ -522,9 +547,17 @@ class RunService:
             "workspace_id": workspace_id,
             "dataset_version_id": dataset_version_id,
             "tool_id": tool_id,
-            "inputs": inputs,
             "rerun_of_run_id": rerun_of_run_id,
         }
+        if dataset_bound:
+            canonical_request.update(
+                {
+                    "variables": dict(request["variables"]),
+                    "parameters": dict(request.get("parameters", {})),
+                }
+            )
+        else:
+            canonical_request["inputs"] = inputs
         request_hash = hashlib.sha256(
             canonical_json(canonical_request).encode()
         ).hexdigest()
@@ -637,11 +670,19 @@ class RunService:
             )
             rows_total = self._population_count(normalized["inputs"])
             completed_at = utc_now()
+            request_receipt = self._request_receipt(
+                request,
+                normalized=normalized,
+                workspace_id=workspace_id,
+                tool_id=tool_id,
+                dataset_version_id=dataset_version_id,
+            )
             envelope = {
                 "api_version": "v1",
                 "schema_version": "1.0",
                 "run_id": run_id,
                 "workspace_id": workspace_id,
+                "dataset_version_id": dataset_version_id,
                 "rerun_of_run_id": rerun_of_run_id,
                 "status": "completed",
                 "deployment": {
@@ -656,7 +697,7 @@ class RunService:
                     if dataset_version_id
                     else None
                 ),
-                "request": normalized,
+                "request": request_receipt,
                 "parameters": parameter_summary,
                 "population": {
                     "rows_total": rows_total,
@@ -1027,6 +1068,12 @@ class RunService:
         if artifact is None:
             raise RuntimeError("run artifact metadata is missing")
         payload = json.loads(self.artifacts.read_verified(artifact))
+        if not isinstance(payload, dict):
+            raise RuntimeError("run artifact envelope is malformed")
+        recorded_dataset = payload.get("dataset_version_id", run["dataset_version_id"])
+        if recorded_dataset != run["dataset_version_id"]:
+            raise RuntimeError("run artifact dataset identity is contradictory")
+        payload["dataset_version_id"] = run["dataset_version_id"]
         receipt_name = (
             "storage_receipt" if run["result_artifact_id"] else "error_storage_receipt"
         )
@@ -1035,11 +1082,32 @@ class RunService:
             "sha256": artifact["sha256"],
             "size_bytes": artifact["size_bytes"],
         }
-        payload["deployment"] = {
-            "source_revision": run["source_revision"],
-            "image_digest": run["image_digest"],
-        }
+        payload["deployment"] = self._deployment_receipt(run)
         return payload
+
+    @staticmethod
+    def _deployment_receipt(
+        run: Mapping[str, Any],
+    ) -> dict[str, str] | None:
+        source_revision = run["source_revision"]
+        image_digest = run["image_digest"]
+        status = str(run["status"])
+        if source_revision is None and image_digest is None:
+            if status in {"accepted", "recovery_required"}:
+                return None
+            raise RuntimeError("run deployment identity is unavailable")
+        if (
+            not isinstance(source_revision, str)
+            or not source_revision
+            or not isinstance(image_digest, str)
+            or not image_digest
+            or status == "accepted"
+        ):
+            raise RuntimeError("run deployment identity is contradictory")
+        return {
+            "source_revision": source_revision,
+            "image_digest": image_digest,
+        }
 
     def _run_summary(self, run: Mapping[str, Any]) -> dict[str, Any]:
         summary = {
@@ -1055,10 +1123,7 @@ class RunService:
             "started_at": run["started_at"],
             "completed_at": run["completed_at"],
             "failed_at": run["failed_at"],
-            "deployment": {
-                "source_revision": run["source_revision"],
-                "image_digest": run["image_digest"],
-            },
+            "deployment": self._deployment_receipt(run),
         }
         if run["status"] == "recovery_required":
             code = "recorded_evidence_incomplete"
@@ -1131,19 +1196,52 @@ class RunService:
             "dataset_version_id": run["dataset_version_id"],
         }
 
-    def rerun(self, run_id: str, *, actor: str = "rest") -> dict[str, Any]:
+    def rerun(
+        self,
+        run_id: str,
+        *,
+        actor: str = "rest",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         existing = self.get(run_id)
         request = existing.get("request")
         if not isinstance(request, dict):
             raise ValueError("only prepared/completed runs can be rerun")
-        canonical = {
+        dataset_version_id = existing.get("dataset_version_id")
+        canonical: dict[str, Any] = {
             "schema_version": "1.0",
             "workspace_id": request["workspace_id"],
-            "dataset_version_id": request.get("dataset_version_id"),
             "tool_id": request["tool_id"],
-            "inputs": request["inputs"],
         }
-        return self.execute(canonical, actor=actor, rerun_of_run_id=run_id)
+        if dataset_version_id is None:
+            inputs = request.get("inputs")
+            if not isinstance(inputs, dict):
+                raise ValueError("inline rerun request is incomplete")
+            canonical["inputs"] = inputs
+        else:
+            variables = request.get("variables")
+            parameters = request.get("parameters", {})
+            if (
+                request.get("dataset_version_id") != dataset_version_id
+                or not isinstance(variables, dict)
+                or not variables
+                or not isinstance(parameters, dict)
+                or request.get("inputs") is not None
+            ):
+                raise ValueError("dataset rerun request authority is contradictory")
+            canonical.update(
+                {
+                    "dataset_version_id": dataset_version_id,
+                    "variables": variables,
+                    "parameters": parameters,
+                }
+            )
+        return self.execute(
+            canonical,
+            actor=actor,
+            idempotency_key=idempotency_key,
+            rerun_of_run_id=run_id,
+        )
 
     def query_input(
         self, run_id: str, name: str, *, offset: int, limit: int
