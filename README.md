@@ -40,6 +40,18 @@ curl -sS \
 
 The default deployment declares no external runtime dependencies. Readiness therefore returns an empty `dependencies` list. A deployment that supplies checks reports each check's actual result and returns HTTP 503 whenever one is not ready.
 
+### Stdio MCP
+
+Launch the bounded MCP adapter with the same configured state paths as the API:
+
+```bash
+BMS_STATS_STATE_ROOT=/var/lib/bms-stats-toolkit \
+BMS_STATS_BACKUP_ROOT=/var/backups/bms-stats-toolkit \
+PYTHONPATH=src python -m bms_stats_toolkit.mcp
+```
+
+Installed packages also provide `bms-stats-mcp`. The adapter communicates only through newline-delimited UTF-8 JSON-RPC on stdin/stdout; it does not start a listener or require an additional Compose port.
+
 ## Local development
 
 ### API

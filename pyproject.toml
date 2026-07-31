@@ -19,6 +19,9 @@ dependencies = [
     "uvicorn==0.51.0",
 ]
 
+[project.scripts]
+bms-stats-mcp = "bms_stats_toolkit.mcp.server:main"
+
 [dependency-groups]
 dev = [
     "httpx2==2.7.0",

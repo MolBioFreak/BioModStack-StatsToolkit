@@ -603,6 +603,7 @@ class RunService:
                 "schema_version": "1.0",
                 "run_id": run_id,
                 "workspace_id": workspace_id,
+                "rerun_of_run_id": rerun_of_run_id,
                 "status": "completed",
                 "tool": {"id": tool_id, "version": "1.0.0"},
                 "tool_id": tool_id,
