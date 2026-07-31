@@ -1,3 +1,5 @@
+import { ApiError, parseRunResponse, type RunDetail } from './durableApi.js'
+
 export type JsonObject = Record<string, unknown>
 
 export type FetchResponse = {
@@ -83,7 +85,7 @@ export async function executeTool(
   executeUrl: string,
   source: string,
   fetchImpl: FetchLike,
-): Promise<unknown> {
+): Promise<RunDetail> {
   const inputs = parseToolInput(source)
   const validatedUrl = toolApiUrl(toolId, executeUrl, 'execute')
   const response = await fetchImpl(validatedUrl, {
@@ -96,7 +98,7 @@ export async function executeTool(
   })
   const body = parseResponseBody(await response.text(), response.status, response.ok)
   if (!response.ok) {
-    throw new Error(responseDetail(body, response.status))
+    throw new ApiError(responseDetail(body, response.status), response.status, body)
   }
-  return body
+  return parseRunResponse(body)
 }

@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { StrictMode, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import {
@@ -8,15 +8,11 @@ import {
   type JsonObject,
 } from './analysisWorkbench'
 import { GuidedToolForm } from './GuidedToolForm'
+import { DurableApi, type RunDetail, type RunStatus } from './durableApi'
+import { DurableWorkbenchController } from './durableWorkbench'
 import { nextPlatformStateAfterFailure } from './platformState'
 import { ScientificVisualization } from './ScientificVisualization'
-import {
-  createLatestRequestGuard,
-  executeTool,
-  formatJson,
-  parseToolInput,
-  toolApiUrl,
-} from './toolExecution'
+import { formatJson, parseToolInput, toolApiUrl } from './toolExecution'
 
 type Dependency = { id: string; ready: boolean; detail: string }
 type Health = {
@@ -103,6 +99,18 @@ const TOOL_PRESENTATION: Record<string, { label: string; family: string; short: 
 }
 
 const FAMILY_ORDER = ['Statistical inference', 'Regression', 'Quality engineering', 'Design of experiments']
+const RUN_STATUSES: RunStatus[] = [
+  'accepted',
+  'validating',
+  'prepared',
+  'running',
+  'materializing',
+  'completed',
+  'rejected',
+  'failed',
+  'recovery_required',
+]
+const FAILURE_STATUSES = new Set<RunStatus>(['rejected', 'failed', 'recovery_required'])
 
 async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, { headers: { Accept: 'application/json' } })
@@ -113,14 +121,25 @@ async function getJson<T>(path: string): Promise<T> {
   return body
 }
 
-function downloadJson(filename: string, value: unknown) {
-  const blob = new Blob([`${formatJson(value)}\n`], { type: 'application/json' })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = filename
-  anchor.click()
-  URL.revokeObjectURL(url)
+function isRecord(value: unknown): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function inputsFromRun(run: RunDetail | null): JsonObject | null {
+  return run?.request && isRecord(run.request.inputs) ? run.request.inputs : null
+}
+
+function displayValue(value: unknown): string {
+  if (value === null || value === undefined) return '—'
+  if (typeof value === 'string') return value
+  const encoded = JSON.stringify(value)
+  return encoded === undefined ? String(value) : encoded
+}
+
+function formatTimestamp(value: string | null | undefined): string {
+  if (!value) return '—'
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString()
 }
 
 function downloadCsv(filename: string, value: string) {
@@ -134,6 +153,11 @@ function downloadCsv(filename: string, value: string) {
 }
 
 function App() {
+  const durableController = useMemo(
+    () => new DurableWorkbenchController(new DurableApi(), { historyPageSize: 10 }),
+    [],
+  )
+  const [durable, setDurable] = useState(durableController.snapshot)
   const [state, setState] = useState<PlatformState | null>(null)
   const [platformError, setPlatformError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -142,16 +166,23 @@ function App() {
   const [toolRequest, setToolRequest] = useState<JsonObject | null>(null)
   const [advancedInput, setAdvancedInput] = useState('')
   const [formRevision, setFormRevision] = useState(0)
-  const [executedRequest, setExecutedRequest] = useState<JsonObject | null>(null)
-  const [toolResult, setToolResult] = useState<unknown>(null)
   const [toolError, setToolError] = useState<string | null>(null)
   const [loadingTool, setLoadingTool] = useState(false)
-  const [executing, setExecuting] = useState(false)
-  const executionGuard = useRef(createLatestRequestGuard()).current
+  const [workspaceName, setWorkspaceName] = useState('')
+  const [workspaceDescription, setWorkspaceDescription] = useState('')
+  const [datasetName, setDatasetName] = useState('')
+  const [datasetFile, setDatasetFile] = useState<File | null>(null)
+
+  useEffect(() => {
+    const unsubscribe = durableController.subscribe(setDurable)
+    void durableController.initialize()
+    return () => {
+      unsubscribe()
+      durableController.dispose()
+    }
+  }, [durableController])
 
   const refresh = useCallback(async () => {
-    executionGuard.invalidate()
-    setExecuting(false)
     setLoading(true)
     try {
       const [live, ready, registry, catalog] = await Promise.all([
@@ -175,7 +206,7 @@ function App() {
     } finally {
       setLoading(false)
     }
-  }, [executionGuard])
+  }, [])
 
   useEffect(() => { void refresh() }, [refresh])
 
@@ -187,12 +218,8 @@ function App() {
     const selectedTool = state.catalog.tools.find((tool) => tool.id === selectedToolId)
     if (!selectedTool) return
     let active = true
-    executionGuard.invalidate()
-    setExecuting(false)
     setLoadingTool(true)
     setToolError(null)
-    setToolResult(null)
-    setExecutedRequest(null)
     void getJson<ToolDetail>(toolApiUrl(selectedTool.id, selectedTool.contract_url, 'contract'))
       .then((detail) => {
         if (!active) return
@@ -213,7 +240,7 @@ function App() {
       })
       .finally(() => { if (active) setLoadingTool(false) })
     return () => { active = false }
-  }, [executionGuard, selectedToolId, state])
+  }, [selectedToolId, state])
 
   const groupedTools = useMemo(() => {
     const groups = new Map<string, ToolSummary[]>()
@@ -225,17 +252,9 @@ function App() {
     return [...groups.entries()].filter(([, tools]) => tools.length > 0)
   }, [state])
 
-  const selectTool = (toolId: string) => {
-    executionGuard.invalidate()
-    setExecuting(false)
-    setSelectedToolId(toolId)
-  }
-
   const updateRequest = (request: JsonObject) => {
     setToolRequest(request)
     setAdvancedInput(formatJson(request))
-    setToolResult(null)
-    setExecutedRequest(null)
     setToolError(null)
   }
 
@@ -244,8 +263,6 @@ function App() {
       const request = parseToolInput(advancedInput)
       setToolRequest(request)
       setFormRevision((revision) => revision + 1)
-      setToolResult(null)
-      setExecutedRequest(null)
       setToolError(null)
     } catch (requestError) {
       setToolError(requestError instanceof Error ? requestError.message : 'Invalid JSON request')
@@ -254,37 +271,82 @@ function App() {
 
   const runSelectedTool = useCallback(async () => {
     if (!toolDetail || !toolRequest) return
-    const requestSnapshot = structuredClone(toolRequest)
-    const isCurrentRequest = executionGuard.begin()
-    setExecuting(true)
     setToolError(null)
-    setToolResult(null)
-    setExecutedRequest(null)
     try {
-      const result = await executeTool(
+      await durableController.createRun(
         toolDetail.tool.id,
-        toolDetail.execute_url,
-        formatJson(requestSnapshot),
-        (url, init) => fetch(url, init),
+        structuredClone(toolRequest),
+        durable.selectedDatasetVersionId ?? undefined,
       )
-      if (isCurrentRequest()) {
-        setToolResult(result)
-        setExecutedRequest(requestSnapshot)
-      }
     } catch (requestError) {
-      if (isCurrentRequest()) {
-        setToolError(requestError instanceof Error ? requestError.message : 'Execution failed')
-      }
-    } finally {
-      if (isCurrentRequest()) setExecuting(false)
+      setToolError(requestError instanceof Error ? requestError.message : 'Execution failed')
     }
-  }, [executionGuard, toolDetail, toolRequest])
+  }, [durable.selectedDatasetVersionId, durableController, toolDetail, toolRequest])
+
+  const createWorkspace = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    try {
+      await durableController.createWorkspace(workspaceName, workspaceDescription)
+      setWorkspaceName('')
+      setWorkspaceDescription('')
+    } catch {
+      // Controller publishes the safe server error.
+    }
+  }
+
+  const importDataset = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!datasetFile) return
+    const form = event.currentTarget
+    try {
+      await durableController.importDataset(datasetName, datasetFile)
+      setDatasetName('')
+      setDatasetFile(null)
+      form.reset()
+    } catch {
+      // Controller publishes the safe server error.
+    }
+  }
+
+  const selectSavedRun = async (runId: string) => {
+    setToolError(null)
+    const run = await durableController.loadRun(runId)
+    if (run?.tool_id && state?.catalog.tools.some((tool) => tool.id === run.tool_id)) {
+      setSelectedToolId(run.tool_id)
+    }
+  }
+
+  const rerunSelected = async () => {
+    try {
+      const run = await durableController.rerunSelected()
+      if (run?.tool_id && state?.catalog.tools.some((tool) => tool.id === run.tool_id)) {
+        setSelectedToolId(run.tool_id)
+      }
+    } catch {
+      // Controller publishes the safe server error.
+    }
+  }
 
   const isReady = state?.ready.status === 'ready'
+  const executing = durable.runStatus === 'loading'
   const presentation = selectedToolId ? TOOL_PRESENTATION[selectedToolId] : null
-  const visualization = toolResult && executedRequest && selectedToolId
-    ? buildVisualization(selectedToolId, executedRequest, toolResult)
+  const selectedRun = durable.selectedRun
+  const selectedRunInputs = inputsFromRun(selectedRun)
+  const visualization = selectedRun?.status === 'completed'
+    && selectedRun.tool_id
+    && selectedRunInputs
+    && selectedRun.result !== undefined
+    ? buildVisualization(selectedRun.tool_id, selectedRunInputs, selectedRun.result)
     : null
+  const receiptTimestamp = selectedRun?.completed_at
+    ?? selectedRun?.failed_at
+    ?? selectedRun?.started_at
+    ?? selectedRun?.created_at
+  const receiptFailure = selectedRun ? FAILURE_STATUSES.has(selectedRun.status) : false
+  const receiptMessage = durable.executionFailure?.message ?? selectedRun?.error?.message ?? null
+  const previewColumns = durable.datasetPreview?.rows[0]
+    ? Object.keys(durable.datasetPreview.rows[0])
+    : durable.datasetDetail?.columns.map((column) => column.column_id) ?? []
 
   return (
     <main className="shell compact">
@@ -292,7 +354,7 @@ function App() {
         <div>
           <h1>BioModStack Stats Toolkit</h1>
           <p className="subtitle">
-            Guided statistical analysis for real measurements, with purpose-built scientific charts and an exact versioned API underneath.
+            Guided statistical analysis for real measurements, with durable workspace history and exact server-saved receipts.
           </p>
         </div>
         <div className="runtime-summary">
@@ -302,6 +364,133 @@ function App() {
       </header>
 
       {platformError ? <p className="alert">Platform unavailable: {platformError}</p> : null}
+
+      <section className="durable-strip" aria-labelledby="workspace-heading">
+        <div className="durable-panel workspace-selector">
+          <p className="eyebrow">Durable project scope</p>
+          <h2 id="workspace-heading">Active workspace</h2>
+          <label htmlFor="workspace-select">Server workspace</label>
+          <select
+            id="workspace-select"
+            value={durable.activeWorkspaceId ?? ''}
+            onChange={(event) => { void durableController.selectWorkspace(event.target.value) }}
+            disabled={durable.workspaces.status === 'loading' || durable.workspaces.items.length === 0}
+          >
+            {durable.workspaces.items.length === 0 ? <option value="">No workspaces available</option> : null}
+            {durable.workspaces.items.map((workspace) => (
+              <option key={workspace.workspace_id} value={workspace.workspace_id}>
+                {workspace.name}{workspace.workspace_id === 'ws_default' ? ' (default)' : ''}
+              </option>
+            ))}
+          </select>
+          {durable.activeWorkspace ? (
+            <p className="scope-summary">
+              <strong>{durable.activeWorkspace.name}</strong>
+              <span>{durable.activeWorkspace.workspace_id === 'ws_default' ? 'Default workspace' : durable.activeWorkspace.workspace_id}</span>
+              {durable.activeWorkspace.description ? <small>{durable.activeWorkspace.description}</small> : null}
+            </p>
+          ) : <p className="empty-inline">No active workspace. Create one to enable durable runs.</p>}
+          {durable.workspaces.error ? <p className="inline-error" role="alert">{durable.workspaces.error}</p> : null}
+        </div>
+
+        <form className="durable-panel compact-form" onSubmit={(event) => { void createWorkspace(event) }}>
+          <p className="eyebrow">Project management</p>
+          <h2>Create workspace</h2>
+          <label htmlFor="workspace-name">Workspace name</label>
+          <input id="workspace-name" value={workspaceName} onChange={(event) => setWorkspaceName(event.target.value)} maxLength={200} required />
+          <label htmlFor="workspace-description">Description <span>(optional)</span></label>
+          <textarea id="workspace-description" value={workspaceDescription} onChange={(event) => setWorkspaceDescription(event.target.value)} maxLength={2000} rows={2} />
+          <button type="submit" disabled={durable.workspaceActionStatus === 'loading'}>
+            {durable.workspaceActionStatus === 'loading' ? 'Creating…' : 'Create workspace'}
+          </button>
+          {durable.workspaceActionError ? <p className="inline-error" role="alert">{durable.workspaceActionError}</p> : null}
+        </form>
+
+        <form className="durable-panel compact-form" onSubmit={(event) => { void importDataset(event) }}>
+          <p className="eyebrow">Workspace data</p>
+          <h2>Import dataset</h2>
+          <label htmlFor="dataset-name">Dataset name</label>
+          <input id="dataset-name" value={datasetName} onChange={(event) => setDatasetName(event.target.value)} maxLength={200} required />
+          <label htmlFor="dataset-file">CSV or TSV file</label>
+          <input id="dataset-file" type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" onChange={(event) => setDatasetFile(event.target.files?.[0] ?? null)} required />
+          <button type="submit" disabled={!durable.activeWorkspaceId || !datasetFile || durable.datasetActionStatus === 'loading'}>
+            {durable.datasetActionStatus === 'loading' ? 'Importing…' : 'Import dataset'}
+          </button>
+          {durable.datasetError ? <p className="inline-error" role="alert">{durable.datasetError}</p> : null}
+        </form>
+      </section>
+
+      <section className="dataset-workbench durable-panel" aria-labelledby="datasets-heading">
+        <div className="section-heading-row">
+          <div>
+            <p className="eyebrow">Server versions</p>
+            <h2 id="datasets-heading">Dataset library</h2>
+            <p>Select a server-returned dataset version to inspect its schema and bounded preview, or run with direct guided inputs.</p>
+          </div>
+          <button className="secondary-button" type="button" onClick={() => void durableController.refreshDatasets()} disabled={!durable.activeWorkspaceId || durable.datasets.status === 'loading'}>
+            {durable.datasets.status === 'loading' ? 'Loading…' : 'Refresh datasets'}
+          </button>
+        </div>
+        <div className="dataset-layout">
+          <div className="dataset-list" role="list" aria-label="Datasets in active workspace">
+            <button
+              type="button"
+              className={!durable.selectedDatasetVersionId ? 'active' : ''}
+              aria-pressed={!durable.selectedDatasetVersionId}
+              onClick={() => void durableController.selectDataset(null)}
+            >
+              <strong>Direct guided inputs</strong><span>No dataset binding</span>
+            </button>
+            {durable.datasets.items.map((dataset) => (
+              <button
+                type="button"
+                role="listitem"
+                className={durable.selectedDatasetVersionId === dataset.dataset_version_id ? 'active' : ''}
+                aria-pressed={durable.selectedDatasetVersionId === dataset.dataset_version_id}
+                key={dataset.dataset_version_id}
+                onClick={() => void durableController.selectDataset(dataset.dataset_version_id)}
+              >
+                <strong>{dataset.name}</strong>
+                <span>{dataset.shape.rows} rows × {dataset.shape.columns} columns</span>
+                <small>{dataset.dataset_version_id}</small>
+              </button>
+            ))}
+            {durable.datasets.status === 'ready' && durable.datasets.items.length === 0 ? <p className="empty-inline">No datasets have been imported into this workspace.</p> : null}
+          </div>
+          <div className="dataset-detail">
+            {durable.datasetDetailStatus === 'loading' ? <p className="empty-inline">Loading dataset detail and preview…</p> : null}
+            {durable.datasetDetail ? (
+              <>
+                <div className="dataset-metadata">
+                  <div><span>Name</span><strong>{durable.datasetDetail.name}</strong></div>
+                  <div><span>Version ID</span><code>{durable.datasetDetail.dataset_version_id}</code></div>
+                  <div><span>Shape</span><strong>{durable.datasetDetail.shape.rows} × {durable.datasetDetail.shape.columns}</strong></div>
+                  <div><span>Imported</span><strong>{formatTimestamp(durable.datasetDetail.created_at)}</strong></div>
+                </div>
+                <details className="column-detail">
+                  <summary>Column detail ({durable.datasetDetail.columns.length})</summary>
+                  <ul>{durable.datasetDetail.columns.map((column) => <li key={column.column_id}><code>{column.column_id}</code><span>{column.display_name}</span></li>)}</ul>
+                </details>
+              </>
+            ) : !durable.selectedDatasetVersionId ? <p className="empty-inline">Direct guided inputs are selected. Dataset binding is optional.</p> : null}
+            {durable.datasetPreview ? (
+              <div className="table-scroll dataset-preview">
+                <table>
+                  <caption>Dataset preview: {durable.datasetPreview.rows.length} of {durable.datasetPreview.total} rows</caption>
+                  <thead><tr>{previewColumns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead>
+                  <tbody>
+                    {durable.datasetPreview.rows.map((row, index) => (
+                      <tr key={`${durable.datasetPreview?.dataset_version_id}-${index}`}>
+                        {previewColumns.map((column) => <td key={column}>{displayValue(row[column])}</td>)}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </section>
 
       <section className="workspace" aria-labelledby="workbench-heading">
         <aside className="tool-sidebar">
@@ -315,7 +504,7 @@ function App() {
               <h3>{family}</h3>
               {tools.map((tool) => {
                 const item = TOOL_PRESENTATION[tool.id]
-                return <button className={`tool-option ${selectedToolId === tool.id ? 'active' : ''}`} key={tool.id} type="button" aria-pressed={selectedToolId === tool.id} onClick={() => selectTool(tool.id)}>
+                return <button className={`tool-option ${selectedToolId === tool.id ? 'active' : ''}`} key={tool.id} type="button" aria-pressed={selectedToolId === tool.id} onClick={() => setSelectedToolId(tool.id)}>
                   <strong>{item?.label ?? tool.id}</strong>
                   <span>{item?.short ?? tool.summary}</span>
                   <span className="tool-action">Open workflow <b aria-hidden="true">→</b></span>
@@ -338,28 +527,76 @@ function App() {
                 <span className="version-chip">v{toolDetail.tool.version}</span>
               </div>
 
-              {toolError ? <p className="alert" role="alert">Analysis unavailable: {toolError}</p> : null}
+              {toolError && !durable.executionFailure ? <p className="alert" role="alert">Analysis unavailable: {toolError}</p> : null}
+              {durable.executionFailure && !selectedRun ? (
+                <section className="run-receipt failure" aria-live="polite">
+                  <div className="receipt-heading"><div><p className="eyebrow">Durable execution</p><h4>Saved run receipt</h4></div><span className="status-pill failed">{durable.executionFailure.status ?? 'failed'}</span></div>
+                  <p className="alert" role="alert">{durable.executionFailure.message}</p>
+                  <dl className="receipt-grid"><div><dt>Run ID</dt><dd><code>{durable.executionFailure.runId ?? 'not assigned'}</code></dd></div><div><dt>Status</dt><dd>{durable.executionFailure.status ?? 'request failed'}</dd></div></dl>
+                </section>
+              ) : null}
 
-              {visualization ? (
+              {selectedRun ? (
+                <section className={`run-receipt ${receiptFailure ? 'failure' : ''}`} aria-labelledby="receipt-heading" aria-live="polite">
+                  <div className="receipt-heading">
+                    <div><p className="eyebrow">Durable execution</p><h4 id="receipt-heading">Saved run receipt</h4></div>
+                    <span className={`status-pill ${receiptFailure ? 'failed' : selectedRun.status === 'completed' ? 'ok' : 'waiting'}`}>{selectedRun.status}</span>
+                  </div>
+                  {receiptFailure && receiptMessage ? <p className="alert" role="alert">{receiptMessage}</p> : null}
+                  <dl className="receipt-grid">
+                    <div><dt>Run ID</dt><dd><code>{selectedRun.run_id}</code></dd></div>
+                    <div><dt>Timestamp</dt><dd>{formatTimestamp(receiptTimestamp)}</dd></div>
+                    <div><dt>Tool</dt><dd><code>{selectedRun.tool_id ?? 'unavailable'}</code></dd></div>
+                    <div><dt>Tool version</dt><dd>{selectedRun.tool_version ?? selectedRun.tool?.version ?? 'unavailable'}</dd></div>
+                    <div><dt>Dataset version</dt><dd><code>{selectedRun.dataset_version_id ?? 'direct inputs'}</code></dd></div>
+                    {selectedRun.rerun_of_run_id ? <div><dt>Rerun of</dt><dd><code>{selectedRun.rerun_of_run_id}</code></dd></div> : null}
+                  </dl>
+
+                  <div className="provenance-grid">
+                    <article>
+                      <h5>Kernel implementation</h5>
+                      <dl><div><dt>Module</dt><dd><code>{selectedRun.provenance?.kernel.module ?? 'unavailable'}</code></dd></div><div><dt>Callable</dt><dd><code>{selectedRun.provenance?.kernel.callable ?? 'unavailable'}</code></dd></div><div><dt>Version</dt><dd>{selectedRun.provenance?.kernel.version ?? 'unavailable'}</dd></div></dl>
+                    </article>
+                    <article>
+                      <h5>Engine package</h5>
+                      <dl><div><dt>Package</dt><dd>{selectedRun.provenance?.engine.package ?? 'unavailable'}</dd></div><div><dt>Method</dt><dd><code>{selectedRun.provenance?.engine.method ?? 'unavailable'}</code></dd></div><div><dt>Version</dt><dd>{selectedRun.provenance?.engine.version ?? 'unavailable'}</dd></div></dl>
+                    </article>
+                  </div>
+
+                  <div className="parameter-provenance">
+                    <h5>Parameter provenance</h5>
+                    {Object.entries(selectedRun.parameters ?? {}).length > 0 ? (
+                      <ul>{Object.entries(selectedRun.parameters ?? {}).map(([name, receipt]) => <li key={name}><code>{name}</code><span>{displayValue(receipt.value)}</span><strong className={`origin-label origin-${receipt.source}`}>{receipt.source.replace('_', ' ')}</strong></li>)}</ul>
+                    ) : <p className="empty-inline">No parameter receipts were returned for this run.</p>}
+                  </div>
+
+                  <div className="saved-artifacts">
+                    <div><h5>Saved artifacts</h5><p>Primary server-saved outputs with durable metadata.</p></div>
+                    {durable.runArtifacts.length > 0 ? (
+                      <ul>{durable.runArtifacts.map((artifact) => <li key={artifact.artifact_id}><a href={durableController.artifactUrl(artifact.artifact_id)}><strong>Open saved {artifact.kind} artifact</strong><span>{artifact.media_type} · {artifact.size_bytes} bytes</span><code>{artifact.sha256}</code></a></li>)}</ul>
+                    ) : <p className="empty-inline">No saved artifact metadata was returned for this run.</p>}
+                  </div>
+                  <div className="receipt-actions">
+                    <button type="button" onClick={() => void rerunSelected()} disabled={durable.rerunStatus === 'loading'}>{durable.rerunStatus === 'loading' ? 'Starting durable rerun…' : 'Rerun saved request'}</button>
+                  </div>
+                </section>
+              ) : null}
+
+              {visualization && selectedRunInputs && selectedRun?.tool_id ? (
                 <>
                   <ScientificVisualization model={visualization} />
-                  <div className="export-row">
-                    <button className="secondary-button" type="button" onClick={() => {
-                      if (executedRequest) {
-                        downloadCsv(
-                          `${toolDetail.tool.id}-analysis.csv`,
-                          buildAnalysisCsv(toolDetail.tool.id, executedRequest, toolResult),
-                        )
-                      }
-                    }}>Download analysis CSV</button>
-                    <button className="secondary-button" type="button" onClick={() => downloadJson(`${toolDetail.tool.id}-result.json`, toolResult)}>Download result JSON</button>
-                    <button className="secondary-button" type="button" onClick={() => downloadJson(`${toolDetail.tool.id}-request.json`, executedRequest)}>Download request JSON</button>
+                  <div className="secondary-export">
+                    <div><strong>Local visualization export</strong><span>Secondary convenience export generated from the selected saved run; use Saved artifacts above as the durable source.</span></div>
+                    <button className="secondary-button" type="button" onClick={() => downloadCsv(
+                      `${selectedRun.tool_id}-visualization.csv`,
+                      buildAnalysisCsv(selectedRun.tool_id!, selectedRunInputs, selectedRun.result),
+                    )}>Local visualization CSV (secondary)</button>
                   </div>
                 </>
               ) : (
                 <div className="result-empty">
                   <div className="empty-illustration"><span /><span /><span /></div>
-                  <div><h4>{executing ? 'Running analysis…' : 'No analysis has been run'}</h4><p>{executing ? 'The deterministic API is evaluating the submitted request.' : 'Enter real measurements to generate diagnostics. No sample results are shown automatically.'}</p></div>
+                  <div><h4>{executing ? 'Saving durable analysis…' : 'No analysis has been run'}</h4><p>{executing ? 'The server is validating, executing, and saving a durable run receipt.' : 'Enter real measurements to generate diagnostics. No sample results are shown automatically.'}</p></div>
                 </div>
               )}
 
@@ -379,26 +616,57 @@ function App() {
                 />
 
                 <div className="run-bar">
-                  <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || Boolean(toolError)}>
-                    {executing ? 'Running analysis…' : 'Run analysis'}
+                  <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || !durable.activeWorkspaceId || Boolean(toolError)}>
+                    {executing ? 'Saving durable analysis…' : 'Run analysis'}
                   </button>
-                  <span>{isReady ? 'Runs only the measurements and settings shown above through the allowlisted API.' : 'Runtime is not ready.'}</span>
+                  <span>{isReady && durable.activeWorkspaceId ? `Creates a saved server run in ${durable.activeWorkspace?.name ?? 'the Active workspace'}${durable.selectedDatasetVersionId ? ' with the selected dataset version.' : ' from the guided inputs shown.'}` : 'Runtime and an Active workspace are required.'}</span>
                 </div>
               </section>
 
               <details className="advanced-panel">
                 <summary>Advanced JSON request</summary>
                 <div className="advanced-content">
-                  <p>Edit the exact machine-readable request only when the guided controls are insufficient.</p>
-                  <textarea id="advanced-input" spellCheck={false} value={advancedInput} onChange={(event) => setAdvancedInput(event.target.value)} />
+                  <p>Edit the exact machine-readable inputs only when the guided controls are insufficient.</p>
+                  <textarea id="advanced-input" aria-label="Advanced JSON request" spellCheck={false} value={advancedInput} onChange={(event) => setAdvancedInput(event.target.value)} />
                   <div className="action-row"><button className="secondary-button" type="button" onClick={applyAdvancedJson}>Apply JSON to guided setup</button></div>
                 </div>
               </details>
 
-              {toolResult ? <details className="schema-panel"><summary>Raw execution response</summary><pre>{formatJson(toolResult)}</pre></details> : null}
+              {selectedRun ? <details className="schema-panel"><summary>Raw saved run response</summary><pre>{formatJson(selectedRun)}</pre></details> : null}
               <details className="schema-panel"><summary>Machine-readable request schema</summary><pre>{formatJson(toolDetail.request_schema)}</pre></details>
             </>
           ) : !loadingTool ? <p className="empty">Select an analysis to begin.</p> : null}
+        </div>
+      </section>
+
+      <section className="history-panel durable-panel" aria-labelledby="history-heading">
+        <div className="section-heading-row">
+          <div><p className="eyebrow">Durable records</p><h2 id="history-heading">Run history</h2><p>Reload a server-saved result or create a new run from its saved request.</p></div>
+          <button className="secondary-button" type="button" onClick={() => void durableController.refreshHistory()} disabled={!durable.activeWorkspaceId || durable.history.status === 'loading'}>Refresh history</button>
+        </div>
+        <div className="history-filters" aria-label="Run history filters">
+          <label>Tool<select value={durable.history.filters.toolId} onChange={(event) => void durableController.setHistoryFilters({ toolId: event.target.value })}><option value="">All tools</option>{state?.catalog.tools.map((tool) => <option key={tool.id} value={tool.id}>{TOOL_PRESENTATION[tool.id]?.label ?? tool.id}</option>)}</select></label>
+          <label>Status<select value={durable.history.filters.status} onChange={(event) => void durableController.setHistoryFilters({ status: event.target.value as RunStatus | '' })}><option value="">All statuses</option>{RUN_STATUSES.map((status) => <option value={status} key={status}>{status.replace('_', ' ')}</option>)}</select></label>
+        </div>
+        {durable.history.error ? <p className="alert" role="alert">Run history unavailable: {durable.history.error}</p> : null}
+        <div className="table-scroll">
+          <table className="history-table">
+            <caption className="visually-hidden">Saved run history for the Active workspace</caption>
+            <thead><tr><th scope="col">Run</th><th scope="col">Tool</th><th scope="col">Status</th><th scope="col">Timestamp</th><th scope="col">Action</th></tr></thead>
+            <tbody>
+              {durable.history.items.map((run) => (
+                <tr key={run.run_id} className={selectedRun?.run_id === run.run_id ? 'selected' : ''}>
+                  <td><code>{run.run_id}</code></td><td>{TOOL_PRESENTATION[run.tool_id]?.label ?? run.tool_id}<small>v{run.tool_version}</small></td><td><span className={`history-status ${FAILURE_STATUSES.has(run.status) ? 'failed' : run.status === 'completed' ? 'complete' : ''}`}>{run.status}</span></td><td>{formatTimestamp(run.completed_at ?? run.failed_at ?? run.created_at)}</td><td><button className="secondary-button" type="button" onClick={() => void selectSavedRun(run.run_id)}>Open saved run</button></td>
+                </tr>
+              ))}
+              {durable.history.status === 'ready' && durable.history.items.length === 0 ? <tr><td colSpan={5} className="empty-table">No saved runs match these filters.</td></tr> : null}
+            </tbody>
+          </table>
+        </div>
+        <div className="pagination">
+          <button className="secondary-button" type="button" onClick={() => void durableController.previousHistoryPage()} disabled={durable.history.filters.offset === 0 || durable.history.status === 'loading'}>Previous</button>
+          <span>Page {Math.floor(durable.history.filters.offset / durable.history.filters.limit) + 1}</span>
+          <button className="secondary-button" type="button" onClick={() => void durableController.nextHistoryPage()} disabled={!durable.history.hasNext || durable.history.status === 'loading'}>Next</button>
         </div>
       </section>
 

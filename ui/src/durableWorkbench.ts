@@ -1,0 +1,545 @@
+import {
+  ApiError,
+  type ArtifactMetadata,
+  type Dataset,
+  type DatasetPreview,
+  type DurableApi,
+  type JsonObject,
+  type RunArtifacts,
+  type RunDetail,
+  type RunFilters,
+  type RunStatus,
+  type RunSummary,
+  type Workspace,
+} from './durableApi.js'
+
+export type LoadStatus = 'idle' | 'loading' | 'ready' | 'error'
+export type LoadCollection<T> = { status: LoadStatus; items: T[]; error: string | null }
+export type HistoryFilters = {
+  workspaceId: string | undefined
+  toolId: string
+  status: RunStatus | ''
+  offset: number
+  limit: number
+}
+export type DurableWorkbenchState = {
+  workspaces: LoadCollection<Workspace>
+  activeWorkspaceId: string | null
+  activeWorkspace: Workspace | null
+  workspaceActionStatus: LoadStatus
+  workspaceActionError: string | null
+  datasets: LoadCollection<Dataset>
+  selectedDatasetVersionId: string | null
+  datasetDetail: Dataset | null
+  datasetPreview: DatasetPreview | null
+  datasetDetailStatus: LoadStatus
+  datasetActionStatus: LoadStatus
+  datasetError: string | null
+  history: LoadCollection<RunSummary> & { filters: HistoryFilters; hasNext: boolean }
+  selectedRun: RunDetail | null
+  runArtifacts: ArtifactMetadata[]
+  runStatus: LoadStatus
+  runError: string | null
+  executionFailure: { runId: string | null; status: RunStatus | null; message: string } | null
+  rerunStatus: LoadStatus
+}
+
+type ApiPort = Pick<DurableApi,
+  | 'listWorkspaces'
+  | 'createWorkspace'
+  | 'listDatasets'
+  | 'importDataset'
+  | 'getDataset'
+  | 'getDatasetPreview'
+  | 'createRun'
+  | 'listRuns'
+  | 'getRun'
+  | 'rerunRun'
+  | 'listRunArtifacts'
+  | 'artifactUrl'
+>
+type Listener = (state: DurableWorkbenchState) => void
+
+class RequestLane {
+  private generation = 0
+  private controller: AbortController | null = null
+
+  begin(): { signal: AbortSignal; isCurrent: () => boolean } {
+    this.controller?.abort()
+    const controller = new AbortController()
+    this.controller = controller
+    const generation = ++this.generation
+    return {
+      signal: controller.signal,
+      isCurrent: () => generation === this.generation && !controller.signal.aborted,
+    }
+  }
+
+  invalidate(): void {
+    this.controller?.abort()
+    this.controller = null
+    this.generation += 1
+  }
+}
+
+function emptyCollection<T>(): LoadCollection<T> {
+  return { status: 'idle', items: [], error: null }
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message.slice(0, 1000)
+  return 'The server request could not be completed.'
+}
+
+function isAbort(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError'
+}
+
+export class DurableWorkbenchController {
+  private readonly api: ApiPort
+  private readonly listeners = new Set<Listener>()
+  private readonly workspacesLane = new RequestLane()
+  private readonly datasetsLane = new RequestLane()
+  private readonly datasetDetailLane = new RequestLane()
+  private readonly historyLane = new RequestLane()
+  private readonly runLane = new RequestLane()
+  private readonly executionLane = new RequestLane()
+  private state: DurableWorkbenchState
+
+  constructor(api: ApiPort, options: { historyPageSize?: number } = {}) {
+    const historyPageSize = options.historyPageSize ?? 10
+    if (!Number.isInteger(historyPageSize) || historyPageSize < 1 || historyPageSize > 100) {
+      throw new Error('historyPageSize must be between 1 and 100')
+    }
+    this.api = api
+    this.state = {
+      workspaces: emptyCollection(),
+      activeWorkspaceId: null,
+      activeWorkspace: null,
+      workspaceActionStatus: 'idle',
+      workspaceActionError: null,
+      datasets: emptyCollection(),
+      selectedDatasetVersionId: null,
+      datasetDetail: null,
+      datasetPreview: null,
+      datasetDetailStatus: 'idle',
+      datasetActionStatus: 'idle',
+      datasetError: null,
+      history: {
+        ...emptyCollection<RunSummary>(),
+        filters: { workspaceId: undefined, toolId: '', status: '', offset: 0, limit: historyPageSize },
+        hasNext: false,
+      },
+      selectedRun: null,
+      runArtifacts: [],
+      runStatus: 'idle',
+      runError: null,
+      executionFailure: null,
+      rerunStatus: 'idle',
+    }
+  }
+
+  get snapshot(): DurableWorkbenchState {
+    return this.state
+  }
+
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener)
+    listener(this.state)
+    return () => this.listeners.delete(listener)
+  }
+
+  dispose(): void {
+    this.workspacesLane.invalidate()
+    this.datasetsLane.invalidate()
+    this.datasetDetailLane.invalidate()
+    this.historyLane.invalidate()
+    this.runLane.invalidate()
+    this.executionLane.invalidate()
+    this.listeners.clear()
+  }
+
+  private publish(next: DurableWorkbenchState): void {
+    this.state = next
+    for (const listener of this.listeners) listener(next)
+  }
+
+  private update(patch: Partial<DurableWorkbenchState>): void {
+    this.publish({ ...this.state, ...patch })
+  }
+
+  async initialize(): Promise<void> {
+    await this.refreshWorkspaces()
+  }
+
+  async refreshWorkspaces(preferredWorkspaceId?: string): Promise<void> {
+    const request = this.workspacesLane.begin()
+    this.update({
+      workspaces: { ...this.state.workspaces, status: 'loading', error: null },
+      workspaceActionError: null,
+    })
+    try {
+      const response = await this.api.listWorkspaces({ signal: request.signal })
+      if (!request.isCurrent()) return
+      const workspaces = response.workspaces
+      this.update({ workspaces: { status: 'ready', items: workspaces, error: null } })
+      const current = preferredWorkspaceId ?? this.state.activeWorkspaceId
+      const selected = (current && workspaces.find((item) => item.workspace_id === current))
+        ?? workspaces.find((item) => item.workspace_id === 'ws_default')
+        ?? workspaces.find((item) => item.status === 'active')
+        ?? workspaces[0]
+        ?? null
+      if (!selected) {
+        this.clearWorkspaceScope()
+        return
+      }
+      if (selected.workspace_id !== this.state.activeWorkspaceId) {
+        await this.activateWorkspace(selected)
+      } else {
+        this.update({ activeWorkspace: selected })
+        await Promise.all([this.refreshDatasets(), this.refreshHistory()])
+      }
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return
+      const message = errorMessage(error)
+      this.update({
+        workspaces: { status: 'error', items: [], error: message },
+        activeWorkspaceId: null,
+        activeWorkspace: null,
+      })
+      this.clearWorkspaceScope()
+    }
+  }
+
+  private clearWorkspaceScope(): void {
+    this.datasetsLane.invalidate()
+    this.datasetDetailLane.invalidate()
+    this.historyLane.invalidate()
+    this.runLane.invalidate()
+    this.executionLane.invalidate()
+    this.update({
+      activeWorkspaceId: null,
+      activeWorkspace: null,
+      datasets: { status: 'ready', items: [], error: null },
+      selectedDatasetVersionId: null,
+      datasetDetail: null,
+      datasetPreview: null,
+      datasetDetailStatus: 'idle',
+      history: {
+        ...this.state.history,
+        status: 'ready',
+        items: [],
+        error: null,
+        filters: { ...this.state.history.filters, workspaceId: undefined, offset: 0 },
+        hasNext: false,
+      },
+      selectedRun: null,
+      runArtifacts: [],
+      runStatus: 'idle',
+      runError: null,
+      executionFailure: null,
+    })
+  }
+
+  private async activateWorkspace(workspace: Workspace): Promise<void> {
+    this.datasetsLane.invalidate()
+    this.datasetDetailLane.invalidate()
+    this.historyLane.invalidate()
+    this.runLane.invalidate()
+    this.executionLane.invalidate()
+    this.update({
+      activeWorkspaceId: workspace.workspace_id,
+      activeWorkspace: workspace,
+      datasets: emptyCollection(),
+      selectedDatasetVersionId: null,
+      datasetDetail: null,
+      datasetPreview: null,
+      datasetDetailStatus: 'idle',
+      datasetError: null,
+      history: {
+        ...emptyCollection<RunSummary>(),
+        filters: {
+          ...this.state.history.filters,
+          workspaceId: workspace.workspace_id,
+          offset: 0,
+        },
+        hasNext: false,
+      },
+      selectedRun: null,
+      runArtifacts: [],
+      runStatus: 'idle',
+      runError: null,
+      executionFailure: null,
+    })
+    await Promise.all([this.refreshDatasets(), this.refreshHistory()])
+  }
+
+  async selectWorkspace(workspaceId: string): Promise<void> {
+    const workspace = this.state.workspaces.items.find((item) => item.workspace_id === workspaceId)
+    if (!workspace) throw new Error('Select a workspace returned by the server.')
+    if (workspace.workspace_id === this.state.activeWorkspaceId) return
+    await this.activateWorkspace(workspace)
+  }
+
+  async createWorkspace(name: string, description = ''): Promise<void> {
+    this.update({ workspaceActionStatus: 'loading', workspaceActionError: null })
+    try {
+      const created = await this.api.createWorkspace({ name, description })
+      this.update({ workspaceActionStatus: 'ready' })
+      await this.refreshWorkspaces(created.workspace_id)
+    } catch (error) {
+      this.update({ workspaceActionStatus: 'error', workspaceActionError: errorMessage(error) })
+      throw error
+    }
+  }
+
+  async refreshDatasets(): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId
+    if (!workspaceId) return
+    const request = this.datasetsLane.begin()
+    this.update({ datasets: { ...this.state.datasets, status: 'loading', error: null } })
+    try {
+      const response = await this.api.listDatasets(workspaceId, { signal: request.signal })
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return
+      this.update({ datasets: { status: 'ready', items: response.datasets, error: null } })
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return
+      const message = errorMessage(error)
+      this.update({ datasets: { status: 'error', items: [], error: message }, datasetError: message })
+    }
+  }
+
+  async selectDataset(datasetVersionId: string | null): Promise<void> {
+    if (datasetVersionId === null) {
+      this.datasetDetailLane.invalidate()
+      this.update({
+        selectedDatasetVersionId: null,
+        datasetDetail: null,
+        datasetPreview: null,
+        datasetDetailStatus: 'idle',
+        datasetError: null,
+      })
+      return
+    }
+    const listed = this.state.datasets.items.find((item) => item.dataset_version_id === datasetVersionId)
+    if (!listed) throw new Error('Select a dataset returned for the active workspace.')
+    const request = this.datasetDetailLane.begin()
+    this.update({
+      selectedDatasetVersionId: datasetVersionId,
+      datasetDetail: null,
+      datasetPreview: null,
+      datasetDetailStatus: 'loading',
+      datasetError: null,
+    })
+    try {
+      const [detail, preview] = await Promise.all([
+        this.api.getDataset(datasetVersionId, request.signal),
+        this.api.getDatasetPreview(datasetVersionId, { limit: 10, signal: request.signal }),
+      ])
+      if (!request.isCurrent() || this.state.selectedDatasetVersionId !== datasetVersionId) return
+      this.update({ datasetDetail: detail, datasetPreview: preview, datasetDetailStatus: 'ready' })
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return
+      this.update({ datasetDetailStatus: 'error', datasetError: errorMessage(error) })
+    }
+  }
+
+  async importDataset(name: string, file: File): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId
+    if (!workspaceId) throw new Error('Select an active workspace before importing a dataset.')
+    this.update({ datasetActionStatus: 'loading', datasetError: null })
+    try {
+      const imported = await this.api.importDataset({ workspaceId, name, file })
+      if (this.state.activeWorkspaceId !== workspaceId) return
+      await this.refreshDatasets()
+      this.update({ datasetActionStatus: 'ready' })
+      if (this.state.datasets.items.some((item) => item.dataset_version_id === imported.dataset_version_id)) {
+        await this.selectDataset(imported.dataset_version_id)
+      }
+    } catch (error) {
+      this.update({ datasetActionStatus: 'error', datasetError: errorMessage(error) })
+      throw error
+    }
+  }
+
+  async createRun(
+    toolId: string,
+    inputs: JsonObject,
+    datasetVersionId?: string,
+  ): Promise<RunDetail | null> {
+    const workspaceId = this.state.activeWorkspaceId
+    if (!workspaceId) throw new Error('Select an active workspace before running an analysis.')
+    const request = this.executionLane.begin()
+    this.runLane.invalidate()
+    this.update({
+      selectedRun: null,
+      runArtifacts: [],
+      runStatus: 'loading',
+      runError: null,
+      executionFailure: null,
+    })
+    try {
+      const run = await this.api.createRun({
+        workspaceId,
+        toolId,
+        inputs,
+        ...(datasetVersionId ? { datasetVersionId } : {}),
+      }, request.signal)
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+      const artifactResponse = await this.api.listRunArtifacts(run.run_id, request.signal)
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+      this.update({
+        selectedRun: run,
+        runArtifacts: artifactResponse.artifacts,
+        runStatus: 'ready',
+        runError: null,
+        executionFailure: null,
+      })
+      await this.refreshHistory()
+      return request.isCurrent() && this.state.activeWorkspaceId === workspaceId ? run : null
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return null
+      const message = errorMessage(error)
+      const failure = error instanceof ApiError
+        ? { runId: error.runId, status: error.runStatus, message }
+        : { runId: null, status: null, message }
+      if (error instanceof ApiError && error.runId) {
+        await this.loadRun(error.runId)
+        if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+        await this.refreshHistory()
+      }
+      if (request.isCurrent() && this.state.activeWorkspaceId === workspaceId) {
+        this.update({
+          runStatus: this.state.selectedRun ? 'ready' : 'error',
+          runError: message,
+          executionFailure: failure,
+        })
+      }
+      throw error
+    }
+  }
+
+  async refreshHistory(): Promise<void> {
+    const workspaceId = this.state.activeWorkspaceId
+    if (!workspaceId) return
+    const request = this.historyLane.begin()
+    const filters = { ...this.state.history.filters, workspaceId }
+    this.publish({
+      ...this.state,
+      history: { ...this.state.history, status: 'loading', error: null, filters },
+    })
+    try {
+      const query: RunFilters = {
+        workspaceId,
+        toolId: filters.toolId || undefined,
+        status: filters.status,
+        offset: filters.offset,
+        limit: filters.limit,
+      }
+      const response = await this.api.listRuns(query, request.signal)
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return
+      this.publish({
+        ...this.state,
+        history: {
+          ...this.state.history,
+          status: 'ready',
+          items: response.runs,
+          error: null,
+          filters,
+          hasNext: response.runs.length === filters.limit,
+        },
+      })
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return
+      this.publish({
+        ...this.state,
+        history: { ...this.state.history, status: 'error', items: [], error: errorMessage(error), hasNext: false },
+      })
+    }
+  }
+
+  async setHistoryFilters(patch: { toolId?: string; status?: RunStatus | '' }): Promise<void> {
+    this.publish({
+      ...this.state,
+      history: {
+        ...this.state.history,
+        filters: { ...this.state.history.filters, ...patch, offset: 0 },
+      },
+    })
+    await this.refreshHistory()
+  }
+
+  async nextHistoryPage(): Promise<void> {
+    if (!this.state.history.hasNext || this.state.history.status === 'loading') return
+    this.publish({
+      ...this.state,
+      history: {
+        ...this.state.history,
+        filters: {
+          ...this.state.history.filters,
+          offset: this.state.history.filters.offset + this.state.history.filters.limit,
+        },
+      },
+    })
+    await this.refreshHistory()
+  }
+
+  async previousHistoryPage(): Promise<void> {
+    if (this.state.history.filters.offset === 0 || this.state.history.status === 'loading') return
+    this.publish({
+      ...this.state,
+      history: {
+        ...this.state.history,
+        filters: {
+          ...this.state.history.filters,
+          offset: Math.max(0, this.state.history.filters.offset - this.state.history.filters.limit),
+        },
+      },
+    })
+    await this.refreshHistory()
+  }
+
+  async loadRun(runId: string): Promise<RunDetail | null> {
+    const request = this.runLane.begin()
+    this.update({ runStatus: 'loading', runError: null, selectedRun: null, runArtifacts: [], executionFailure: null })
+    try {
+      const [run, artifactResponse] = await Promise.all([
+        this.api.getRun(runId, request.signal),
+        this.api.listRunArtifacts(runId, request.signal),
+      ])
+      if (!request.isCurrent()) return null
+      const artifacts = (artifactResponse as RunArtifacts).artifacts
+      this.update({ selectedRun: run, runArtifacts: artifacts, runStatus: 'ready', runError: null })
+      return run
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return null
+      this.update({ runStatus: 'error', runError: errorMessage(error), selectedRun: null, runArtifacts: [] })
+      return null
+    }
+  }
+
+  async rerunSelected(): Promise<RunDetail | null> {
+    const selected = this.state.selectedRun
+    if (!selected) throw new Error('Select a saved run before rerunning.')
+    const workspaceId = this.state.activeWorkspaceId
+    const request = this.executionLane.begin()
+    this.update({ rerunStatus: 'loading', runError: null })
+    try {
+      const rerun = await this.api.rerunRun(selected.run_id, request.signal)
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+      const loaded = await this.loadRun(rerun.run_id)
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+      this.update({ rerunStatus: 'ready' })
+      await this.refreshHistory()
+      return loaded
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return null
+      this.update({ rerunStatus: 'error', runError: errorMessage(error) })
+      throw error
+    }
+  }
+
+  artifactUrl(artifactId: string): string {
+    return this.api.artifactUrl(artifactId)
+  }
+}

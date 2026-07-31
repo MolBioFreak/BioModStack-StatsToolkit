@@ -33,3 +33,28 @@ test('standalone toolkit does not invent a second BioModStack navigation system'
   assert.doesNotMatch(mainSource, /bms-return-link/)
   assert.doesNotMatch(cssSource, /\.bms-return-link/)
 })
+
+test('durable workbench exposes workspace dataset history provenance and saved artifacts', () => {
+  for (const label of [
+    'Active workspace',
+    'Create workspace',
+    'Import dataset',
+    'Run history',
+    'Saved run receipt',
+    'Saved artifacts',
+    'Parameter provenance',
+  ]) {
+    assert.match(mainSource, new RegExp(label))
+  }
+  assert.match(mainSource, /DurableWorkbenchController/)
+  assert.match(mainSource, /createRun/)
+  assert.match(mainSource, /rerunSelected/)
+  assert.match(mainSource, /artifactUrl/)
+})
+
+test('browser state is not persisted and local visualization export is clearly secondary', () => {
+  assert.doesNotMatch(mainSource, /localStorage|indexedDB/)
+  assert.match(mainSource, /Local visualization CSV/)
+  assert.doesNotMatch(mainSource, /Download result JSON/)
+  assert.doesNotMatch(mainSource, /Download request JSON/)
+})
