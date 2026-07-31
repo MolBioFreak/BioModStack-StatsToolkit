@@ -12,6 +12,48 @@ This runbook covers the Phase 2 Development Compose contract only. It does not a
 - Development web is `http://127.0.0.1:18180/stats/`; Development API is `http://127.0.0.1:18181`. Port 18182 remains closed, and no SQLite or DuckDB listener exists.
 - The canonical namespaced route remains `https://stats.example.ts.net/stats`. This runbook does not deploy it.
 
+## Private Tailnet mount
+
+After the loopback web service has passed its local health checks, a separately
+authorized ingress owner may map the browser mount to the web **origin only**:
+
+```bash
+tailscale serve --set-path /stats/embed http://127.0.0.1:18180
+```
+
+The intended mapping is `/stats/embed -> http://127.0.0.1:18180`. Do not append
+`/stats/`, `/api/v1/`, a collection name, or a resource path to the proxy target.
+Origin-only routing preserves dynamic collection and resource-ID suffixes such
+as `/api/v1/workspaces`, `/api/v1/runs/{run_id}`, and
+`/api/v1/datasets/{version_id}/preview`; fixed backend-path mappings can collapse
+or duplicate those suffixes. The web proxy accepts the non-administrative portion
+of the complete versioned API namespace directly and beneath both `/stats/` and
+the origin-preserving `/stats/embed/` mount. It returns `404` at Nginx for the
+exact `/api/v1/admin` namespace and every child under that namespace across all
+three paths; administrative backup and reconciliation operations remain
+available only through the loopback API and its private-client boundary. Nginx
+matches the normalized URI, so decoded percent escapes, merged adjacent slashes,
+resolved dot segments, and query-bearing variants cannot evade that denial.
+Health remains limited to the exact `live` and `ready` routes, and arbitrary
+`/api/` paths are not proxied. Exercise the fail-closed matrix without touching
+a live ingress or API by running:
+
+```bash
+tests/deployment/test_nginx_private_admin_smoke.py
+```
+
+The probe creates only disposable, isolated Nginx containers and removes them in
+a `finally` path. It covers GET and POST for reconcile, backups, exact and
+trailing-slash namespaces, queries, duplicate slashes, percent escapes, and dot
+segment normalization; it also proves no denied request reached the upstream
+stub while ordinary durable, health, static, and 1 MiB-bound behavior remains.
+
+This command is documentation, not deployment authorization. Snapshot and
+preserve unrelated Serve handlers, keep Funnel/public exposure disabled, and
+verify the HTML, immutable assets, both health routes, and representative GET
+and POST durable API paths from the genuine private URL after an authorized
+mapping change.
+
 ## First boot
 
 From the reviewed checkout, use the deployment tool. It refuses a dirty tree,

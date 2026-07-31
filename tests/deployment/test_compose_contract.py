@@ -200,6 +200,74 @@ def test_default_and_isolated_api_commands_are_loopback_only() -> None:
     assert "location /stats/ {" in nginx
 
 
+def test_nginx_routes_complete_durable_api_namespace_under_all_mounts() -> None:
+    nginx = (ROOT / "docker/stats-toolkit-web.nginx.conf").read_text(encoding="utf-8")
+
+    expected_prefixes = (
+        "location ^~ /api/v1/ {",
+        "location ^~ /stats/api/v1/ {",
+        "location ^~ /stats/embed/api/v1/ {",
+    )
+    denied_admin_namespaces = (
+        "/api/v1/admin",
+        "/stats/api/v1/admin",
+        "/stats/embed/api/v1/admin",
+    )
+    for location in expected_prefixes:
+        assert nginx.count(location) == 1
+    for namespace in denied_admin_namespaces:
+        exact = f"location = {namespace} {{"
+        prefix = f"location ^~ {namespace}/ {{"
+        broad = f"location ^~ {namespace.removesuffix('/admin')}/ {{"
+        assert nginx.count(exact) == 1
+        assert nginx.count(prefix) == 1
+        assert nginx.index(exact) < nginx.index(broad)
+        assert nginx.index(prefix) < nginx.index(broad)
+
+    assert nginx.count("return 404;") == 6
+    assert "listen 127.0.0.1:18180;" in nginx
+    assert "client_max_body_size 1m;" in nginx
+    assert "limit_except" not in nginx
+    assert "rewrite ^/stats(/api/v1/.*)$ $1 break;" in nginx
+    assert "rewrite ^/stats/embed(/api/v1/.*)$ $1 break;" in nginx
+    assert "location /api/" not in nginx
+    assert "location /stats/api/" not in nginx
+    assert "location /stats/embed/api/" not in nginx
+    assert "proxy_pass http://127.0.0.1:18181;" in nginx
+    assert "proxy_pass http://$" not in nginx
+
+
+def test_nginx_tailnet_embed_mount_has_health_and_immutable_static_aliases() -> None:
+    nginx = (ROOT / "docker/stats-toolkit-web.nginx.conf").read_text(encoding="utf-8")
+
+    for health_path in ("live", "ready"):
+        assert f"location = /stats/embed/health/{health_path} {{" in nginx
+        assert f"rewrite ^ /health/{health_path} break;" in nginx
+    assert "location = /stats/embed {" in nginx
+    assert "return 302 /stats/embed/;" in nginx
+    assert "location /stats/embed/ {" in nginx
+    assert "rewrite ^/stats/embed(/.*)$ /stats$1 break;" in nginx
+    assert nginx.count('add_header Cache-Control "no-store" always;') == 2
+    assert nginx.count("try_files $uri $uri/ /stats/index.html;") == 2
+
+
+def test_operator_runbook_uses_origin_only_tailnet_mapping() -> None:
+    runbook = (ROOT / "docs/operators/stats-toolkit-durable-compose.md").read_text(
+        encoding="utf-8"
+    )
+
+    assert "tailscale serve --set-path /stats/embed http://127.0.0.1:18180" in runbook
+    assert "/stats/embed -> http://127.0.0.1:18180" in runbook
+    assert "dynamic collection and resource-ID suffixes" in runbook
+    assert "fixed backend-path mappings" in runbook
+    assert "returns `404` at Nginx" in runbook
+    assert "private-client boundary" in runbook
+    assert "matches the normalized URI" in runbook
+    assert "tests/deployment/test_nginx_private_admin_smoke.py" in runbook
+    assert "disposable, isolated Nginx containers" in runbook
+    assert "http://127.0.0.1:18180/api/v1" not in runbook
+
+
 def test_api_image_has_only_api_expose_and_fixed_initializer() -> None:
     dockerfile = (ROOT / "docker/stats-toolkit-api.Dockerfile").read_text(
         encoding="utf-8"

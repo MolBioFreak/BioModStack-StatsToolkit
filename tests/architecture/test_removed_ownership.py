@@ -123,9 +123,25 @@ ALLOWED_STANDARD_CACHE_LINE = (
     "docker/stats-toolkit-web.nginx.conf",
     _joined('add_header Cache-Control "no-', "sto", 're" always;'),
 )
+ALLOWED_TAILNET_MOUNT_LINES = {
+    ("docker/stats-toolkit-web.nginx.conf", line)
+    for line in (
+        "location = /stats/embed {",
+        "return 302 /stats/embed/;",
+        "location = /stats/embed/health/live {",
+        "location = /stats/embed/health/ready {",
+        "location = /stats/embed/api/v1/admin {",
+        "location ^~ /stats/embed/api/v1/admin/ {",
+        "location ^~ /stats/embed/api/v1/ {",
+        "rewrite ^/stats/embed(/api/v1/.*)$ $1 break;",
+        "location /stats/embed/ {",
+        "rewrite ^/stats/embed(/.*)$ /stats$1 break;",
+    )
+}
 ALLOWED_ACTIVE_LINES = {
     ALLOWED_LOCALHOST_NETWORK_LINE,
     ALLOWED_STANDARD_CACHE_LINE,
+    *ALLOWED_TAILNET_MOUNT_LINES,
 }
 
 
@@ -447,14 +463,17 @@ def test_product_route_is_literal_stats_across_manifest_and_web_runtime() -> Non
     assert "listen 18180;" not in nginx
     assert "absolute_redirect off;" in nginx
     assert "return 302 /stats/;" in nginx
-    assert nginx.count("if ($request_method !~ ^(GET|HEAD)$) {") == 2
-    assert nginx.count("return 405;") == 2
+    assert nginx.count("if ($request_method !~ ^(GET|HEAD)$) {") == 3
+    assert nginx.count("return 405;") == 3
     assert "location = /stats {" in nginx
+    assert "location = /stats/embed {" in nginx
+    assert "return 302 /stats/embed/;" in nginx
+    assert "location /stats/embed/ {" in nginx
     assert "location /stats/ {" in nginx
     assert "etag off;" in nginx
     assert "if_modified_since off;" in nginx
     assert ALLOWED_STANDARD_CACHE_LINE[1] in nginx
-    assert "try_files $uri $uri/ /stats/index.html;" in nginx
+    assert nginx.count("try_files $uri $uri/ /stats/index.html;") == 2
     assert "/usr/share/nginx/html/stats" in dockerfile
     assert "http://127.0.0.1:18180/stats/" in readme
 
@@ -596,25 +615,19 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     assert "getJson<ToolCatalog>('api/v1/tools')" in main
     assert "'/health': 'http://127.0.0.1:18181'" in vite
     assert "'/api': 'http://127.0.0.1:18181'" in vite
-    for path in (
-        "/health/live",
-        "/health/ready",
-        "/api/v1/capabilities",
-        "/api/v1/tools",
-    ):
+    for path in ("/health/live", "/health/ready"):
         assert f"location = {path} {{" in nginx
-    assert "location ^~ /api/v1/tools/ {" in nginx
-    for path in (
-        "/stats/health/live",
-        "/stats/health/ready",
-        "/stats/api/v1/capabilities",
-        "/stats/api/v1/tools",
-    ):
+    for path in ("/stats/health/live", "/stats/health/ready"):
         assert f"location = {path} {{" in nginx
-    assert "location ^~ /stats/api/v1/tools/ {" in nginx
+    for path in ("/stats/embed/health/live", "/stats/embed/health/ready"):
+        assert f"location = {path} {{" in nginx
+    for path in ("/api/v1/", "/stats/api/v1/", "/stats/embed/api/v1/"):
+        assert f"location ^~ {path} {{" in nginx
     assert "location /health/" not in nginx
     assert "location /api/" not in nginx
-    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 10
+    assert "location /stats/api/" not in nginx
+    assert "location /stats/embed/api/" not in nginx
+    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 9
 
 
 def _compose_service_block(compose: str, service: str) -> str:
