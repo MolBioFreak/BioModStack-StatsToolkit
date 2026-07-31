@@ -276,12 +276,11 @@ function App() {
       await durableController.createRun(
         toolDetail.tool.id,
         structuredClone(toolRequest),
-        durable.selectedDatasetVersionId ?? undefined,
       )
     } catch (requestError) {
       setToolError(requestError instanceof Error ? requestError.message : 'Execution failed')
     }
-  }, [durable.selectedDatasetVersionId, durableController, toolDetail, toolRequest])
+  }, [durableController, toolDetail, toolRequest])
 
   const createWorkspace = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -425,7 +424,7 @@ function App() {
           <div>
             <p className="eyebrow">Server versions</p>
             <h2 id="datasets-heading">Dataset library</h2>
-            <p>Select a server-returned dataset version to inspect its schema and bounded preview, or run with direct guided inputs.</p>
+            <p>Dataset selection is for inspection and import only. Guided execution remains inline until explicit variable binding is available.</p>
           </div>
           <button className="secondary-button" type="button" onClick={() => void durableController.refreshDatasets()} disabled={!durable.activeWorkspaceId || durable.datasets.status === 'loading'}>
             {durable.datasets.status === 'loading' ? 'Loading…' : 'Refresh datasets'}
@@ -472,7 +471,7 @@ function App() {
                   <ul>{durable.datasetDetail.columns.map((column) => <li key={column.column_id}><code>{column.column_id}</code><span>{column.display_name}</span></li>)}</ul>
                 </details>
               </>
-            ) : !durable.selectedDatasetVersionId ? <p className="empty-inline">Direct guided inputs are selected. Dataset binding is optional.</p> : null}
+            ) : !durable.selectedDatasetVersionId ? <p className="empty-inline">Direct guided inputs are selected. Dataset binding is not available.</p> : null}
             {durable.datasetPreview ? (
               <div className="table-scroll dataset-preview">
                 <table>
@@ -619,7 +618,7 @@ function App() {
                   <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || !durable.activeWorkspaceId || Boolean(toolError)}>
                     {executing ? 'Saving durable analysis…' : 'Run analysis'}
                   </button>
-                  <span>{isReady && durable.activeWorkspaceId ? `Creates a saved server run in ${durable.activeWorkspace?.name ?? 'the Active workspace'}${durable.selectedDatasetVersionId ? ' with the selected dataset version.' : ' from the guided inputs shown.'}` : 'Runtime and an Active workspace are required.'}</span>
+                  <span>{isReady && durable.activeWorkspaceId ? `Creates a saved server run in ${durable.activeWorkspace?.name ?? 'the Active workspace'} from the guided inputs shown. Dataset selection remains inspection-only.` : 'Runtime and an Active workspace are required.'}</span>
                 </div>
               </section>
 

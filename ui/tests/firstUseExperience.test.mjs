@@ -58,3 +58,9 @@ test('browser state is not persisted and local visualization export is clearly s
   assert.doesNotMatch(mainSource, /Download result JSON/)
   assert.doesNotMatch(mainSource, /Download request JSON/)
 })
+
+test('dataset selection is visibly inspection-only while guided execution remains inline', () => {
+  assert.match(mainSource, /inspection and import only/i)
+  assert.match(mainSource, /execution remains inline/i)
+  assert.doesNotMatch(mainSource, /with the selected dataset version/)
+})

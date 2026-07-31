@@ -147,7 +147,6 @@ test('guided execution creates a durable run in the active workspace and selects
   const selected = await controller.createRun(
     'models.simple_ols',
     { x_values: [1, 2], y_values: [3, 5] },
-    'dsv_measurements',
   )
 
   assert.equal(selected.run_id, 'run_created')
@@ -158,11 +157,50 @@ test('guided execution creates a durable run in the active workspace and selects
       workspaceId: 'ws_default',
       toolId: 'models.simple_ols',
       inputs: { x_values: [1, 2], y_values: [3, 5] },
-      datasetVersionId: 'dsv_measurements',
     }],
     ['artifacts', 'run_created'],
     ['history', 'ws_default'],
   ])
+})
+
+test('selected dataset inspection never masquerades inline guided values as dataset-backed execution', async () => {
+  const imported = {
+    workspace_id: 'ws_default', dataset_id: 'ds_large', dataset_version_id: 'dsv_large', name: 'Large values',
+    shape: { rows: 3, columns: 1 }, columns: [{ column_id: 'value', display_name: 'value' }], created_at: '2026-07-31T12:00:00Z',
+  }
+  const submissions = []
+  const controller = new DurableWorkbenchController(baseApi({
+    listDatasets: async () => ({ offset: 0, limit: 100, datasets: [imported] }),
+    getDataset: async () => imported,
+    getDatasetPreview: async () => ({
+      dataset_version_id: imported.dataset_version_id,
+      offset: 0,
+      limit: 10,
+      total: 3,
+      rows: [{ value: 1000 }, { value: 2000 }, { value: 3000 }],
+    }),
+    createRun: async (input) => {
+      submissions.push(input)
+      return runDetail('run_inline')
+    },
+  }))
+  await controller.initialize()
+  await controller.selectDataset(imported.dataset_version_id)
+
+  await controller.createRun(
+    'inference.one_sample_t',
+    { values: [1, 2, 3, 4], reference_mean: 0 },
+    imported.dataset_version_id,
+  )
+
+  assert.deepEqual(controller.snapshot.datasetPreview.rows, [
+    { value: 1000 }, { value: 2000 }, { value: 3000 },
+  ])
+  assert.deepEqual(submissions, [{
+    workspaceId: 'ws_default',
+    toolId: 'inference.one_sample_t',
+    inputs: { values: [1, 2, 3, 4], reference_mean: 0 },
+  }])
 })
 
 test('guided durable rejection retains run identity status and safe message', async () => {
@@ -263,6 +301,33 @@ test('rerun posts to the server then reloads the returned run instead of recalcu
     ['get', 'run_new'],
   ])
   assert.equal(controller.snapshot.selectedRun.run_id, 'run_new')
+})
+
+test('opening run B fences a late rerun response for run A from selection state', async () => {
+  let resolveRerun
+  const rerunResponse = new Promise((resolve) => { resolveRerun = resolve })
+  const getCalls = []
+  const controller = new DurableWorkbenchController(baseApi({
+    getRun: async (runId) => {
+      getCalls.push(runId)
+      return runDetail(runId)
+    },
+    rerunRun: async () => rerunResponse,
+  }))
+  await controller.loadRun('run_A')
+
+  const rerunning = controller.rerunSelected()
+  await new Promise((resolve) => setImmediate(resolve))
+  await controller.loadRun('run_B')
+  assert.equal(controller.snapshot.selectedRun.run_id, 'run_B')
+
+  resolveRerun(runDetail('run_A_rerun'))
+  const staleResult = await rerunning
+
+  assert.equal(staleResult, null)
+  assert.equal(controller.snapshot.selectedRun.run_id, 'run_B')
+  assert.equal(controller.snapshot.rerunStatus, 'idle')
+  assert.deepEqual(getCalls, ['run_A', 'run_B'])
 })
 
 test('file import refreshes datasets and selects server-returned dataset identity', async () => {

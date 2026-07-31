@@ -365,7 +365,6 @@ export class DurableWorkbenchController {
   async createRun(
     toolId: string,
     inputs: JsonObject,
-    datasetVersionId?: string,
   ): Promise<RunDetail | null> {
     const workspaceId = this.state.activeWorkspaceId
     if (!workspaceId) throw new Error('Select an active workspace before running an analysis.')
@@ -383,7 +382,6 @@ export class DurableWorkbenchController {
         workspaceId,
         toolId,
         inputs,
-        ...(datasetVersionId ? { datasetVersionId } : {}),
       }, request.signal)
       if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
       const artifactResponse = await this.api.listRunArtifacts(run.run_id, request.signal)
@@ -404,7 +402,7 @@ export class DurableWorkbenchController {
         ? { runId: error.runId, status: error.runStatus, message }
         : { runId: null, status: null, message }
       if (error instanceof ApiError && error.runId) {
-        await this.loadRun(error.runId)
+        await this.loadRunWithinExecution(error.runId)
         if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
         await this.refreshHistory()
       }
@@ -500,6 +498,12 @@ export class DurableWorkbenchController {
   }
 
   async loadRun(runId: string): Promise<RunDetail | null> {
+    this.executionLane.invalidate()
+    this.update({ rerunStatus: 'idle' })
+    return this.loadRunWithinExecution(runId)
+  }
+
+  private async loadRunWithinExecution(runId: string): Promise<RunDetail | null> {
     const request = this.runLane.begin()
     this.update({ runStatus: 'loading', runError: null, selectedRun: null, runArtifacts: [], executionFailure: null })
     try {
@@ -527,7 +531,7 @@ export class DurableWorkbenchController {
     try {
       const rerun = await this.api.rerunRun(selected.run_id, request.signal)
       if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
-      const loaded = await this.loadRun(rerun.run_id)
+      const loaded = await this.loadRunWithinExecution(rerun.run_id)
       if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
       this.update({ rerunStatus: 'ready' })
       await this.refreshHistory()
