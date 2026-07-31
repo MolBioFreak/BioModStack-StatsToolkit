@@ -44,7 +44,11 @@ class RecoveryService:
         root = reject_symlink_components(settings.backup_root, label="backup root")
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         reject_symlink_components(root, label="backup root")
-        os.chmod(root, 0o700, follow_symlinks=False)
+        root_metadata = os.stat(root, follow_symlinks=False)
+        if not stat.S_ISDIR(root_metadata.st_mode):
+            raise RuntimeError("backup root must be a directory")
+        if stat.S_IMODE(root_metadata.st_mode) != 0o700:
+            os.chmod(root, 0o700, follow_symlinks=False)
         if self._overlaps(root, settings.state_root):
             raise ValueError("backup root must be separate from active state root")
         self.root = root

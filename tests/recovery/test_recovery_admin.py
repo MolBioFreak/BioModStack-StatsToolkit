@@ -16,6 +16,7 @@ from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
 from bms_stats_toolkit.services.container import ServiceContainer
 from bms_stats_toolkit.services.coordination import MutationGate
+from bms_stats_toolkit.services.recovery import RecoveryService
 
 
 def settings_for(tmp_path: Path, **overrides: object) -> Settings:
@@ -47,6 +48,32 @@ def completed_run(client: TestClient) -> dict[str, object]:
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def test_recovery_service_does_not_mutate_already_restrictive_backup_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_root = tmp_path / "backups"
+    backup_root.mkdir(mode=0o700)
+    settings = Settings.from_root(
+        tmp_path / "unmounted-active", backup_root=backup_root
+    )
+    original_chmod = os.chmod
+
+    def reject_backup_chmod(
+        path: os.PathLike[str] | str,
+        mode: int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        if Path(path) == backup_root:
+            raise AssertionError("secure read-only backup roots must not be mutated")
+        original_chmod(path, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "chmod", reject_backup_chmod)
+    service = RecoveryService(settings, None, None, None, None)  # type: ignore[arg-type]
+    service.close()
 
 
 def test_mutation_gate_waits_for_active_mutation_and_times_out_safely() -> None:
