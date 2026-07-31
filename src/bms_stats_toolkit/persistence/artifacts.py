@@ -1,168 +1,248 @@
-"""Atomic immutable SHA-256 content-addressed artifact storage."""
+"""Immutable, content-addressed artifact storage with no-follow publication."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
-from typing import Any
+import stat
+import uuid
+from typing import Mapping
 
-from bms_stats_toolkit.persistence.metadata import new_id, utc_now
+from bms_stats_toolkit.config import reject_symlink_components
 
 
 @dataclass(frozen=True)
 class ArtifactReceipt:
     artifact_id: str
+    sha256: str
+    byte_size: int
+    relative_path: str
     kind: str
     media_type: str
-    relative_path: str
-    sha256: str
-    size_bytes: int
-    created_at: str
+    immutable: bool = True
 
-    def as_record(self, **ownership: str | None) -> dict[str, Any]:
-        return {**asdict(self), **ownership, "availability_state": "present"}
+    @property
+    def size_bytes(self) -> int:
+        return self.byte_size
+
+    def as_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+    def as_record(
+        self,
+        *,
+        workspace_id: str | None = None,
+        run_id: str | None = None,
+        dataset_version_id: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "artifact_id": self.artifact_id,
+            "workspace_id": workspace_id,
+            "run_id": run_id,
+            "dataset_version_id": dataset_version_id,
+            "kind": self.kind,
+            "media_type": self.media_type,
+            "relative_path": self.relative_path,
+            "sha256": self.sha256,
+            "size_bytes": self.byte_size,
+            "availability_state": "present",
+            "immutable": self.immutable,
+        }
 
 
 class ArtifactStore:
+    """Publish and read immutable objects beneath an opened root directory."""
+
     def __init__(self, root: str | Path) -> None:
-        requested = Path(root).expanduser()
-        self._reject_symlink_components(requested)
+        requested = reject_symlink_components(root, label="artifact root")
         requested.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.root = requested.resolve(strict=True)
+        reject_symlink_components(requested, label="artifact root")
+        self.root = requested
         self.staging = self.root / ".staging"
-        self.staging.mkdir(mode=0o700, exist_ok=True)
+        self._root_fd = os.open(
+            self.root,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        staging_fd = self._open_dir_chain((".staging",), create=True)
+        os.close(staging_fd)
+
+    def close(self) -> None:
+        descriptor = getattr(self, "_root_fd", -1)
+        if descriptor >= 0:
+            os.close(descriptor)
+            self._root_fd = -1
+
+    def __del__(self) -> None:  # pragma: no cover - best-effort resource cleanup
+        try:
+            self.close()
+        except OSError:
+            pass
+
+    def _open_dir_chain(self, parts: tuple[str, ...], *, create: bool) -> int:
+        current = os.dup(self._root_fd)
+        try:
+            for part in parts:
+                if not part or part in {".", ".."} or "/" in part:
+                    raise RuntimeError("artifact relative path escapes trusted root")
+                if create:
+                    try:
+                        os.mkdir(part, mode=0o700, dir_fd=current)
+                        os.fsync(current)
+                    except FileExistsError:
+                        pass
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=current,
+                )
+                os.close(current)
+                current = next_fd
+            return current
+        except Exception:
+            os.close(current)
+            raise
 
     @staticmethod
-    def _reject_symlink_components(path: Path) -> None:
-        current = Path(path.anchor) if path.is_absolute() else Path.cwd()
-        parts = path.parts[1:] if path.is_absolute() else path.parts
-        for part in parts:
-            current = current / part
-            if current.is_symlink():
-                raise ValueError(f"artifact path must not contain symlink: {current}")
+    def _validate_relative(relative_path: str) -> tuple[str, ...]:
+        relative = Path(relative_path)
+        if relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2:
+            raise RuntimeError("artifact relative path escapes trusted root")
+        return tuple(relative.parts)
 
-    def put_json(
-        self, value: Any, *, kind: str, media_type: str = "application/json"
+    def put_bytes(
+        self,
+        data: bytes,
+        *,
+        kind: str,
+        media_type: str,
     ) -> ArtifactReceipt:
-        data = json.dumps(
-            value,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
-        return self.put_bytes(data, kind=kind, media_type=media_type)
-
-    def put_result_envelope(self, envelope: dict[str, Any]) -> ArtifactReceipt:
-        if "storage_receipt" in envelope:
-            raise ValueError("canonical result must exclude its own storage_receipt")
-        return self.put_json(envelope, kind="result")
-
-    def put_bytes(self, data: bytes, *, kind: str, media_type: str) -> ArtifactReceipt:
-        if not isinstance(data, bytes):
-            raise TypeError("artifact data must be exact bytes")
         digest = hashlib.sha256(data).hexdigest()
-        relative = Path("sha256") / digest[:2] / digest
-        destination = self.root / relative
-        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if destination.is_symlink():
-            raise RuntimeError("artifact destination is a symlink")
-        if not destination.exists():
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix="publish-", dir=self.staging
+        relative = f"sha256/{digest[:2]}/{digest}"
+        staging_fd = self._open_dir_chain((".staging",), create=True)
+        destination_fd = self._open_dir_chain(("sha256", digest[:2]), create=True)
+        temporary_name = f"{uuid.uuid4().hex}.tmp"
+        try:
+            descriptor = os.open(
+                temporary_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=staging_fd,
             )
-            temporary = Path(temporary_name)
             try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(descriptor, view)
+                    view = view[written:]
                 os.fchmod(descriptor, 0o600)
-                with os.fdopen(descriptor, "wb", closefd=True) as handle:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temporary, destination)
-                self._fsync_directory(destination.parent)
+                os.fsync(descriptor)
             finally:
-                temporary.unlink(missing_ok=True)
+                os.close(descriptor)
+            try:
+                os.link(
+                    temporary_name,
+                    digest,
+                    src_dir_fd=staging_fd,
+                    dst_dir_fd=destination_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError:
+                existing = self._read_relative(relative)
+                if hashlib.sha256(existing).hexdigest() != digest or existing != data:
+                    raise RuntimeError("content-addressed artifact verification failed")
+            os.fsync(destination_fd)
+        finally:
+            try:
+                os.unlink(temporary_name, dir_fd=staging_fd)
+                os.fsync(staging_fd)
+            except FileNotFoundError:
+                pass
+            os.close(destination_fd)
+            os.close(staging_fd)
         receipt = ArtifactReceipt(
-            artifact_id=new_id("art"),
+            artifact_id=f"art_{uuid.uuid4().hex}",
+            sha256=digest,
+            byte_size=len(data),
+            relative_path=relative,
             kind=kind,
             media_type=media_type,
-            relative_path=relative.as_posix(),
-            sha256=digest,
-            size_bytes=len(data),
-            created_at=utc_now(),
         )
         if self.read_verified(receipt) != data:
-            raise RuntimeError("artifact read-back differs from supplied bytes")
+            raise RuntimeError("artifact read-after-write verification failed")
         return receipt
 
-    @staticmethod
-    def _fsync_directory(path: Path) -> None:
-        try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        except OSError:
-            return
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+    def put_json(self, payload: object, *, kind: str) -> ArtifactReceipt:
+        data = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+        return self.put_bytes(data, kind=kind, media_type="application/json")
 
-    def _trusted_path(self, relative_path: str) -> Path:
-        relative = Path(relative_path)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise RuntimeError("artifact relative path escapes trusted root")
-        path = self.root / relative
-        try:
-            self._reject_symlink_components(path)
-        except ValueError as exc:
-            raise RuntimeError("artifact object is a symlink") from exc
-        resolved_parent = path.parent.resolve(strict=True)
-        if resolved_parent != self.root and self.root not in resolved_parent.parents:
-            raise RuntimeError("artifact path escapes trusted root")
-        return path
+    def put_result_envelope(self, payload: Mapping[str, object]) -> ArtifactReceipt:
+        if "storage_receipt" in payload:
+            raise ValueError(
+                "storage_receipt is generated only after durable publication"
+            )
+        return self.put_json(payload, kind="result")
 
-    def read_verified(self, receipt: ArtifactReceipt | dict[str, Any]) -> bytes:
-        relative = (
-            receipt.relative_path
-            if isinstance(receipt, ArtifactReceipt)
-            else str(receipt["relative_path"])
-        )
-        expected_size = (
-            receipt.size_bytes
-            if isinstance(receipt, ArtifactReceipt)
-            else int(receipt["size_bytes"])
-        )
-        expected_hash = (
-            receipt.sha256
-            if isinstance(receipt, ArtifactReceipt)
-            else str(receipt["sha256"])
-        )
-        path = self._trusted_path(relative)
-        if path.is_symlink():
-            raise RuntimeError("artifact object is a symlink")
-        try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except FileNotFoundError as exc:
-            raise RuntimeError("artifact is missing") from exc
-        try:
-            with os.fdopen(descriptor, "rb", closefd=True) as handle:
-                data = handle.read()
-        except OSError as exc:
-            raise RuntimeError("artifact object is a symlink or unreadable") from exc
-        if len(data) != expected_size:
-            raise RuntimeError("artifact size mismatch")
-        if hashlib.sha256(data).hexdigest() != expected_hash:
-            raise RuntimeError("artifact hash mismatch")
-        return data
-
-    def verify(self, receipt: ArtifactReceipt | dict[str, Any]) -> bool:
+    def verify(self, receipt: ArtifactReceipt | Mapping[str, object]) -> bool:
         self.read_verified(receipt)
         return True
 
-    def delete_probe(self, receipt: ArtifactReceipt) -> None:
-        if receipt.kind != "health_probe":
-            raise ValueError("only health probe artifacts may be deleted")
-        self._trusted_path(receipt.relative_path).unlink(missing_ok=True)
+    def _read_relative(self, relative_path: str) -> bytes:
+        parts = self._validate_relative(relative_path)
+        try:
+            parent_fd = self._open_dir_chain(parts[:-1], create=False)
+        except OSError as exc:
+            raise RuntimeError(
+                "artifact object is unavailable or has a symlink component"
+            ) from exc
+        try:
+            try:
+                descriptor = os.open(
+                    parts[-1],
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.ENOENT, errno.ENOTDIR}:
+                    raise RuntimeError(
+                        "artifact object is unavailable or a symlink"
+                    ) from exc
+                raise
+            try:
+                metadata = os.fstat(descriptor)
+                if not stat.S_ISREG(metadata.st_mode):
+                    raise RuntimeError("artifact object is not a regular file")
+                chunks: list[bytes] = []
+                while chunk := os.read(descriptor, 1024 * 1024):
+                    chunks.append(chunk)
+                return b"".join(chunks)
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(parent_fd)
+
+    def read_verified(self, receipt: ArtifactReceipt | Mapping[str, object]) -> bytes:
+        if isinstance(receipt, ArtifactReceipt):
+            expected_hash = receipt.sha256
+            expected_size = receipt.byte_size
+            relative = receipt.relative_path
+            immutable = receipt.immutable
+        else:
+            expected_hash = str(receipt["sha256"])
+            expected_size = int(receipt.get("byte_size", receipt["size_bytes"]))
+            relative = str(receipt["relative_path"])
+            immutable = bool(receipt.get("immutable", True))
+        if not immutable:
+            raise RuntimeError("artifact receipt must be immutable")
+        data = self._read_relative(relative)
+        if len(data) != expected_size:
+            raise RuntimeError("artifact size verification failed")
+        if hashlib.sha256(data).hexdigest() != expected_hash:
+            raise RuntimeError("artifact hash verification failed")
+        return data

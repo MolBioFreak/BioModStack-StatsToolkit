@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import importlib
 import json
+from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 
 from fastapi.testclient import TestClient
 
-from bms_stats_toolkit.app import app, create_app
+from bms_stats_toolkit.app import create_app
+from bms_stats_toolkit.config import Settings
 
+
+_TEST_ROOT = TemporaryDirectory(prefix="bms-stats-versioned-api-")
+_test_path = Path(_TEST_ROOT.name)
+_SETTINGS = Settings.from_root(_test_path / "state", backup_root=_test_path / "backups")
+app = create_app(settings=_SETTINGS)
 
 EXPECTED_PATHS = {
     "/health/live",
@@ -16,6 +24,25 @@ EXPECTED_PATHS = {
     "/api/v1/tools",
     "/api/v1/tools/{tool_id}",
     "/api/v1/tools/{tool_id}/execute",
+    "/api/v1/workspaces",
+    "/api/v1/workspaces/{workspace_id}",
+    "/api/v1/datasets/import",
+    "/api/v1/datasets",
+    "/api/v1/datasets/{version_id}",
+    "/api/v1/datasets/{version_id}/schema",
+    "/api/v1/datasets/{version_id}/preview",
+    "/api/v1/datasets/{version_id}/profile",
+    "/api/v1/datasets/{version_id}/transform",
+    "/api/v1/runs/validate",
+    "/api/v1/runs",
+    "/api/v1/runs/{run_id}",
+    "/api/v1/runs/{run_id}/events",
+    "/api/v1/runs/{run_id}/artifacts",
+    "/api/v1/runs/{run_id}/lineage",
+    "/api/v1/runs/{run_id}/rerun",
+    "/api/v1/runs/{run_id}/inputs/{name}",
+    "/api/v1/runs/{run_id}/outputs/{name}",
+    "/api/v1/artifacts/{artifact_id}",
 }
 EXPECTED_RUNTIME_ROUTES = {
     ("GET", "/health/live"),
@@ -24,6 +51,28 @@ EXPECTED_RUNTIME_ROUTES = {
     ("GET", "/api/v1/tools"),
     ("GET", "/api/v1/tools/{tool_id}"),
     ("POST", "/api/v1/tools/{tool_id}/execute"),
+    ("POST", "/api/v1/workspaces"),
+    ("GET", "/api/v1/workspaces"),
+    ("GET", "/api/v1/workspaces/{workspace_id}"),
+    ("PATCH", "/api/v1/workspaces/{workspace_id}"),
+    ("POST", "/api/v1/datasets/import"),
+    ("GET", "/api/v1/datasets"),
+    ("GET", "/api/v1/datasets/{version_id}"),
+    ("GET", "/api/v1/datasets/{version_id}/schema"),
+    ("GET", "/api/v1/datasets/{version_id}/preview"),
+    ("GET", "/api/v1/datasets/{version_id}/profile"),
+    ("POST", "/api/v1/datasets/{version_id}/transform"),
+    ("POST", "/api/v1/runs/validate"),
+    ("POST", "/api/v1/runs"),
+    ("GET", "/api/v1/runs"),
+    ("GET", "/api/v1/runs/{run_id}"),
+    ("GET", "/api/v1/runs/{run_id}/events"),
+    ("GET", "/api/v1/runs/{run_id}/artifacts"),
+    ("GET", "/api/v1/runs/{run_id}/lineage"),
+    ("POST", "/api/v1/runs/{run_id}/rerun"),
+    ("GET", "/api/v1/runs/{run_id}/inputs/{name}"),
+    ("GET", "/api/v1/runs/{run_id}/outputs/{name}"),
+    ("GET", "/api/v1/artifacts/{artifact_id}"),
 }
 REMOVED_OPENAPI_TERMS = re.compile(
     r"as"
@@ -66,7 +115,7 @@ def _runtime_routes(router: object) -> set[tuple[str, str]]:
     return discovered
 
 
-def test_runtime_exposes_exactly_the_four_allowed_get_routes() -> None:
+def test_runtime_exposes_exactly_the_approved_durable_routes() -> None:
     assert _runtime_routes(app) == EXPECTED_RUNTIME_ROUTES
     assert app.router.redirect_slashes is False
     assert app.swagger_ui_oauth2_redirect_url is None
@@ -123,15 +172,19 @@ def test_capabilities_are_derived_from_the_explicit_registry() -> None:
             "python_entrypoint": "example.module:callable",
         },
     )
-    client = TestClient(create_app(capability_registry=registry))
+    client = TestClient(create_app(capability_registry=registry, settings=_SETTINGS))
 
     response = client.get("/api/v1/capabilities")
 
     assert response.status_code == 200
-    assert response.json() == {
-        "api_version": "v1",
-        "registry_version": "1.0.0",
-        "capabilities": list(registry),
+    body = response.json()
+    assert body["api_version"] == "v1"
+    assert body["registry_version"] == "1.0.0"
+    assert body["capabilities"] == list(registry)
+    assert body["persistence"]["required"] is True
+    assert body["execution"] == {
+        "durable_by_default": True,
+        "stateless_public_execution": False,
     }
 
 
@@ -151,7 +204,7 @@ def test_tools_are_deterministically_filtered_from_the_explicit_registry() -> No
             "python_entrypoint": "example.module:callable",
         },
     )
-    client = TestClient(create_app(capability_registry=registry))
+    client = TestClient(create_app(capability_registry=registry, settings=_SETTINGS))
 
     first = client.get("/api/v1/tools")
     second = client.get("/api/v1/tools")

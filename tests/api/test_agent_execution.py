@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from fastapi.testclient import TestClient
 import pytest
 
-from bms_stats_toolkit.app import app
+from bms_stats_toolkit.app import create_app
+from bms_stats_toolkit.config import Settings
 
 
+_TEST_ROOT = TemporaryDirectory(prefix="bms-stats-agent-api-")
+_test_path = Path(_TEST_ROOT.name)
+app = create_app(
+    settings=Settings.from_root(
+        _test_path / "state", backup_root=_test_path / "backups"
+    )
+)
 client = TestClient(app)
 EXPECTED_TOOL_IDS = (
     "doe.fit_quadratic_response_surface",

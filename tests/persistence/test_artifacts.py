@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib
+import hashlib
 from pathlib import Path
+import stat
 
 import pytest
 
@@ -69,3 +71,36 @@ def test_artifact_root_and_objects_refuse_symlink_traversal(tmp_path: Path) -> N
     target.symlink_to(outside / "missing")
     with pytest.raises(RuntimeError, match="symlink"):
         store.read_verified(receipt)
+
+
+def test_artifact_publish_uses_stable_directory_boundary_during_parent_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = importlib.import_module("bms_stats_toolkit.persistence.artifacts")
+    store = module.ArtifactStore(tmp_path / "artifacts")
+    payload = b"must remain inside the opened artifact root"
+    digest = hashlib.sha256(payload).hexdigest()
+    parent = store.root / "sha256" / digest[:2]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original_replace = module.os.replace
+
+    def swap_then_replace(source: object, destination: object) -> None:
+        displaced = parent.with_name(parent.name + "-displaced")
+        parent.rename(displaced)
+        parent.symlink_to(outside, target_is_directory=True)
+        original_replace(source, destination)
+
+    monkeypatch.setattr(module.os, "replace", swap_then_replace)
+    try:
+        receipt = store.put_bytes(payload, kind="source", media_type="text/plain")
+        assert store.read_verified(receipt) == payload
+        assert list(outside.iterdir()) == []
+        stored = store.root / receipt.relative_path
+        assert stat.S_IMODE(stored.stat().st_mode) == 0o600
+    finally:
+        if parent.is_symlink():
+            parent.unlink()
+        displaced = parent.with_name(parent.name + "-displaced")
+        if displaced.exists():
+            displaced.rename(parent)

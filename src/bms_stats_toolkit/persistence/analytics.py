@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from pathlib import Path
 import shutil
 import threading
-from typing import Any
+from typing import Any, Mapping
 
 import duckdb
 import pandas as pd
@@ -14,16 +16,28 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bms_stats_toolkit.persistence.metadata import utc_now
+from bms_stats_toolkit.config import reject_symlink_components
+from bms_stats_toolkit.persistence.artifacts import ArtifactReceipt, ArtifactStore
 
 
 class AnalyticsStore:
     """Owns generated relations; callers can only use registered opaque keys."""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path).expanduser().resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        requested = reject_symlink_components(path, label="DuckDB path")
+        requested.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        reject_symlink_components(requested, label="DuckDB path")
+        if os.path.lexists(requested):
+            descriptor = os.open(requested, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(descriptor, 0o600)
+            finally:
+                os.close(descriptor)
+        self.path = requested
         self._lock = threading.RLock()
         self._connection = duckdb.connect(str(self.path))
+        reject_symlink_components(self.path, label="DuckDB path")
+        os.chmod(self.path, 0o600, follow_symlinks=False)
         self._configure()
         self._initialize()
 
@@ -109,16 +123,47 @@ class AnalyticsStore:
         *,
         dataset_version_id: str,
         workspace_id: str,
-        parquet_path: str | Path,
-        parquet_sha256: str,
-        schema_fingerprint: str,
+        artifact_store: ArtifactStore,
+        artifact: ArtifactReceipt | Mapping[str, object],
     ) -> str:
-        path = Path(parquet_path)
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("trusted Parquet artifact must be a regular file")
-        table = pq.read_table(path)
+        payload = artifact_store.read_verified(artifact)
+        expected_sha256 = (
+            artifact.sha256
+            if isinstance(artifact, ArtifactReceipt)
+            else str(artifact["sha256"])
+        )
         relation = self._relation("ds", dataset_version_id)
         with self._lock:
+            existing = self._connection.execute(
+                "SELECT workspace_id,parquet_sha256,row_count "
+                "FROM bms_dataset_registry WHERE dataset_version_id=?",
+                [dataset_version_id],
+            ).fetchone()
+            if existing is not None:
+                if (
+                    str(existing[0]) != workspace_id
+                    or str(existing[1]) != expected_sha256
+                ):
+                    raise ValueError("dataset relation identity conflict")
+                status = self.verify_relation(relation, expected_rows=int(existing[2]))
+                if not status["ok"]:
+                    raise RuntimeError(
+                        "registered dataset relation failed verification"
+                    )
+                return relation
+            try:
+                table = pq.read_table(pa.BufferReader(payload))
+            except Exception as exc:
+                raise ValueError("verified artifact is not readable Parquet") from exc
+            schema_fingerprint = hashlib.sha256(
+                json.dumps(
+                    [
+                        (field.name, str(field.type), field.nullable)
+                        for field in table.schema
+                    ],
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
             self._connection.sql("BEGIN TRANSACTION")
             try:
                 self._materialize_arrow(relation, table)
@@ -129,7 +174,7 @@ class AnalyticsStore:
                         dataset_version_id,
                         workspace_id,
                         relation,
-                        parquet_sha256,
+                        expected_sha256,
                         table.num_rows,
                         table.num_columns,
                         schema_fingerprint,

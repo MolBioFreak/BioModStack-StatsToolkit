@@ -5,10 +5,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import stat
 
 
 DEFAULT_STATE_ROOT = Path("/var/lib/bms-stats-toolkit")
 DEFAULT_BACKUP_ROOT = Path("/var/backups/bms-stats-toolkit")
+
+
+def reject_symlink_components(path: str | Path, *, label: str = "state path") -> Path:
+    """Return an absolute path only after checking its unresolved components."""
+    requested = Path(path).expanduser()
+    absolute = requested if requested.is_absolute() else Path.cwd() / requested
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current /= part
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"{label} must not contain a symlink: {current}")
+    return absolute
 
 
 @dataclass(frozen=True)
@@ -37,19 +54,29 @@ class Settings:
         artifact_root: str | Path | None = None,
         **overrides: object,
     ) -> "Settings":
-        root = Path(state_root).expanduser().resolve()
-        backup = Path(backup_root or DEFAULT_BACKUP_ROOT).expanduser().resolve()
+        root = reject_symlink_components(state_root, label="state root")
+        backup = reject_symlink_components(
+            backup_root or DEFAULT_BACKUP_ROOT, label="backup root"
+        )
+        sqlite = reject_symlink_components(
+            sqlite_path if sqlite_path is not None else root / "stats-metadata.sqlite3",
+            label="SQLite path",
+        )
+        duckdb = reject_symlink_components(
+            duckdb_path if duckdb_path is not None else root / "stats-analytics.duckdb",
+            label="DuckDB path",
+        )
+        artifacts = reject_symlink_components(
+            artifact_root if artifact_root is not None else root / "artifacts",
+            label="artifact root",
+        )
+        if backup == root or root in backup.parents:
+            raise ValueError("backup root must be separate from active state root")
         return cls(
             state_root=root,
-            sqlite_path=Path(sqlite_path or root / "stats-metadata.sqlite3")
-            .expanduser()
-            .resolve(),
-            duckdb_path=Path(duckdb_path or root / "stats-analytics.duckdb")
-            .expanduser()
-            .resolve(),
-            artifact_root=Path(artifact_root or root / "artifacts")
-            .expanduser()
-            .resolve(),
+            sqlite_path=sqlite,
+            duckdb_path=duckdb,
+            artifact_root=artifacts,
             backup_root=backup,
             **overrides,
         )

@@ -320,9 +320,14 @@ def _validate_finite_output(value: Any, *, path: str) -> None:
             _validate_finite_output(item, path=f"{path}[{index}]")
 
 
-def execute_tool(tool_id: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
+def validate_tool_request(tool_id: str, inputs: Mapping[str, Any]) -> None:
+    """Validate one allowlisted request without executing its numerical kernel."""
     contract = TOOL_CONTRACTS[tool_id]
     _validate_json_value(contract["request_schema"], inputs, path="input")
+
+
+def execute_tool(tool_id: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    validate_tool_request(tool_id, inputs)
     handler = TOOL_HANDLERS[tool_id]
     result = handler(**dict(inputs))
     if not is_dataclass(result) or isinstance(result, type):

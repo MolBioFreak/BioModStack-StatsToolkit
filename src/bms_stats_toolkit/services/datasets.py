@@ -260,11 +260,8 @@ class DatasetService:
         relation = self.analytics.register_dataset(
             dataset_version_id=dataset_version_id,
             workspace_id=workspace_id,
-            parquet_path=self.artifacts.root / parquet.relative_path,
-            parquet_sha256=parquet.sha256,
-            schema_fingerprint=hashlib.sha256(
-                canonical_json(schema_payload).encode()
-            ).hexdigest(),
+            artifact_store=self.artifacts,
+            artifact=parquet,
         )
         version = self.metadata.register_dataset_version(
             dataset={
@@ -351,12 +348,18 @@ class DatasetService:
     def list(
         self, *, workspace_id: str | None = None, offset: int = 0, limit: int = 100
     ) -> list[dict[str, Any]]:
-        return [
-            self._manifest(item)
-            for item in self.metadata.list_dataset_versions(
-                workspace_id=workspace_id, offset=offset, limit=limit
-            )
-        ]
+        manifests: list[dict[str, Any]] = []
+        summaries = self.metadata.list_dataset_versions(
+            workspace_id=workspace_id, offset=offset, limit=limit
+        )
+        for summary in summaries:
+            detail = self.metadata.get_dataset_version(summary["dataset_version_id"])
+            if detail is None:
+                raise RuntimeError(
+                    "dataset version disappeared during observational read"
+                )
+            manifests.append(self._manifest(detail))
+        return manifests
 
     def _frame(self, version_id: str) -> tuple[dict[str, Any], pd.DataFrame]:
         version = self.metadata.get_dataset_version(version_id)
@@ -366,6 +369,34 @@ class DatasetService:
             version["duckdb_relation_key"]
         )
         return version, pq.read_table(BytesIO(parquet_bytes)).to_pandas()
+
+    def resolve_variables(
+        self,
+        version_id: str,
+        variables: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Resolve allowlisted role-to-column bindings without dynamic SQL."""
+        version, frame = self._frame(version_id)
+        resolved: dict[str, Any] = {}
+        for role, raw_ids in variables.items():
+            if not isinstance(role, str) or not role:
+                raise ValueError("variable role names must be non-empty strings")
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise ValueError("each variable binding must contain column IDs")
+            names = [self._column_name(version, str(item)) for item in raw_ids]
+            if "row_locator" in names:
+                raise ValueError("row locator cannot be used as an analysis variable")
+            if len(names) == 1:
+                resolved[role] = [
+                    self._json_row({"v": value})["v"]
+                    for value in frame[names[0]].tolist()
+                ]
+            else:
+                resolved[role] = [
+                    self._json_row(row)
+                    for row in frame[names].to_dict(orient="records")
+                ]
+        return resolved
 
     def preview(
         self,

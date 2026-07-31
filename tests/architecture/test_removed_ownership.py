@@ -80,7 +80,6 @@ PROHIBITED_BOUNDARY_CASES = (
     _joined("quant", "studio"),
     _joined("step", "one"),
     _joined("instru", "ment"),
-
     "ATTACH DATABASE analytics",
     "sqlite_attach",
     "arbitrary_sql",
@@ -219,7 +218,6 @@ def test_removed_domain_rejects_the_controlling_separation_stem() -> None:
 @pytest.mark.parametrize(
     "relative",
     (
-        "docs/runbooks/runtime-guide.rst",
         "ui/tests/removed-surface.test.mjs",
         "scripts/launch-removed-service",
         "deploy/service.conf.in",

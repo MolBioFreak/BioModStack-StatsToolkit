@@ -1,0 +1,980 @@
+"""Durable orchestration around the characterized allowlisted kernels."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+import hashlib
+from importlib.metadata import PackageNotFoundError, version as package_version
+import inspect
+
+import json
+import os
+import platform
+from typing import TYPE_CHECKING, Any, Mapping
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from bms_stats_toolkit.execution import (
+    TOOL_HANDLERS,
+    execute_tool,
+    validate_tool_request,
+)
+from bms_stats_toolkit.persistence.analytics import AnalyticsStore
+from bms_stats_toolkit.persistence.artifacts import ArtifactReceipt, ArtifactStore
+from bms_stats_toolkit.persistence.metadata import (
+    MetadataStore,
+    canonical_json,
+    utc_now,
+)
+
+if TYPE_CHECKING:
+    from bms_stats_toolkit.services.datasets import DatasetService
+
+
+class IdempotencyConflict(ValueError):
+    """A caller reused a key for a different canonical operation."""
+
+
+_ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
+    "doe.fit_quadratic_response_surface": (
+        "statsmodels",
+        "statsmodels.api.OLS.fit",
+    ),
+    "doe.generate_design": ("pydoe3", "pyDOE3 allowlisted design generator"),
+    "inference.one_sample_t": ("scipy", "scipy.stats.ttest_1samp"),
+    "inference.paired_t": ("scipy", "scipy.stats.ttest_rel"),
+    "inference.welch_t": ("scipy", "scipy.stats.ttest_ind(equal_var=False)"),
+    "models.simple_ols": ("statsmodels", "statsmodels.api.OLS.fit"),
+    "quality.individuals_capability": (
+        "numpy",
+        "NumPy moving-range capability equations",
+    ),
+    "quality.individuals_limits": (
+        "numpy",
+        "NumPy individuals-limit equations",
+    ),
+    "quality.process_capability": (
+        "numpy",
+        "NumPy process-capability equations",
+    ),
+}
+
+_FIXED_CHOICES: dict[str, dict[str, Any]] = {
+    "inference.one_sample_t": {
+        "alternative": "two-sided",
+        "missing_policy": "error",
+    },
+    "inference.paired_t": {
+        "alternative": "two-sided",
+        "pairing": "ordinal",
+        "missing_policy": "error",
+    },
+    "inference.welch_t": {
+        "alternative": "two-sided",
+        "equal_var": False,
+        "missing_policy": "error",
+    },
+    "models.simple_ols": {"intercept": True, "missing_policy": "error"},
+    "quality.individuals_capability": {
+        "subgroup_size": 1,
+        "missing_policy": "error",
+    },
+    "quality.individuals_limits": {"missing_policy": "error"},
+    "quality.process_capability": {"missing_policy": "error"},
+    "doe.fit_quadratic_response_surface": {
+        "intercept": True,
+        "quadratic_terms": True,
+        "missing_policy": "error",
+    },
+    "doe.generate_design": {"randomized": False},
+}
+
+
+def _package_version(name: str) -> str:
+    try:
+        return package_version(name)
+    except PackageNotFoundError:  # pragma: no cover - source-only development fallback
+        return "unknown"
+
+
+def _parquet_bytes(frame: pd.DataFrame | pa.Table) -> bytes:
+    table = (
+        pa.Table.from_pandas(frame, preserve_index=False)
+        if isinstance(frame, pd.DataFrame)
+        else frame
+    )
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink, compression="zstd")
+    return sink.getvalue().to_pybytes()
+
+
+def _json_safe_value(value: Any) -> Any:
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+
+
+class RunService:
+    """Single service owner for REST and MCP execution/history operations."""
+
+    def __init__(
+        self,
+        metadata: MetadataStore,
+        artifacts: ArtifactStore,
+        analytics: AnalyticsStore,
+        *,
+        application_version: str,
+        datasets: DatasetService | None = None,
+    ) -> None:
+        self.metadata = metadata
+        self.artifacts = artifacts
+        self.analytics = analytics
+        self.application_version = application_version
+        self.datasets = datasets
+
+    def normalize(
+        self,
+        *,
+        workspace_id: str,
+        tool_id: str,
+        inputs: Mapping[str, Any],
+        dataset_version_id: str | None = None,
+        dataset_bound: set[str] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        if tool_id not in TOOL_HANDLERS:
+            raise KeyError(f"unknown tool: {tool_id}")
+        if self.metadata.get_workspace(workspace_id) is None:
+            raise KeyError("workspace does not exist")
+        supplied = dict(inputs)
+        validate_tool_request(tool_id, supplied)
+        signature = inspect.signature(TOOL_HANDLERS[tool_id])
+        effective = dict(supplied)
+        for name, parameter in signature.parameters.items():
+            if (
+                name not in effective
+                and parameter.default is not inspect.Parameter.empty
+            ):
+                effective[name] = parameter.default
+        origins = set(dataset_bound or ())
+        parameter_rows: list[dict[str, Any]] = []
+        parameter_summary: dict[str, Any] = {}
+        for name, value in effective.items():
+            if isinstance(value, (list, tuple, dict)):
+                if name in origins:
+                    bound_value = {
+                        "dataset_version_id": dataset_version_id,
+                        "item_count": len(value),
+                    }
+                    parameter_rows.append(
+                        {
+                            "name": name,
+                            "value": bound_value,
+                            "source": "dataset_bound",
+                            "explanation": "resolved from immutable dataset column bindings",
+                        }
+                    )
+                    parameter_summary[name] = {
+                        "value": bound_value,
+                        "source": "dataset_bound",
+                    }
+                continue
+            source = (
+                "dataset_bound"
+                if name in origins
+                else "selected"
+                if name in supplied
+                else "defaulted"
+            )
+            normalized_value = _json_safe_value(value)
+            parameter_rows.append(
+                {
+                    "name": name,
+                    "value": normalized_value,
+                    "source": source,
+                    **({"original_value": supplied[name]} if name in supplied else {}),
+                    "explanation": f"{source} by durable request normalization",
+                }
+            )
+            parameter_summary[name] = {
+                "value": normalized_value,
+                "source": source,
+            }
+
+        if (
+            effective.get("target") is None
+            and {
+                "lower_specification",
+                "upper_specification",
+            }
+            <= effective.keys()
+        ):
+            effective["target"] = (
+                float(effective["lower_specification"])
+                + float(effective["upper_specification"])
+            ) / 2.0
+            for row in parameter_rows:
+                if row["name"] == "target":
+                    row["value"] = effective["target"]
+                    row["source"] = "derived"
+                    row["explanation"] = "midpoint of specification limits"
+            parameter_summary["target"] = {
+                "value": effective["target"],
+                "source": "derived",
+            }
+
+        fixed = dict(_FIXED_CHOICES.get(tool_id, {}))
+        for name, value in fixed.items():
+            parameter_rows.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "source": "method_fixed",
+                    "explanation": "fixed by characterized kernel contract",
+                }
+            )
+            parameter_summary[name] = {"value": value, "source": "method_fixed"}
+        normalized = {
+            "schema_version": "1.0",
+            "workspace_id": workspace_id,
+            "dataset_version_id": dataset_version_id,
+            "tool_id": tool_id,
+            "tool_version": "1.0.0",
+            "inputs": effective,
+            "fixed_choices": fixed,
+        }
+        return normalized, parameter_rows, parameter_summary
+
+    def validate(
+        self,
+        request: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        (
+            workspace_id,
+            tool_id,
+            inputs,
+            dataset_version_id,
+            dataset_bound,
+        ) = self._request_parts(request)
+        normalized, _, summary = self.normalize(
+            workspace_id=workspace_id,
+            tool_id=tool_id,
+            inputs=inputs,
+            dataset_version_id=dataset_version_id,
+            dataset_bound=dataset_bound,
+        )
+        return {"valid": True, "normalized_request": normalized, "parameters": summary}
+
+    def _request_parts(
+        self, request: Mapping[str, Any]
+    ) -> tuple[str, str, dict[str, Any], str | None, set[str]]:
+        tool_id = request.get("tool_id")
+        if not isinstance(tool_id, str):
+            raise ValueError("tool_id is required")
+        if tool_id not in TOOL_HANDLERS:
+            raise KeyError(f"unknown tool: {tool_id}")
+        workspace_id = request.get("workspace_id", "ws_default")
+        if not isinstance(workspace_id, str):
+            raise ValueError("workspace_id must be a string")
+        dataset_version_id = request.get("dataset_version_id")
+        if dataset_version_id is not None and not isinstance(dataset_version_id, str):
+            raise ValueError("dataset_version_id must be a string")
+        inputs = request.get("inputs")
+        dataset_bound: set[str] = set()
+        if inputs is None and dataset_version_id is not None:
+            variables = request.get("variables")
+            if not isinstance(variables, dict) or not variables:
+                raise ValueError(
+                    "variables must be a non-empty object for a dataset run"
+                )
+            if self.datasets is None:
+                raise RuntimeError("dataset service is unavailable")
+            inputs = self.datasets.resolve_variables(dataset_version_id, variables)
+            dataset_bound = set(inputs)
+            parameters = request.get("parameters", {})
+            if not isinstance(parameters, dict):
+                raise ValueError("parameters must be an object")
+            fixed = _FIXED_CHOICES.get(tool_id, {})
+            signature = inspect.signature(TOOL_HANDLERS[tool_id])
+            for name, value in parameters.items():
+                if name in fixed:
+                    if value != fixed[name]:
+                        raise ValueError(f"{name} is fixed by the kernel contract")
+                    continue
+                if name not in signature.parameters:
+                    raise ValueError(f"unknown parameter: {name}")
+                inputs[name] = value
+        if not isinstance(inputs, dict):
+            raise ValueError("inputs must be an object")
+        return workspace_id, tool_id, dict(inputs), dataset_version_id, dataset_bound
+
+    def execute_legacy(
+        self,
+        *,
+        tool_id: str,
+        inputs: Mapping[str, Any],
+        original_bytes: bytes,
+        actor: str = "rest",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self.execute(
+            {
+                "schema_version": "1.0",
+                "workspace_id": "ws_default",
+                "tool_id": tool_id,
+                "inputs": dict(inputs),
+            },
+            original_bytes=original_bytes,
+            actor=actor,
+            idempotency_key=idempotency_key,
+            legacy=True,
+        )
+
+    def execute(
+        self,
+        request: Mapping[str, Any],
+        *,
+        original_bytes: bytes | None = None,
+        actor: str = "rest",
+        idempotency_key: str | None = None,
+        rerun_of_run_id: str | None = None,
+        legacy: bool = False,
+    ) -> dict[str, Any]:
+        (
+            workspace_id,
+            tool_id,
+            inputs,
+            dataset_version_id,
+            dataset_bound,
+        ) = self._request_parts(request)
+        canonical_request = {
+            "schema_version": "1.0",
+            "workspace_id": workspace_id,
+            "dataset_version_id": dataset_version_id,
+            "tool_id": tool_id,
+            "inputs": inputs,
+            "rerun_of_run_id": rerun_of_run_id,
+        }
+        request_hash = hashlib.sha256(
+            canonical_json(canonical_request).encode()
+        ).hexdigest()
+        if idempotency_key:
+            if not 1 <= len(idempotency_key) <= 200:
+                raise ValueError("Idempotency-Key must contain 1-200 characters")
+            disposition, run = self.metadata.create_idempotent_run(
+                scope=f"runs:{workspace_id}",
+                key=idempotency_key,
+                workspace_id=workspace_id,
+                tool_id=tool_id,
+                tool_version="1.0.0",
+                request_hash=request_hash,
+                actor=actor,
+                dataset_version_id=dataset_version_id,
+                rerun_of_run_id=rerun_of_run_id,
+            )
+            if disposition == "conflict":
+                raise IdempotencyConflict(
+                    "idempotency key reused with different request"
+                )
+            if disposition == "replay":
+                return self.get(str(run["run_id"]), legacy=legacy)
+        else:
+            run = self.metadata.create_run(
+                workspace_id=workspace_id,
+                tool_id=tool_id,
+                tool_version="1.0.0",
+                request_hash=request_hash,
+                actor=actor,
+                dataset_version_id=dataset_version_id,
+                rerun_of_run_id=rerun_of_run_id,
+            )
+        run_id = str(run["run_id"])
+        raw = (
+            original_bytes
+            if original_bytes is not None
+            else canonical_json(request).encode()
+        )
+        original = self.artifacts.put_bytes(
+            raw, kind="request_original", media_type="application/json"
+        )
+        self.metadata.register_artifact(
+            original.as_record(workspace_id=workspace_id, run_id=run_id)
+        )
+        current_status = "accepted"
+        try:
+            run = self.metadata.transition_run(
+                run_id,
+                "accepted",
+                "validating",
+                actor=actor,
+                updates={
+                    "original_request_artifact_id": original.artifact_id,
+                    "original_request_hash": original.sha256,
+                },
+            )
+            current_status = "validating"
+            normalized, parameter_rows, parameter_summary = self.normalize(
+                workspace_id=workspace_id,
+                tool_id=tool_id,
+                inputs=inputs,
+                dataset_version_id=dataset_version_id,
+                dataset_bound=dataset_bound,
+            )
+            normalized_artifact = self.artifacts.put_json(
+                normalized, kind="request_normalized"
+            )
+            self.metadata.register_artifact(
+                normalized_artifact.as_record(workspace_id=workspace_id, run_id=run_id)
+            )
+            self.metadata.record_run_parameters(run_id, parameter_rows)
+            provenance = self._provenance(tool_id)
+            run = self.metadata.transition_run(
+                run_id,
+                "validating",
+                "prepared",
+                actor=actor,
+                updates={
+                    "normalized_request_artifact_id": normalized_artifact.artifact_id,
+                    "normalized_request_hash": normalized_artifact.sha256,
+                    "kernel_module": provenance["kernel"]["module"],
+                    "kernel_callable": provenance["kernel"]["callable"],
+                    "kernel_version": provenance["kernel"]["version"],
+                    "engine_package": provenance["engine"]["package"],
+                    "engine_version": provenance["engine"]["version"],
+                    "engine_method": provenance["engine"]["method"],
+                    "source_revision": provenance["runtime"]["source_revision"],
+                    "image_digest": provenance["runtime"]["image_digest"],
+                    "python_version": provenance["runtime"]["python"],
+                    "numpy_version": provenance["runtime"]["numpy"],
+                },
+            )
+            current_status = "prepared"
+            input_artifacts = self._materialize_inputs(
+                run_id=run_id,
+                workspace_id=workspace_id,
+                inputs=normalized["inputs"],
+            )
+            run = self.metadata.transition_run(
+                run_id, "prepared", "running", actor=actor
+            )
+            current_status = "running"
+            result = execute_tool(tool_id, normalized["inputs"])
+            run = self.metadata.transition_run(
+                run_id, "running", "materializing", actor=actor
+            )
+            current_status = "materializing"
+            output_records, output_artifacts = self._materialize_outputs(
+                run_id=run_id,
+                workspace_id=workspace_id,
+                result=result,
+            )
+            rows_total = self._population_count(normalized["inputs"])
+            completed_at = utc_now()
+            envelope = {
+                "api_version": "v1",
+                "schema_version": "1.0",
+                "run_id": run_id,
+                "workspace_id": workspace_id,
+                "status": "completed",
+                "tool": {"id": tool_id, "version": "1.0.0"},
+                "tool_id": tool_id,
+                "tool_version": "1.0.0",
+                "dataset": (
+                    {"dataset_version_id": dataset_version_id}
+                    if dataset_version_id
+                    else None
+                ),
+                "request": normalized,
+                "parameters": parameter_summary,
+                "population": {
+                    "rows_total": rows_total,
+                    "rows_used": rows_total,
+                    "rows_excluded": 0,
+                    "exclusion_reasons": {},
+                },
+                "result": result,
+                "diagnostics": list(result.get("diagnostics", [])),
+                "warnings": list(result.get("warnings", [])),
+                "provenance": provenance,
+                "outputs": output_records,
+                "artifacts": [
+                    asdict(original),
+                    asdict(normalized_artifact),
+                    *[asdict(item) for item in input_artifacts],
+                    *[asdict(item) for item in output_artifacts],
+                ],
+                "started_at": run["started_at"],
+                "completed_at": completed_at,
+            }
+            result_artifact = self.artifacts.put_result_envelope(envelope)
+            self.metadata.register_artifact(
+                result_artifact.as_record(workspace_id=workspace_id, run_id=run_id)
+            )
+            self.metadata.finalize_run(
+                run_id,
+                expected_revision=int(run["revision"]),
+                result_artifact_id=result_artifact.artifact_id,
+                result_hash=result_artifact.sha256,
+                artifact_verifier=self.artifacts.verify,
+                relation_verifier=lambda receipt: bool(
+                    self.analytics.verify_relation(
+                        str(receipt["duckdb_relation_key"]),
+                        expected_rows=int(receipt["item_count"]),
+                    )["ok"]
+                ),
+                actor=actor,
+                updates={
+                    "compact_summary_json": canonical_json(
+                        {
+                            key: value
+                            for key, value in result.items()
+                            if not isinstance(value, list)
+                        }
+                    ),
+                    "completed_at": completed_at,
+                    "rows_total": rows_total,
+                    "rows_used": rows_total,
+                    "rows_excluded": 0,
+                    "warning_count": len(envelope["warnings"]),
+                },
+            )
+            return {
+                **envelope,
+                "storage_receipt": {
+                    "artifact_id": result_artifact.artifact_id,
+                    "sha256": result_artifact.sha256,
+                    "size_bytes": result_artifact.size_bytes,
+                },
+            }
+        except (KeyError, OverflowError, TypeError, ValueError) as exc:
+            if isinstance(exc, IdempotencyConflict):
+                raise
+            if current_status in {"accepted", "validating", "prepared", "running"}:
+                return self._record_error(
+                    run_id,
+                    workspace_id,
+                    current_status,
+                    exc,
+                    actor=actor,
+                    terminal_status="rejected",
+                )
+            return self._record_error(
+                run_id,
+                workspace_id,
+                current_status,
+                exc,
+                actor=actor,
+                terminal_status="failed",
+            )
+        except Exception as exc:
+            return self._record_error(
+                run_id,
+                workspace_id,
+                current_status,
+                exc,
+                actor=actor,
+                terminal_status="failed",
+            )
+
+    def _record_error(
+        self,
+        run_id: str,
+        workspace_id: str,
+        current_status: str,
+        exc: Exception,
+        *,
+        actor: str,
+        terminal_status: str,
+    ) -> dict[str, Any]:
+        error = {
+            "schema_version": "1.0",
+            "run_id": run_id,
+            "workspace_id": workspace_id,
+            "status": terminal_status,
+            "error": {
+                "code": (
+                    "validation_error"
+                    if terminal_status == "rejected"
+                    else "execution_error"
+                ),
+                "message": str(exc),
+                "type": type(exc).__name__,
+            },
+        }
+        receipt = self.artifacts.put_json(error, kind="error")
+        self.metadata.register_artifact(
+            receipt.as_record(workspace_id=workspace_id, run_id=run_id)
+        )
+        try:
+            self.metadata.transition_run(
+                run_id,
+                current_status,
+                terminal_status,
+                actor=actor,
+                updates={
+                    "error_artifact_id": receipt.artifact_id,
+                    "error_hash": receipt.sha256,
+                    "error_count": 1,
+                },
+            )
+        except ValueError:
+            # A conditional terminal winner is authoritative.
+            persisted = self.metadata.get_run(run_id)
+            if persisted is None or persisted["status"] not in {
+                "completed",
+                "rejected",
+                "failed",
+                "recovery_required",
+            }:
+                raise
+            return self.get(run_id)
+        return error
+
+    def _materialize_inputs(
+        self,
+        *,
+        run_id: str,
+        workspace_id: str,
+        inputs: Mapping[str, Any],
+    ) -> list[ArtifactReceipt]:
+        receipts: list[ArtifactReceipt] = []
+        for role, value in inputs.items():
+            if not isinstance(value, (list, tuple)):
+                continue
+            stored_values = [
+                canonical_json(item) if isinstance(item, (dict, list, tuple)) else item
+                for item in value
+            ]
+            relation = self.analytics.materialize_run_input(
+                run_id=run_id, role=role, values=stored_values
+            )
+            parquet = self.artifacts.put_bytes(
+                self.analytics.export_relation_parquet(relation),
+                kind="table",
+                media_type="application/vnd.apache.parquet",
+            )
+            self.metadata.register_artifact(
+                parquet.as_record(workspace_id=workspace_id, run_id=run_id)
+            )
+            registry_rows = self.analytics.query_relation(
+                relation, limit=max(1, len(value))
+            )
+            fingerprint = hashlib.sha256(
+                canonical_json(registry_rows).encode()
+            ).hexdigest()
+            self.metadata.record_run_input(
+                {
+                    "run_id": run_id,
+                    "logical_role": role,
+                    "source_type": "inline",
+                    "duckdb_relation_key": relation,
+                    "duckdb_column_key": "value",
+                    "row_locator_artifact_id": parquet.artifact_id,
+                    "item_count": len(value),
+                    "content_fingerprint": fingerprint,
+                }
+            )
+            receipts.append(parquet)
+        return receipts
+
+    def _output_frame(
+        self, name: str, value: list[Any], result: Mapping[str, Any]
+    ) -> pd.DataFrame:
+        if name == "matrix" and value and isinstance(value[0], list):
+            names = list(result.get("factor_names", []))
+            frame = pd.DataFrame(value, columns=names or None)
+            frame.insert(0, "ordinal", range(len(frame)))
+            return frame
+        if value and isinstance(value[0], Mapping):
+            frame = pd.DataFrame.from_records(value)
+            frame.insert(0, "ordinal", range(len(frame)))
+            return frame
+        if value and isinstance(value[0], (list, tuple)):
+            return pd.DataFrame(
+                {
+                    "ordinal": range(len(value)),
+                    "value_json": [canonical_json(item) for item in value],
+                }
+            )
+        return pd.DataFrame({"ordinal": range(len(value)), name: value})
+
+    def _materialize_outputs(
+        self,
+        *,
+        run_id: str,
+        workspace_id: str,
+        result: Mapping[str, Any],
+    ) -> tuple[list[dict[str, Any]], list[ArtifactReceipt]]:
+        records: list[dict[str, Any]] = []
+        receipts: list[ArtifactReceipt] = []
+        for name, raw_value in result.items():
+            value = list(raw_value) if isinstance(raw_value, tuple) else raw_value
+            if isinstance(value, list):
+                frame = self._output_frame(name, value, result)
+                parquet = self.artifacts.put_bytes(
+                    _parquet_bytes(frame),
+                    kind="table",
+                    media_type="application/vnd.apache.parquet",
+                )
+                self.metadata.register_artifact(
+                    parquet.as_record(workspace_id=workspace_id, run_id=run_id)
+                )
+                relation = self.analytics.materialize_run_output(
+                    run_id=run_id,
+                    name=name,
+                    output_type="table"
+                    if value and isinstance(value[0], (list, dict))
+                    else "vector",
+                    frame=frame,
+                    parquet_sha256=parquet.sha256,
+                )
+                record = {
+                    "name": name,
+                    "type": "table"
+                    if value and isinstance(value[0], (list, dict))
+                    else "vector",
+                    "relation": relation,
+                    "artifact_id": parquet.artifact_id,
+                    "sha256": parquet.sha256,
+                    "item_count": len(value),
+                    "schema": {
+                        column: str(dtype) for column, dtype in frame.dtypes.items()
+                    },
+                }
+                self.metadata.record_run_output(
+                    {
+                        "run_id": run_id,
+                        "output_name": name,
+                        "output_type": record["type"],
+                        "duckdb_relation_key": relation,
+                        "artifact_id": parquet.artifact_id,
+                        "sha256": parquet.sha256,
+                        "media_type": parquet.media_type,
+                        "item_count": len(value),
+                        "schema": record["schema"],
+                    }
+                )
+                receipts.append(parquet)
+            else:
+                record = {
+                    "name": name,
+                    "type": "json" if isinstance(value, dict) else "scalar",
+                    "relation": None,
+                    "artifact_id": None,
+                    "sha256": None,
+                    "item_count": 1,
+                    "schema": {"value": type(value).__name__},
+                }
+                self.metadata.record_run_output(
+                    {
+                        "run_id": run_id,
+                        "output_name": name,
+                        "output_type": record["type"],
+                        "item_count": 1,
+                        "schema": record["schema"],
+                    }
+                )
+            records.append(record)
+        return records, receipts
+
+    def _verify_completion(self, run_id: str, receipts: list[ArtifactReceipt]) -> None:
+        for receipt in receipts:
+            self.artifacts.verify(receipt)
+        for item in self.metadata.list_run_inputs(run_id):
+            status = self.analytics.verify_relation(
+                item["duckdb_relation_key"], expected_rows=int(item["item_count"])
+            )
+            if not status["ok"]:
+                raise RuntimeError("run input relation verification failed")
+        for item in self.metadata.list_run_outputs(run_id):
+            if item["duckdb_relation_key"]:
+                status = self.analytics.verify_relation(
+                    item["duckdb_relation_key"], expected_rows=int(item["item_count"])
+                )
+                if not status["ok"]:
+                    raise RuntimeError("run output relation verification failed")
+
+    @staticmethod
+    def _population_count(inputs: Mapping[str, Any]) -> int:
+        lengths = [
+            len(value) for value in inputs.values() if isinstance(value, (list, tuple))
+        ]
+        return max(lengths, default=0)
+
+    def _provenance(self, tool_id: str) -> dict[str, Any]:
+        handler = TOOL_HANDLERS[tool_id]
+        package, method = _ENGINE_PROVENANCE[tool_id]
+        return {
+            "kernel": {
+                "module": handler.__module__,
+                "callable": handler.__name__,
+                "version": "1.0.0",
+            },
+            "engine": {
+                "package": package,
+                "version": _package_version(package),
+                "method": method,
+            },
+            "runtime": {
+                "python": platform.python_version(),
+                "numpy": np.__version__,
+                "application": self.application_version,
+                "source_revision": os.environ.get(
+                    "BMS_STATS_SOURCE_REVISION", "unknown"
+                ),
+                "image_digest": os.environ.get("BMS_STATS_IMAGE_DIGEST", "unknown"),
+            },
+        }
+
+    def get(self, run_id: str, *, legacy: bool = False) -> dict[str, Any]:
+        run = self.metadata.get_run(run_id)
+        if run is None:
+            raise KeyError("run does not exist")
+        artifact_id = run["result_artifact_id"] or run["error_artifact_id"]
+        if not artifact_id:
+            return self._run_summary(run)
+        artifact = self.metadata.get_artifact(str(artifact_id))
+        if artifact is None:
+            raise RuntimeError("run artifact metadata is missing")
+        payload = json.loads(self.artifacts.read_verified(artifact))
+        receipt_name = (
+            "storage_receipt" if run["result_artifact_id"] else "error_storage_receipt"
+        )
+        payload[receipt_name] = {
+            "artifact_id": artifact["artifact_id"],
+            "sha256": artifact["sha256"],
+            "size_bytes": artifact["size_bytes"],
+        }
+        return payload
+
+    @staticmethod
+    def _run_summary(run: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "schema_version": "1.0",
+            "run_id": run["run_id"],
+            "workspace_id": run["workspace_id"],
+            "dataset_version_id": run["dataset_version_id"],
+            "rerun_of_run_id": run["rerun_of_run_id"],
+            "tool_id": run["tool_id"],
+            "tool_version": run["tool_version"],
+            "status": run["status"],
+            "created_at": run["created_at"],
+            "started_at": run["started_at"],
+            "completed_at": run["completed_at"],
+            "failed_at": run["failed_at"],
+        }
+
+    def list(
+        self,
+        *,
+        workspace_id: str | None = None,
+        tool_id: str | None = None,
+        status: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        return [
+            self._run_summary(run)
+            for run in self.metadata.list_runs(
+                workspace_id=workspace_id,
+                tool_id=tool_id,
+                status=status,
+                offset=offset,
+                limit=limit,
+            )
+        ]
+
+    def events(self, run_id: str) -> list[dict[str, Any]]:
+        if self.metadata.get_run(run_id) is None:
+            raise KeyError("run does not exist")
+        return self.metadata.list_run_events(run_id)
+
+    def artifacts_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        if self.metadata.get_run(run_id) is None:
+            raise KeyError("run does not exist")
+        return self.metadata.list_artifacts_for_run(run_id)
+
+    def lineage(self, run_id: str) -> dict[str, Any]:
+        run = self.metadata.get_run(run_id)
+        if run is None:
+            raise KeyError("run does not exist")
+        children = [
+            item["run_id"]
+            for item in self.metadata.list_runs(offset=0, limit=500)
+            if item["rerun_of_run_id"] == run_id
+        ]
+        return {
+            "run_id": run_id,
+            "rerun_of_run_id": run["rerun_of_run_id"],
+            "rerun_run_ids": children,
+            "dataset_version_id": run["dataset_version_id"],
+        }
+
+    def rerun(self, run_id: str, *, actor: str = "rest") -> dict[str, Any]:
+        existing = self.get(run_id)
+        request = existing.get("request")
+        if not isinstance(request, dict):
+            raise ValueError("only prepared/completed runs can be rerun")
+        canonical = {
+            "schema_version": "1.0",
+            "workspace_id": request["workspace_id"],
+            "dataset_version_id": request.get("dataset_version_id"),
+            "tool_id": request["tool_id"],
+            "inputs": request["inputs"],
+        }
+        return self.execute(canonical, actor=actor, rerun_of_run_id=run_id)
+
+    def query_input(
+        self, run_id: str, name: str, *, offset: int, limit: int
+    ) -> dict[str, Any]:
+        item = next(
+            (
+                row
+                for row in self.metadata.list_run_inputs(run_id)
+                if row["logical_role"] == name
+            ),
+            None,
+        )
+        if item is None:
+            raise KeyError("run input does not exist")
+        return {
+            "run_id": run_id,
+            "name": name,
+            "offset": offset,
+            "limit": limit,
+            "total": item["item_count"],
+            "rows": self.analytics.query_relation(
+                item["duckdb_relation_key"], offset=offset, limit=limit
+            ),
+        }
+
+    def query_output(
+        self, run_id: str, name: str, *, offset: int, limit: int
+    ) -> dict[str, Any]:
+        item = next(
+            (
+                row
+                for row in self.metadata.list_run_outputs(run_id)
+                if row["output_name"] == name
+            ),
+            None,
+        )
+        if item is None:
+            raise KeyError("run output does not exist")
+        if item["duckdb_relation_key"]:
+            rows = self.analytics.query_relation(
+                item["duckdb_relation_key"], offset=offset, limit=limit
+            )
+        else:
+            result = self.get(run_id).get("result", {})
+            rows = [] if offset else [{"value": result.get(name)}][:limit]
+        return {
+            "run_id": run_id,
+            "name": name,
+            "offset": offset,
+            "limit": limit,
+            "total": item["item_count"],
+            "rows": rows,
+        }

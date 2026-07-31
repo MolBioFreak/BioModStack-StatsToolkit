@@ -12,11 +12,15 @@ import hashlib
 import json
 from importlib.resources import files
 from pathlib import Path
+import os
 import shutil
 import sqlite3
+import threading
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
+
+from bms_stats_toolkit.config import reject_symlink_components
 
 SCHEMA_VERSION = 1
 DEFAULT_WORKSPACE_ID = "ws_default"
@@ -25,7 +29,7 @@ ALLOWED_TRANSITIONS = {
     "accepted": {"validating", "rejected", "failed", "recovery_required"},
     "validating": {"prepared", "rejected", "failed", "recovery_required"},
     "prepared": {"running", "failed", "recovery_required"},
-    "running": {"materializing", "failed", "recovery_required"},
+    "running": {"materializing", "rejected", "failed", "recovery_required"},
     "materializing": {"completed", "failed", "recovery_required"},
 }
 
@@ -47,9 +51,21 @@ class MetadataStore:
     """SQLite lifecycle authority with forward-only migrations."""
 
     def __init__(self, path: str | Path, *, application_version: str) -> None:
-        self.path = Path(path).expanduser().resolve()
+        requested = reject_symlink_components(path, label="SQLite path")
         self.application_version = application_version
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._writer_lock = threading.RLock()
+        requested.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        reject_symlink_components(requested, label="SQLite path")
+        descriptor = os.open(
+            requested,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
+        self.path = requested
         self._migrate()
         self._ensure_default_workspace()
 
@@ -68,16 +84,17 @@ class MetadataStore:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+        with self._writer_lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                yield connection
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
 
     def _migrate(self) -> None:
         with self._connect() as connection:
@@ -87,7 +104,7 @@ class MetadataStore:
                 f"metadata database uses newer schema {version}; supported {SCHEMA_VERSION}"
             )
         if version == SCHEMA_VERSION:
-            self._verify_migration_checksum()
+            self._verify_migration_ledger()
             return
         if version != 0:
             raise RuntimeError(f"unsupported metadata schema upgrade from {version}")
@@ -113,7 +130,7 @@ class MetadataStore:
         finally:
             connection.close()
 
-    def _verify_migration_checksum(self) -> None:
+    def _verify_migration_ledger(self) -> None:
         migration = (
             files("bms_stats_toolkit.persistence.migrations")
             .joinpath("001_initial.sql")
@@ -121,11 +138,12 @@ class MetadataStore:
         )
         expected = hashlib.sha256(migration.encode()).hexdigest()
         with self._connect(readonly=True) as connection:
-            row = connection.execute(
-                "SELECT sha256 FROM schema_migrations WHERE version=1"
-            ).fetchone()
-        if row is None or row[0] != expected:
-            raise RuntimeError("metadata migration checksum mismatch")
+            rows = connection.execute(
+                "SELECT version,name,sha256 FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        actual = [(int(row[0]), str(row[1]), str(row[2])) for row in rows]
+        if actual != [(1, "initial", expected)]:
+            raise RuntimeError("metadata migration ledger is inconsistent")
 
     def _ensure_default_workspace(self) -> None:
         now = utc_now()
@@ -232,6 +250,71 @@ class MetadataStore:
         assert workspace is not None
         return workspace
 
+    def update_workspace(
+        self,
+        workspace_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        if expected_revision is None:
+            raise ValueError("workspace update requires expected revision")
+        if workspace_id == DEFAULT_WORKSPACE_ID and status not in {None, "active"}:
+            raise ValueError("default workspace must remain active")
+        if status is not None and status not in {
+            "active",
+            "archived",
+            "recovery_required",
+        }:
+            raise ValueError("invalid workspace status")
+        values: dict[str, Any] = {}
+        if name is not None:
+            normalized = name.strip()
+            if not normalized or len(normalized) > 200:
+                raise ValueError("workspace name must contain 1-200 characters")
+            values["name"] = normalized
+        if description is not None:
+            values["description"] = description.strip()
+        if status is not None:
+            values["status"] = status
+        if not values:
+            raise ValueError("workspace update contains no fields")
+        values["updated_at"] = utc_now()
+        assignments = [f"{key}=?" for key in values]
+        parameters = list(values.values())
+        where = "workspace_id=?"
+        parameters.append(workspace_id)
+        where += " AND revision=?"
+        parameters.append(expected_revision)
+        with self._write() as connection:
+            cursor = connection.execute(
+                f"UPDATE workspaces SET {', '.join(assignments)},revision=revision+1 WHERE {where}",
+                parameters,
+            )
+            if cursor.rowcount != 1:
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM workspaces WHERE workspace_id=?", (workspace_id,)
+                    ).fetchone()
+                    is None
+                ):
+                    raise KeyError(workspace_id)
+                raise ValueError("workspace revision conflict")
+            self._insert_audit(
+                connection,
+                "workspace.update",
+                workspace_id,
+                workspace_id,
+                "completed",
+                {"fields": sorted(values)},
+                "rest",
+            )
+        result = self.get_workspace(workspace_id)
+        assert result is not None
+        return result
+
     def get_workspace(self, workspace_id: str) -> dict[str, Any] | None:
         with self._connect(readonly=True) as connection:
             row = connection.execute(
@@ -266,8 +349,9 @@ class MetadataStore:
         dataset_version_id: str | None = None,
         idempotency_key: str | None = None,
         rerun_of_run_id: str | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
-        run_id = new_id("run")
+        run_id = run_id or new_id("run")
         now = utc_now()
         with self._write() as connection:
             connection.execute(
@@ -311,6 +395,8 @@ class MetadataStore:
     ) -> dict[str, Any]:
         if expected_status in TERMINAL_STATUSES:
             raise ValueError("terminal run states are immutable")
+        if new_status == "completed":
+            raise ValueError("completed status requires the dedicated finalizer")
         if new_status not in ALLOWED_TRANSITIONS.get(expected_status, set()):
             raise ValueError(
                 f"illegal run transition {expected_status} -> {new_status}"
@@ -387,6 +473,115 @@ class MetadataStore:
         run = self.get_run(run_id)
         assert run is not None
         return run
+
+    def finalize_run(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        result_artifact_id: str,
+        result_hash: str,
+        artifact_verifier: Callable[[Mapping[str, Any]], bool],
+        relation_verifier: Callable[[Mapping[str, Any]], bool],
+        actor: str = "system",
+        updates: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Publish completion only while all durable receipts verify under CAS."""
+        values = dict(updates or {})
+        values.update(
+            {
+                "result_artifact_id": result_artifact_id,
+                "result_hash": result_hash,
+                "completed_at": values.get("completed_at", utc_now()),
+            }
+        )
+        safe_updates = {
+            "result_artifact_id",
+            "result_hash",
+            "compact_summary_json",
+            "completed_at",
+            "rows_total",
+            "rows_used",
+            "rows_excluded",
+            "warning_count",
+            "error_count",
+        }
+        if set(values) - safe_updates:
+            raise ValueError("unsupported completion update field")
+        with self._write() as connection:
+            run = connection.execute(
+                "SELECT * FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if run is None:
+                raise KeyError(run_id)
+            if (
+                run["status"] != "materializing"
+                or int(run["revision"]) != expected_revision
+            ):
+                raise ValueError("completion compare-and-swap conflict")
+            required = (
+                (run["original_request_artifact_id"], run["original_request_hash"]),
+                (run["normalized_request_artifact_id"], run["normalized_request_hash"]),
+                (result_artifact_id, result_hash),
+            )
+            for artifact_id, expected_hash in required:
+                if not artifact_id or not expected_hash:
+                    raise RuntimeError(
+                        "completion requires every request/result artifact"
+                    )
+                artifact = connection.execute(
+                    "SELECT * FROM artifacts WHERE artifact_id=? AND run_id=?",
+                    (artifact_id, run_id),
+                ).fetchone()
+                if (
+                    artifact is None
+                    or artifact["sha256"] != expected_hash
+                    or artifact["availability_state"] != "present"
+                    or not artifact["immutable"]
+                    or not artifact_verifier(dict(artifact))
+                ):
+                    raise RuntimeError("completion artifact verification failed")
+            relations = [
+                *connection.execute(
+                    "SELECT * FROM run_inputs WHERE run_id=?", (run_id,)
+                ).fetchall(),
+                *connection.execute(
+                    "SELECT * FROM run_outputs "
+                    "WHERE run_id=? AND duckdb_relation_key IS NOT NULL",
+                    (run_id,),
+                ).fetchall(),
+            ]
+            if not relations:
+                raise RuntimeError(
+                    "completion requires verified DuckDB relation receipts"
+                )
+            if any(not relation_verifier(dict(item)) for item in relations):
+                raise RuntimeError("completion DuckDB relation verification failed")
+            assignments = ["status='completed'", "revision=revision+1"]
+            parameters: list[Any] = []
+            for key, value in values.items():
+                assignments.append(f"{key}=?")
+                parameters.append(value)
+            parameters.extend([run_id, expected_revision])
+            cursor = connection.execute(
+                f"UPDATE runs SET {', '.join(assignments)} "
+                "WHERE run_id=? AND status='materializing' AND revision=?",
+                parameters,
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("completion compare-and-swap conflict")
+            self._insert_event(
+                connection,
+                run_id,
+                "materializing",
+                "completed",
+                "run.completed",
+                {},
+                actor,
+            )
+        completed = self.get_run(run_id)
+        assert completed is not None
+        return completed
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connect(readonly=True) as connection:
@@ -559,23 +754,82 @@ class MetadataStore:
                 (state, artifact_id),
             )
 
-    def claim_idempotency(
-        self, *, scope: str, key: str, request_hash: str, run_id: str
-    ) -> tuple[str, str]:
+    def get_idempotency(self, *, scope: str, key: str) -> dict[str, Any] | None:
+        with self._connect(readonly=True) as connection:
+            row = connection.execute(
+                """SELECT scope,idempotency_key,canonical_request_hash,run_id,
+                          claim_status,created_at,expires_at
+                   FROM idempotency_claims
+                   WHERE scope=? AND idempotency_key=?""",
+                (scope, key),
+            ).fetchone()
+        return self._row(row)
+
+    def create_idempotent_run(
+        self,
+        *,
+        scope: str,
+        key: str,
+        workspace_id: str,
+        tool_id: str,
+        tool_version: str,
+        request_hash: str,
+        actor: str,
+        dataset_version_id: str | None = None,
+        rerun_of_run_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically create a run/claim or return the committed claim winner."""
+        run_id = new_id("run")
+        now = utc_now()
         with self._write() as connection:
             existing = connection.execute(
-                "SELECT canonical_request_hash,run_id FROM idempotency_claims WHERE scope=? AND idempotency_key=?",
+                """SELECT canonical_request_hash,run_id FROM idempotency_claims
+                   WHERE scope=? AND idempotency_key=?""",
                 (scope, key),
             ).fetchone()
             if existing is not None:
-                if existing[0] != request_hash:
-                    return "conflict", str(existing[1])
-                return "replay", str(existing[1])
+                row = connection.execute(
+                    "SELECT * FROM runs WHERE run_id=?", (existing[1],)
+                ).fetchone()
+                if row is None:  # pragma: no cover - protected by FK
+                    raise RuntimeError("idempotency claim references a missing run")
+                return (
+                    "replay" if existing[0] == request_hash else "conflict",
+                    dict(row),
+                )
+            connection.execute(
+                """INSERT INTO runs
+                   (run_id,workspace_id,dataset_version_id,rerun_of_run_id,tool_id,
+                    tool_version,schema_version,status,idempotency_key,
+                    canonical_request_hash,created_at,application_version)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    run_id,
+                    workspace_id,
+                    dataset_version_id,
+                    rerun_of_run_id,
+                    tool_id,
+                    tool_version,
+                    "1.0",
+                    "accepted",
+                    key,
+                    request_hash,
+                    now,
+                    self.application_version,
+                ),
+            )
             connection.execute(
                 "INSERT INTO idempotency_claims VALUES (?,?,?,?,?,?,NULL)",
-                (scope, key, request_hash, run_id, "claimed", utc_now()),
+                (scope, key, request_hash, run_id, "claimed", now),
             )
-        return "claimed", run_id
+            self._insert_event(
+                connection, run_id, None, "accepted", "run.accepted", {}, actor
+            )
+            row = connection.execute(
+                "SELECT * FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            assert row is not None
+            return "claimed", dict(row)
 
     def register_source(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         source_id = str(payload.get("source_id") or new_id("src"))
@@ -790,20 +1044,52 @@ class MetadataStore:
         )
 
     def backup_to(self, destination: str | Path) -> Path:
-        target = Path(destination).expanduser().resolve()
+        target = reject_symlink_components(destination, label="backup path")
+        if target.parent == self.path.parent:
+            raise ValueError("backup destination must be separate from active state")
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        reject_symlink_components(target, label="backup path")
         staging = target.with_name(target.name + f".staging-{uuid.uuid4().hex}")
-        if staging.exists() or target.exists():
+        if os.path.lexists(staging) or os.path.lexists(target):
             raise FileExistsError(target)
-        with self._write() as source:
-            source.execute("PRAGMA wal_checkpoint(FULL)")
-            with sqlite3.connect(staging) as backup:
-                source.backup(backup)
-        with sqlite3.connect(f"file:{staging}?mode=ro", uri=True) as verify:
-            if verify.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                staging.unlink(missing_ok=True)
-                raise RuntimeError("SQLite backup integrity verification failed")
-        staging.replace(target)
+        descriptor = os.open(
+            staging,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        os.close(descriptor)
+        try:
+            with self._writer_lock:
+                source = self._connect()
+                try:
+                    source.execute("PRAGMA wal_checkpoint(FULL)")
+                    with sqlite3.connect(staging) as backup:
+                        source.backup(backup)
+                finally:
+                    source.close()
+            descriptor = os.open(staging, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(descriptor, 0o600)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            with sqlite3.connect(f"file:{staging}?mode=ro", uri=True) as verify:
+                if verify.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise RuntimeError("SQLite backup integrity verification failed")
+            try:
+                os.link(staging, target, follow_symlinks=False)
+            except FileExistsError as exc:
+                raise FileExistsError(target) from exc
+            staging.unlink()
+            directory = os.open(
+                target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            staging.unlink(missing_ok=True)
         return target
 
     @classmethod

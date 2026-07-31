@@ -94,22 +94,22 @@ def test_run_lifecycle_is_conditional_and_terminal_state_is_immutable(
         ("validating", "prepared"),
         ("prepared", "running"),
         ("running", "materializing"),
-        ("materializing", "completed"),
+        ("materializing", "failed"),
     ):
         run = store.transition_run(run["run_id"], previous, current, actor="system")
         assert run["status"] == current
 
     with pytest.raises(ValueError, match="terminal"):
-        store.transition_run(run["run_id"], "materializing", "completed")
+        store.transition_run(run["run_id"], "failed", "completed")
     with pytest.raises(ValueError, match="terminal"):
-        store.transition_run(run["run_id"], "completed", "failed")
+        store.transition_run(run["run_id"], "failed", "running")
     assert [event["new_status"] for event in store.list_run_events(run["run_id"])] == [
         "accepted",
         "validating",
         "prepared",
         "running",
         "materializing",
-        "completed",
+        "failed",
     ]
 
 

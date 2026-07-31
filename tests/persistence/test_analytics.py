@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from pathlib import Path
+import stat
 
 import pandas as pd
 import pyarrow as pa
@@ -17,17 +19,45 @@ def analytics_class():
 
 def test_duckdb_catalog_and_registered_parquet_survive_reopen(tmp_path: Path) -> None:
     path = tmp_path / "analytics.duckdb"
-    parquet = tmp_path / "dataset.parquet"
-    pq.write_table(pa.table({"row_locator": ["a", "b"], "value": [2.0, 4.0]}), parquet)
+    artifacts = importlib.import_module(
+        "bms_stats_toolkit.persistence.artifacts"
+    ).ArtifactStore(tmp_path / "artifacts")
+    sink = pa.BufferOutputStream()
+    pq.write_table(pa.table({"row_locator": ["a", "b"], "value": [2.0, 4.0]}), sink)
+    parquet = artifacts.put_bytes(
+        sink.getvalue().to_pybytes(),
+        kind="dataset_parquet",
+        media_type="application/vnd.apache.parquet",
+    )
     first = analytics_class()(path)
 
     relation = first.register_dataset(
         dataset_version_id="dsv_test",
         workspace_id="ws_default",
-        parquet_path=parquet,
-        parquet_sha256="a" * 64,
-        schema_fingerprint="b" * 64,
+        artifact_store=artifacts,
+        artifact=parquet,
     )
+    assert (
+        first.register_dataset(
+            dataset_version_id="dsv_test",
+            workspace_id="ws_default",
+            artifact_store=artifacts,
+            artifact=parquet,
+        )
+        == relation
+    )
+    changed = artifacts.put_bytes(
+        b"PAR1changed identityPAR1",
+        kind="dataset_parquet",
+        media_type="application/vnd.apache.parquet",
+    )
+    with pytest.raises(ValueError, match="identity"):
+        first.register_dataset(
+            dataset_version_id="dsv_test",
+            workspace_id="ws_default",
+            artifact_store=artifacts,
+            artifact=changed,
+        )
     first.close()
     second = analytics_class()(path)
 
@@ -36,6 +66,14 @@ def test_duckdb_catalog_and_registered_parquet_survive_reopen(tmp_path: Path) ->
         {"row_locator": "b", "value": 4.0},
     ]
     assert second.verify_relation(relation, expected_rows=2)["ok"] is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_dataset_registration_has_no_external_path_or_caller_hash_surface() -> None:
+    parameters = inspect.signature(analytics_class().register_dataset).parameters
+    assert "parquet_path" not in parameters
+    assert "parquet_sha256" not in parameters
+    assert "schema_fingerprint" not in parameters
 
 
 def test_ordered_inputs_and_outputs_are_materialized_with_registry_rows(
