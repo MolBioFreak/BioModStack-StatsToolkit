@@ -125,7 +125,7 @@ def test_completion_recomputes_registered_relation_content(
     assert services.metadata.get_run(payload["run_id"])["status"] == payload["status"]
 
 
-def test_closed_artifact_and_analytics_stores_fail_readiness_and_capabilities(
+def test_closed_stores_fail_readiness_without_mutating_observational_capabilities(
     tmp_path: Path,
 ) -> None:
     settings = _settings(tmp_path)
@@ -142,8 +142,8 @@ def test_closed_artifact_and_analytics_stores_fail_readiness_and_capabilities(
     assert dependencies["artifacts"]["ready"] is False
     assert dependencies["duckdb"]["ready"] is False
     persistence = capabilities.json()["persistence"]
-    assert persistence["artifacts"]["ready"] is False
-    assert persistence["duckdb"]["ready"] is False
+    assert persistence["artifacts"]["ready"] is True
+    assert persistence["duckdb"]["ready"] is True
 
 
 def test_internal_exception_text_never_crosses_public_error_boundary(

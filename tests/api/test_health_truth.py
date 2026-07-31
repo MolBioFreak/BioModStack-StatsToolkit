@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
+from typing import Callable
 
 from fastapi.testclient import TestClient
+import pytest
 
 from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
+from bms_stats_toolkit.services.container import ServiceContainer
 
 
 def _app(tmp_path: Path, *, readiness_checks=None):
@@ -102,3 +106,55 @@ def test_readiness_reports_declared_dependency_success(tmp_path: Path) -> None:
         "detail": "available",
     }
     assert all(item["ready"] is True for item in dependencies)
+
+
+def test_capabilities_is_observational_while_readiness_runs_live_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    services = ServiceContainer.build(settings)
+    try:
+        calls = {"sqlite": 0, "duckdb": 0, "artifacts": 0}
+
+        def counted(
+            name: str, probe: Callable[[], dict[str, object]]
+        ) -> Callable[[], dict[str, object]]:
+            def wrapper() -> dict[str, object]:
+                calls[name] += 1
+                return probe()
+
+            return wrapper
+
+        monkeypatch.setattr(
+            services.metadata,
+            "integrity_status",
+            counted("sqlite", services.metadata.integrity_status),
+        )
+        monkeypatch.setattr(
+            services.analytics,
+            "integrity_status",
+            counted("duckdb", services.analytics.integrity_status),
+        )
+        monkeypatch.setattr(
+            services.artifacts,
+            "integrity_status",
+            counted("artifacts", services.artifacts.integrity_status),
+        )
+        with sqlite3.connect(settings.sqlite_path) as connection:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        wal_path = Path(str(settings.sqlite_path) + "-wal")
+        wal_size_before = wal_path.stat().st_size if wal_path.exists() else 0
+
+        client = TestClient(create_app(services=services))
+        response = client.get("/api/v1/capabilities")
+
+        assert response.status_code == 200
+        assert calls == {"sqlite": 0, "duckdb": 0, "artifacts": 0}
+        wal_size_after = wal_path.stat().st_size if wal_path.exists() else 0
+        assert wal_size_after == wal_size_before
+
+        ready = client.get("/health/ready")
+        assert ready.status_code == 200
+        assert calls == {"sqlite": 1, "duckdb": 1, "artifacts": 1}
+    finally:
+        services.close()

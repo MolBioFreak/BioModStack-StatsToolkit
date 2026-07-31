@@ -42,15 +42,23 @@ The default deployment declares no external runtime dependencies. Readiness ther
 
 ### Stdio MCP
 
-Launch the bounded MCP adapter with the same configured state paths as the API:
+Start the canonical API owner on its fixed loopback origin before launching MCP:
 
 ```bash
 BMS_STATS_STATE_ROOT=/var/lib/bms-stats-toolkit \
 BMS_STATS_BACKUP_ROOT=/var/backups/bms-stats-toolkit \
+.venv/bin/uvicorn --app-dir src bms_stats_toolkit.app:app \
+  --host 127.0.0.1 --port 18181
+```
+
+Then launch the bounded stdio adapter against that exact origin:
+
+```bash
+BMS_STATS_API_BASE_URL=http://127.0.0.1:18181 \
 PYTHONPATH=src python -m bms_stats_toolkit.mcp
 ```
 
-Installed packages also provide `bms-stats-mcp`. The adapter communicates only through newline-delimited UTF-8 JSON-RPC on stdin/stdout; it does not start a listener or require an additional Compose port.
+Installed packages also provide `bms-stats-mcp`. The adapter is a bounded client of the canonical API: it forwards only fixed `/api/v1/` operations and does not open the durable stores itself. It communicates only through newline-delimited UTF-8 JSON-RPC on stdin/stdout, starts no listener, and requires no additional Compose port. The configured API origin must be plain HTTP on literal loopback (`127.0.0.1` or `::1`); callers cannot supply an origin or arbitrary route.
 
 ## Local development
 

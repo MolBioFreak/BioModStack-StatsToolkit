@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bms_stats_toolkit.config import Settings
+from bms_stats_toolkit.contracts import validate_transform_operation
 from bms_stats_toolkit.persistence.analytics import AnalyticsStore
 from bms_stats_toolkit.persistence.artifacts import ArtifactReceipt, ArtifactStore
 from bms_stats_toolkit.persistence.metadata import (
@@ -750,6 +751,7 @@ class DatasetService:
     def transform(
         self, version_id: str, operation: Mapping[str, Any]
     ) -> dict[str, Any]:
+        validate_transform_operation(self.settings, operation)
         with self.coordination.mutation():
             return self._transform(version_id, operation)
 

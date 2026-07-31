@@ -3,16 +3,23 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import time
 import tomllib
 from typing import Any, Generator
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 import pytest
 
-from bms_stats_toolkit.execution import TOOL_HANDLERS
+from bms_stats_toolkit.config import Settings
+from bms_stats_toolkit.execution import TOOL_CONTRACTS, TOOL_HANDLERS
+from bms_stats_toolkit.mcp.server import _validate_schema, build_tool_definitions
 
 
+EXPECTED_TOOL_IDS = frozenset(TOOL_HANDLERS)
 EXPECTED_MCP_TOOLS = (
     "stats_get_capabilities",
     "stats_create_workspace",
@@ -37,10 +44,14 @@ EXPECTED_MCP_TOOLS = (
 )
 
 
-class McpProcess:
+class ApiProcess:
     def __init__(self, tmp_path: Path) -> None:
         self.state = tmp_path / "state"
         self.backups = tmp_path / "backups"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            self.port = int(listener.getsockname()[1])
+        self.base_url = f"http://127.0.0.1:{self.port}"
         environment = {
             **os.environ,
             "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
@@ -49,6 +60,77 @@ class McpProcess:
             "BMS_STATS_BACKUP_ROOT": str(self.backups),
             "BMS_STATS_MAX_UPLOAD_BYTES": "256",
             "BMS_STATS_MAX_EXECUTION_BODY_BYTES": "65536",
+        }
+        self.process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "--app-dir",
+                str(Path(__file__).resolve().parents[2] / "src"),
+                "bms_stats_toolkit.app:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.port),
+                "--log-level",
+                "warning",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                stderr = self.process.stderr.read() if self.process.stderr else b""
+                raise AssertionError(
+                    f"API process exited {self.process.returncode}: "
+                    f"{stderr.decode(errors='replace')}"
+                )
+            try:
+                with urlopen(f"{self.base_url}/health/ready", timeout=0.5) as response:
+                    if response.status == 200:
+                        break
+            except (TimeoutError, URLError):
+                time.sleep(0.05)
+        else:
+            raise AssertionError("API process did not become ready")
+
+    def json(self, method: str, path: str, payload: object | None = None) -> Any:
+        body = None
+        headers: dict[str, str] = {}
+        if payload is not None:
+            body = json.dumps(payload, separators=(",", ":")).encode()
+            headers["Content-Type"] = "application/json"
+        request = Request(
+            f"{self.base_url}{path}", data=body, headers=headers, method=method
+        )
+        with urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
+    def close(self) -> None:
+        self.process.terminate()
+        self.process.wait(timeout=10)
+        assert self.process.returncode in {0, -15}
+        if self.process.stderr is not None:
+            stderr = self.process.stderr.read().decode(errors="replace")
+            assert "Traceback" not in stderr
+
+
+class McpProcess:
+    def __init__(self, api: ApiProcess) -> None:
+        self.state = api.state
+        self.backups = api.backups
+        environment = {
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "BMS_STATS_STATE_ROOT": str(self.state),
+            "BMS_STATS_BACKUP_ROOT": str(self.backups),
+            "BMS_STATS_MAX_UPLOAD_BYTES": "256",
+            "BMS_STATS_MAX_EXECUTION_BODY_BYTES": "65536",
+            "BMS_STATS_API_BASE_URL": api.base_url,
         }
         self.process = subprocess.Popen(
             [sys.executable, "-m", "bms_stats_toolkit.mcp"],
@@ -131,8 +213,15 @@ class McpProcess:
 
 
 @pytest.fixture
-def mcp(tmp_path: Path) -> Generator[McpProcess, None, None]:
-    client = McpProcess(tmp_path)
+def api(tmp_path: Path) -> Generator[ApiProcess, None, None]:
+    owner = ApiProcess(tmp_path)
+    yield owner
+    owner.close()
+
+
+@pytest.fixture
+def mcp(api: ApiProcess) -> Generator[McpProcess, None, None]:
+    client = McpProcess(api)
     initialized = client.request(
         "initialize",
         {
@@ -146,6 +235,35 @@ def mcp(tmp_path: Path) -> Generator[McpProcess, None, None]:
     client.notify("notifications/initialized")
     yield client
     client.close()
+
+
+def test_stdio_and_rest_share_one_owner_and_exact_durable_ids(
+    api: ApiProcess, mcp: McpProcess
+) -> None:
+    workspace = mcp.call(
+        "stats_create_workspace",
+        {"name": "Canonical REST owner", "description": "two-process acceptance"},
+    )
+    assert (
+        api.json("GET", f"/api/v1/workspaces/{workspace['workspace_id']}") == workspace
+    )
+
+    completed = mcp.call(
+        "stats_run_tool",
+        {
+            "schema_version": "1.0",
+            "workspace_id": workspace["workspace_id"],
+            "tool_id": "inference.one_sample_t",
+            "inputs": {"values": [8, 9, 10, 11], "population_mean": 9},
+        },
+    )
+    assert completed["status"] == "completed"
+    durable = api.json("GET", f"/api/v1/runs/{completed['run_id']}")
+    assert durable["run_id"] == completed["run_id"]
+    assert durable["status"] == completed["status"]
+    assert {item["artifact_id"] for item in durable["artifacts"]} == {
+        item["artifact_id"] for item in completed["artifacts"]
+    }
 
 
 def test_static_tool_list_matches_compact_spec_and_nine_kernel_enum(
@@ -162,15 +280,143 @@ def test_static_tool_list_matches_compact_spec_and_nine_kernel_enum(
 
     assert tuple(tool["name"] for tool in tools) == EXPECTED_MCP_TOOLS
     assert len({tool["name"] for tool in tools}) == len(tools)
-    assert all(tool["inputSchema"]["additionalProperties"] is False for tool in tools)
     run_schema = next(
         tool["inputSchema"] for tool in tools if tool["name"] == "stats_run_tool"
     )
-    assert tuple(run_schema["properties"]["tool_id"]["enum"]) == tuple(TOOL_HANDLERS)
-    assert run_schema["properties"]["inputs"]["oneOf"] == [
-        {"tool_id": tool_id, **schema}
-        for tool_id, schema in run_schema["x-tool-input-schemas"].items()
+    branches = run_schema["oneOf"]
+    assert len(branches) == len(EXPECTED_TOOL_IDS)
+    assert {
+        branch["properties"]["tool_id"]["const"] for branch in branches
+    } == EXPECTED_TOOL_IDS
+    for branch in branches:
+        tool_id = branch["properties"]["tool_id"]["const"]
+        assert branch["additionalProperties"] is False
+        assert "tool_id" in branch["required"]
+        assert (
+            branch["properties"]["inputs"] == TOOL_CONTRACTS[tool_id]["request_schema"]
+        )
+
+
+def test_all_nine_run_branches_validate_and_cross_tool_inputs_fail_closed(
+    mcp: McpProcess,
+) -> None:
+    tool_ids = tuple(TOOL_HANDLERS)
+    for tool_id in tool_ids:
+        validated = mcp.call(
+            "stats_validate_run",
+            {
+                "tool_id": tool_id,
+                "inputs": TOOL_CONTRACTS[tool_id]["example_request"],
+            },
+        )
+        assert validated["valid"] is True
+        assert validated["normalized_request"]["tool_id"] == tool_id
+
+    foreign_examples = [
+        TOOL_CONTRACTS[tool_ids[(index + 1) % len(tool_ids)]]["example_request"]
+        for index in range(len(tool_ids))
     ]
+    for tool_id, foreign_inputs in zip(tool_ids, foreign_examples, strict=True):
+        mismatch = mcp.request(
+            "tools/call",
+            {
+                "name": "stats_run_tool",
+                "arguments": {"tool_id": tool_id, "inputs": foreign_inputs},
+            },
+        )
+        assert mismatch["error"]["code"] == -32602, tool_id
+        assert mismatch["error"]["data"]["code"] == "validation_error"
+
+
+def test_transform_schema_matches_the_dataset_runtime_contract() -> None:
+    settings = Settings.from_root(Path("/tmp/unused-stats-contract"))
+    operation_schema = next(
+        item["inputSchema"]["properties"]["operation"]
+        for item in build_tool_definitions(settings)
+        if item["name"] == "stats_transform_dataset"
+    )
+    valid_operations = {
+        "filter": {
+            "type": "filter",
+            "column_id": "col_a",
+            "operator": "eq",
+            "value": 1,
+        },
+        "filter_is_null": {
+            "type": "filter",
+            "column_id": "col_a",
+            "operator": "is_null",
+        },
+        "filter_not_null": {
+            "type": "filter",
+            "column_id": "col_a",
+            "operator": "not_null",
+        },
+        "select": {"type": "select", "column_ids": ["col_a"]},
+        "rename": {"type": "rename", "mapping": {"col_a": "renamed"}},
+        "derive": {
+            "type": "derive",
+            "left_column_id": "col_a",
+            "operator": "add",
+            "value": 1,
+            "name": "derived",
+        },
+        "sort": {"type": "sort", "column_ids": ["col_a"]},
+        "cast": {"type": "cast", "column_id": "col_a", "target_type": "float"},
+        "recode": {"type": "recode", "column_id": "col_a", "mapping": {"a": "b"}},
+        "impute": {
+            "type": "impute",
+            "column_id": "col_a",
+            "method": "value",
+            "value": 0,
+        },
+        "aggregate": {
+            "type": "aggregate",
+            "metrics": [{"name": "mean_a", "column_id": "col_a", "function": "mean"}],
+        },
+        "group_aggregate": {
+            "type": "group_aggregate",
+            "group_by": ["col_group"],
+            "metrics": [{"name": "mean_a", "column_id": "col_a", "function": "mean"}],
+        },
+        "melt": {"type": "melt", "value_vars": ["col_a"]},
+        "pivot": {
+            "type": "pivot",
+            "columns": "col_group",
+            "values": "col_a",
+            "function": "mean",
+        },
+        "bin": {"type": "bin", "column_id": "col_a", "boundaries": [0, 1, 2]},
+        "date_part": {
+            "type": "date_part",
+            "column_id": "col_date",
+            "part": "dayofweek",
+        },
+        "sample_n": {"type": "sample", "seed": 7, "n": 1},
+        "sample_fraction": {"type": "sample", "seed": 7, "fraction": 0.5},
+        "append": {"type": "append", "right_version_id": "dsv_right"},
+        "join": {
+            "type": "join",
+            "right_version_id": "dsv_right",
+            "left_on": ["col_a"],
+            "right_on": ["col_b"],
+        },
+    }
+    for name, operation in valid_operations.items():
+        _validate_schema(operation_schema, operation, path=name)
+
+    unsupported = (
+        {"type": "impute", "column_id": "col_a", "method": "constant", "value": 0},
+        {"type": "bin", "column_id": "col_a", "bins": 4},
+        {"type": "date_part", "column_id": "col_a", "part": "weekday"},
+        {"type": "date_part", "column_id": "col_a", "part": "quarter"},
+        {"type": "filter", "column_id": "col_a", "operator": "not_in", "value": [1]},
+        {"type": "filter", "column_id": "col_a", "operator": "contains", "value": "x"},
+        {"type": "sample", "seed": 1, "n": 1, "fraction": 0.5},
+    )
+    for operation in unsupported:
+        with pytest.raises(ValueError):
+            _validate_schema(operation_schema, operation, path="unsupported")
 
 
 def test_process_workflow_is_durable_and_field_equivalent(mcp: McpProcess) -> None:
@@ -309,18 +555,21 @@ def test_protocol_and_hostile_errors_are_sanitized_and_process_survives(
     )
     assert hostile_import["error"]["code"] == -32602
 
-    durable_rejection = mcp.call(
-        "stats_run_tool",
+    schema_rejection = mcp.request(
+        "tools/call",
         {
-            "workspace_id": "ws_default",
-            "tool_id": "inference.one_sample_t",
-            "inputs": {"values": [1, 2], "population_mean": 1},
-            "sql": "SELECT secret FROM private_table",
+            "name": "stats_run_tool",
+            "arguments": {
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [1, 2], "population_mean": 1},
+                "sql": "SELECT secret FROM private_table",
+            },
         },
     )
-    assert durable_rejection["status"] == "rejected"
-    assert durable_rejection["run_id"].startswith("run_")
-    assert "SELECT" not in json.dumps(durable_rejection)
+    assert schema_rejection["error"]["code"] == -32602
+    assert schema_rejection["error"]["data"]["code"] == "validation_error"
+    assert "SELECT" not in json.dumps(schema_rejection)
 
     mcp.raw(b"{not-json}\n")
     malformed = mcp.read()

@@ -515,6 +515,27 @@ def test_all_approved_bounded_transforms_and_cardinality_lineage(
     assert datasets.metadata.get_row_lineage(appended["dataset_version_id"])
 
 
+def test_transform_contract_rejects_unsupported_alias_before_loading_dataset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, datasets, _ = services(tmp_path)
+
+    def unexpected_load(*_: object, **__: object) -> None:
+        raise AssertionError("contract validation must precede dataset loading")
+
+    monkeypatch.setattr(datasets, "_frame", unexpected_load)
+    with pytest.raises(ValueError, match="allowed shape"):
+        datasets.transform(
+            "dsv_missing",
+            {
+                "type": "impute",
+                "column_id": "col_a",
+                "method": "constant",
+                "value": 0,
+            },
+        )
+
+
 def test_profile_is_duckdb_native_and_returns_only_bounded_aggregates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

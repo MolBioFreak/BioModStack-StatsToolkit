@@ -10,11 +10,18 @@ import json
 import math
 import sys
 from typing import Any, Final
+from urllib import request as loopback_http
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit
+import uuid
 
 from bms_stats_toolkit.config import Settings, get_settings
+from bms_stats_toolkit.contracts import (
+    transform_operation_schema as _transform_operation_schema,
+)
+from bms_stats_toolkit.contracts import validate_schema as _validate_schema
 from bms_stats_toolkit.execution import TOOL_CONTRACTS, TOOL_HANDLERS, tool_contract
 from bms_stats_toolkit.registry import CAPABILITY_REGISTRY, REGISTRY_VERSION
-from bms_stats_toolkit.services.container import ServiceContainer
 
 
 JSONRPC_VERSION: Final = "2.0"
@@ -55,6 +62,121 @@ class McpError(Exception):
         self.data_code = data_code
 
 
+class ApiResponseError(Exception):
+    def __init__(self, status: int, payload: Any) -> None:
+        super().__init__(f"canonical API returned HTTP {status}")
+        self.status = status
+        self.payload = payload
+
+
+class LoopbackApiClient:
+    """Bounded client for the one canonical REST persistence owner."""
+
+    def __init__(self, base_url: str, *, maximum_response_bytes: int) -> None:
+        parsed = urlsplit(base_url)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "::1"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in {"", "/"}
+        ):
+            raise ValueError("MCP API base URL must be an HTTP loopback origin")
+        try:
+            parsed_port = parsed.port
+        except ValueError as exc:
+            raise ValueError("MCP API base URL has an invalid port") from exc
+        port = parsed_port if parsed_port is not None else 80
+        host = (
+            f"[{parsed.hostname}]" if ":" in str(parsed.hostname) else parsed.hostname
+        )
+        self.base_url = f"http://{host}:{port}"
+        self.maximum_response_bytes = maximum_response_bytes
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        multipart: tuple[Mapping[str, str], str, bytes] | None = None,
+    ) -> Any:
+        if not path.startswith("/api/v1/"):
+            raise ValueError("MCP API request path is outside the fixed v1 surface")
+        url = self.base_url + path
+        if query:
+            filtered = {key: value for key, value in query.items() if value is not None}
+            if filtered:
+                url += "?" + urlencode(filtered)
+        body: bytes | None = None
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if json_body is not None:
+            body = _canonical(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif multipart is not None:
+            fields, filename, content = multipart
+            boundary = "bms-stats-" + uuid.uuid4().hex
+            while boundary.encode() in content:
+                boundary = "bms-stats-" + uuid.uuid4().hex
+            chunks: list[bytes] = []
+            for name, value in fields.items():
+                chunks.extend(
+                    [
+                        f"--{boundary}\r\n".encode(),
+                        (
+                            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                        ).encode(),
+                        value.encode("utf-8"),
+                        b"\r\n",
+                    ]
+                )
+            safe_filename = (
+                filename.replace('"', "").replace("\r", "").replace("\n", "")
+            )
+            chunks.extend(
+                [
+                    f"--{boundary}\r\n".encode(),
+                    (
+                        'Content-Disposition: form-data; name="file"; '
+                        f'filename="{safe_filename}"\r\n'
+                    ).encode(),
+                    b"Content-Type: application/octet-stream\r\n\r\n",
+                    content,
+                    b"\r\n",
+                    f"--{boundary}--\r\n".encode(),
+                ]
+            )
+            body = b"".join(chunks)
+            headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        request = loopback_http.Request(url, data=body, headers=headers, method=method)
+        try:
+            with loopback_http.urlopen(request, timeout=30) as response:
+                raw = response.read(self.maximum_response_bytes + 1)
+                if len(raw) > self.maximum_response_bytes:
+                    raise McpError(
+                        -32603, "Canonical API response exceeds the MCP limit."
+                    )
+                return json.loads(raw)
+        except HTTPError as exc:
+            raw = exc.read(self.maximum_response_bytes + 1)
+            payload: Any = {}
+            if len(raw) <= self.maximum_response_bytes:
+                try:
+                    payload = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    payload = {}
+            raise ApiResponseError(exc.code, payload) from exc
+        except (TimeoutError, URLError) as exc:
+            raise McpError(
+                -32603,
+                "Canonical Stats API is unavailable.",
+                data_code="api_unavailable",
+            ) from exc
+
+
 def _object_schema(
     properties: Mapping[str, Mapping[str, Any]],
     required: tuple[str, ...] = (),
@@ -78,31 +200,10 @@ def _tool_input_schemas() -> dict[str, dict[str, Any]]:
 
 def _run_schema() -> dict[str, Any]:
     input_schemas = _tool_input_schemas()
-    variable_names = sorted(
-        {
-            name
-            for schema in input_schemas.values()
-            for name, value in schema["properties"].items()
-            if value.get("type") == "array"
-        }
-    )
-    parameter_properties: dict[str, dict[str, Any]] = {}
-    for schema in input_schemas.values():
-        for name, value in schema["properties"].items():
-            if value.get("type") != "array":
-                parameter_properties.setdefault(name, deepcopy(value))
-    properties: dict[str, dict[str, Any]] = {
-        "schema_version": {"type": "string", "enum": ["1.0"]},
-        "workspace_id": deepcopy(_STRING_ID),
-        "dataset_version_id": deepcopy(_STRING_ID),
-        "tool_id": {"type": "string", "enum": list(_TOOL_IDS)},
-        "inputs": {
-            "oneOf": [
-                {"tool_id": tool_id, **deepcopy(schema)}
-                for tool_id, schema in input_schemas.items()
-            ]
-        },
-        "variables": _object_schema(
+    branches: list[dict[str, Any]] = []
+    for tool_id, input_schema in input_schemas.items():
+        input_properties = input_schema["properties"]
+        variables = _object_schema(
             {
                 name: {
                     "type": "array",
@@ -110,130 +211,32 @@ def _run_schema() -> dict[str, Any]:
                     "minItems": 1,
                     "maxItems": 8,
                 }
-                for name in variable_names
+                for name, value in input_properties.items()
+                if value.get("type") == "array"
             }
-        ),
-        "parameters": _object_schema(parameter_properties),
-    }
-    return _object_schema(
-        properties,
-        ("tool_id",),
-        **{"x-tool-input-schemas": input_schemas},
-    )
-
-
-def _transform_operation_schema(settings: Settings) -> dict[str, Any]:
-    column_ids = {
-        "type": "array",
-        "items": deepcopy(_STRING_ID),
-        "minItems": 1,
-        "maxItems": settings.max_import_columns,
-    }
-    metric = _object_schema(
-        {
-            "name": {"type": "string", "minLength": 1, "maxLength": 500},
-            "column_id": deepcopy(_STRING_ID),
-            "function": {
-                "type": "string",
-                "enum": ["count", "mean", "median", "min", "max", "sum", "std"],
-            },
-        },
-        ("name", "column_id", "function"),
-    )
-    return _object_schema(
-        {
-            "type": {
-                "type": "string",
-                "enum": [
-                    "filter",
-                    "select",
-                    "rename",
-                    "derive",
-                    "sort",
-                    "cast",
-                    "impute",
-                    "aggregate",
-                    "group_aggregate",
-                    "melt",
-                    "pivot",
-                    "bin",
-                    "date_part",
-                    "append",
-                    "join",
-                ],
-            },
-            "column_id": deepcopy(_STRING_ID),
-            "column_ids": deepcopy(column_ids),
-            "operator": {
-                "type": "string",
-                "enum": [
-                    "eq",
-                    "ne",
-                    "gt",
-                    "gte",
-                    "lt",
-                    "lte",
-                    "in",
-                    "not_in",
-                    "contains",
-                    "add",
-                    "subtract",
-                    "multiply",
-                    "divide",
-                ],
-            },
-            "value": {},
-            "mapping": {
-                "type": "object",
-                "additionalProperties": {"type": "string", "maxLength": 500},
-                "maxProperties": settings.max_import_columns,
-            },
-            "left_column_id": deepcopy(_STRING_ID),
-            "right_column_id": deepcopy(_STRING_ID),
-            "name": {"type": "string", "minLength": 1, "maxLength": 500},
-            "descending": {"type": "boolean"},
-            "target_type": {
-                "type": "string",
-                "enum": ["string", "integer", "float", "boolean", "datetime"],
-            },
-            "method": {
-                "type": "string",
-                "enum": ["mean", "median", "mode", "constant"],
-            },
-            "group_by": deepcopy(column_ids),
-            "metrics": {
-                "type": "array",
-                "items": metric,
-                "minItems": 1,
-                "maxItems": settings.max_import_columns,
-            },
-            "id_vars": deepcopy(column_ids),
-            "value_vars": deepcopy(column_ids),
-            "variable_name": {"type": "string", "maxLength": 500},
-            "value_name": {"type": "string", "maxLength": 500},
-            "index": deepcopy(column_ids),
-            "columns": deepcopy(_STRING_ID),
-            "values": deepcopy(_STRING_ID),
-            "function": {
-                "type": "string",
-                "enum": ["count", "mean", "median", "min", "max", "sum", "std"],
-            },
-            "bins": {"type": "integer", "minimum": 1, "maximum": 1000},
-            "part": {
-                "type": "string",
-                "enum": ["year", "quarter", "month", "day", "weekday", "hour"],
-            },
-            "right_version_id": deepcopy(_STRING_ID),
-            "left_on": deepcopy(column_ids),
-            "right_on": deepcopy(column_ids),
-            "how": {"type": "string", "enum": ["inner", "left", "right", "outer"]},
-            "validate": {
-                "type": "string",
-                "enum": ["one_to_one", "one_to_many", "many_to_one", "many_to_many"],
-            },
-        },
-        ("type",),
-    )
+        )
+        parameters = _object_schema(
+            {
+                name: deepcopy(value)
+                for name, value in input_properties.items()
+                if value.get("type") != "array"
+            }
+        )
+        branches.append(
+            _object_schema(
+                {
+                    "schema_version": {"type": "string", "enum": ["1.0"]},
+                    "workspace_id": deepcopy(_STRING_ID),
+                    "dataset_version_id": deepcopy(_STRING_ID),
+                    "tool_id": {"const": tool_id},
+                    "inputs": deepcopy(input_schema),
+                    "variables": variables,
+                    "parameters": parameters,
+                },
+                ("tool_id",),
+            )
+        )
+    return {"oneOf": branches, "x-tool-input-schemas": input_schemas}
 
 
 def build_tool_definitions(settings: Settings) -> tuple[dict[str, Any], ...]:
@@ -475,89 +478,10 @@ def _depth_exceeds(value: Any, maximum: int) -> bool:
     return False
 
 
-def _validate_schema(schema: Mapping[str, Any], value: Any, *, path: str) -> None:
-    alternatives = schema.get("oneOf")
-    if isinstance(alternatives, list):
-        matches = 0
-        for alternative in alternatives:
-            try:
-                _validate_schema(alternative, value, path=path)
-            except ValueError:
-                continue
-            matches += 1
-        if matches == 0:
-            raise ValueError(f"{path} does not match an allowed shape")
-        return
-    expected = schema.get("type")
-    if expected == "object":
-        if not isinstance(value, dict):
-            raise ValueError(f"{path} must be an object")
-        required = set(schema.get("required", ()))
-        if required - set(value):
-            raise ValueError(f"{path} is missing required fields")
-        properties = schema.get("properties", {})
-        additional = schema.get("additionalProperties", True)
-        for key, item in value.items():
-            child = properties.get(key)
-            if child is None:
-                if additional is False:
-                    raise ValueError(f"{path} has unexpected fields")
-                child = additional if isinstance(additional, Mapping) else None
-            if isinstance(child, Mapping):
-                _validate_schema(child, item, path=f"{path}.{key}")
-        maximum = schema.get("maxProperties")
-        if maximum is not None and len(value) > maximum:
-            raise ValueError(f"{path} contains too many fields")
-    elif expected == "array":
-        if not isinstance(value, list):
-            raise ValueError(f"{path} must be an array")
-        minimum = schema.get("minItems")
-        maximum = schema.get("maxItems")
-        if minimum is not None and len(value) < minimum:
-            raise ValueError(f"{path} contains too few items")
-        if maximum is not None and len(value) > maximum:
-            raise ValueError(f"{path} contains too many items")
-        item_schema = schema.get("items")
-        if isinstance(item_schema, Mapping):
-            for index, item in enumerate(value):
-                _validate_schema(item_schema, item, path=f"{path}[{index}]")
-    elif expected == "string":
-        if not isinstance(value, str):
-            raise ValueError(f"{path} must be a string")
-        if len(value) < int(schema.get("minLength", 0)):
-            raise ValueError(f"{path} is too short")
-        if len(value) > int(schema.get("maxLength", len(value))):
-            raise ValueError(f"{path} is too long")
-    elif expected == "integer":
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"{path} must be an integer")
-    elif expected == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{path} must be a number")
-        try:
-            if not math.isfinite(float(value)):
-                raise ValueError(f"{path} must be finite")
-        except OverflowError as exc:
-            raise ValueError(f"{path} must be finite") from exc
-    elif expected == "boolean" and not isinstance(value, bool):
-        raise ValueError(f"{path} must be a boolean")
-    if "enum" in schema and value not in schema["enum"]:
-        raise ValueError(f"{path} is outside the allowlist")
-    if expected in {"integer", "number"}:
-        if "minimum" in schema and value < schema["minimum"]:
-            raise ValueError(f"{path} is below the minimum")
-        if "maximum" in schema and value > schema["maximum"]:
-            raise ValueError(f"{path} exceeds the maximum")
-        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
-            raise ValueError(f"{path} is below the exclusive minimum")
-        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
-            raise ValueError(f"{path} exceeds the exclusive maximum")
-
-
 class StdioMcpServer:
-    def __init__(self, settings: Settings, services: ServiceContainer) -> None:
+    def __init__(self, settings: Settings, api: LoopbackApiClient) -> None:
         self.settings = settings
-        self.services = services
+        self.api = api
         self.tools = build_tool_definitions(settings)
         self.tool_map = {item["name"]: item for item in self.tools}
         self.max_frame_bytes = max(
@@ -565,43 +489,6 @@ class StdioMcpServer:
             4 * math.ceil(settings.max_upload_bytes / 3) + MAX_FRAME_OVERHEAD,
         )
         self.max_result_bytes = max(settings.max_execution_body_bytes, 65_536)
-
-    def _capabilities(self) -> dict[str, Any]:
-        def ready(probe: Any) -> bool:
-            try:
-                return bool(probe()["ok"])
-            except Exception:
-                return False
-
-        return {
-            "api_version": "v1",
-            "registry_version": REGISTRY_VERSION,
-            "capabilities": [dict(item) for item in CAPABILITY_REGISTRY],
-            "persistence": {
-                "required": True,
-                "sqlite": {
-                    "role": "metadata_control",
-                    "schema_version": 3,
-                    "ready": ready(self.services.metadata.integrity_status),
-                },
-                "duckdb": {
-                    "role": "analytical",
-                    "schema_version": 1,
-                    "ready": ready(self.services.analytics.integrity_status),
-                },
-                "artifacts": {
-                    "role": "immutable_bytes",
-                    "ready": ready(self.services.artifacts.integrity_status),
-                },
-            },
-            "execution": {
-                "durable_by_default": True,
-                "stateless_public_execution": False,
-            },
-            "datasets": {
-                "import_formats": ["csv", "tsv", "xlsx", "parquet", "jsonl", "inline"]
-            },
-        }
 
     @staticmethod
     def _tool_catalog() -> dict[str, Any]:
@@ -673,134 +560,139 @@ class StdioMcpServer:
         }
 
     def _invoke(self, name: str, arguments: dict[str, Any]) -> Any:
-        if name == "stats_get_capabilities":
-            return self._capabilities()
-        if name == "stats_create_workspace":
-            return self.services.workspaces.create(
-                arguments["name"], arguments.get("description", "")
-            )
-        if name == "stats_list_workspaces":
-            offset = arguments.get("offset", 0)
-            limit = arguments.get("limit", 100)
-            return {
-                "offset": offset,
-                "limit": limit,
-                "workspaces": self.services.workspaces.list(offset=offset, limit=limit),
-            }
-        if name == "stats_get_workspace":
-            item = self.services.workspaces.get(arguments["workspace_id"])
-            if item is None:
-                raise KeyError("workspace does not exist")
-            return item
-        if name == "stats_import_dataset":
-            content = arguments["content"]
-            if arguments["encoding"] == "base64":
-                try:
-                    payload = base64.b64decode(content.encode("ascii"), validate=True)
-                except (UnicodeEncodeError, ValueError) as exc:
-                    raise ValueError("content is not valid base64") from exc
-            else:
-                payload = content.encode("utf-8")
-            if len(payload) > self.settings.max_upload_bytes:
-                raise ValueError("upload exceeds configured maximum")
-            result = self.services.datasets.import_bytes(
-                workspace_id=arguments["workspace_id"],
-                name=arguments["name"],
-                filename=arguments["filename"],
-                payload=payload,
-            )
-            return self._dataset_result(result)
-        if name == "stats_list_datasets":
-            offset = arguments.get("offset", 0)
-            limit = arguments.get("limit", 100)
-            return {
-                "offset": offset,
-                "limit": limit,
-                "datasets": self.services.datasets.list(
-                    workspace_id=arguments.get("workspace_id"),
-                    offset=offset,
-                    limit=limit,
-                ),
-            }
-        if name == "stats_get_dataset":
-            item = self.services.datasets.get(arguments["dataset_version_id"])
-            if item is None:
-                raise KeyError("dataset version does not exist")
-            return item
-        if name == "stats_get_dataset_schema":
-            item = self.services.datasets.get(arguments["dataset_version_id"])
-            if item is None:
-                raise KeyError("dataset version does not exist")
-            return {
-                "dataset_version_id": arguments["dataset_version_id"],
-                "columns": item["columns"],
-            }
-        if name == "stats_profile_dataset":
-            return self.services.datasets.profile(arguments["dataset_version_id"])
-        if name == "stats_preview_dataset":
-            return self.services.datasets.preview(
-                arguments["dataset_version_id"],
-                offset=arguments.get("offset", 0),
-                limit=arguments.get("limit", 100),
-                sort_column_id=arguments.get("sort_column_id"),
-                descending=arguments.get("descending", False),
-            )
-        if name == "stats_transform_dataset":
-            result = self.services.datasets.transform(
-                arguments["dataset_version_id"], arguments["operation"]
-            )
-            return self._dataset_result(result)
-        if name == "stats_list_tools":
-            return self._tool_catalog()
-        if name == "stats_describe_tool":
-            return self._tool_detail(arguments["tool_id"])
-        if name == "stats_validate_run":
-            return self.services.runs.validate(arguments)
-        if name == "stats_run_tool":
-            original = _canonical(arguments).encode("utf-8")
-            return self.services.runs.execute(
-                arguments,
-                original_bytes=original,
-                actor="mcp",
-            )
-        if name == "stats_get_run":
-            return self.services.runs.get(arguments["run_id"])
-        if name == "stats_list_runs":
-            offset = arguments.get("offset", 0)
-            limit = arguments.get("limit", 100)
-            return {
-                "offset": offset,
-                "limit": limit,
-                "runs": self.services.runs.list(
-                    workspace_id=arguments.get("workspace_id"),
-                    tool_id=arguments.get("tool_id"),
-                    status=arguments.get("status"),
-                    offset=offset,
-                    limit=limit,
-                ),
-            }
-        if name == "stats_rerun":
-            return self.services.runs.rerun(arguments["run_id"], actor="mcp")
-        if name == "stats_list_run_artifacts":
-            offset = arguments.get("offset", 0)
-            limit = arguments.get("limit", MAX_ARTIFACT_LIST_LIMIT)
-            artifacts = self.services.runs.artifacts_for_run(arguments["run_id"])
-            return {
-                "run_id": arguments["run_id"],
-                "offset": offset,
-                "limit": limit,
-                "total": len(artifacts),
-                "artifacts": [
-                    self._artifact_metadata(item)
-                    for item in artifacts[offset : offset + limit]
-                ],
-            }
-        if name == "stats_export_artifact":
-            artifact = self.services.metadata.get_artifact(arguments["artifact_id"])
-            if artifact is None or artifact["run_id"] != arguments["run_id"]:
-                raise KeyError("artifact does not exist for run")
-            self.services.artifacts.verify(artifact)
-            return self._artifact_metadata(artifact)
+        try:
+            if name == "stats_get_capabilities":
+                return self.api.request("GET", "/api/v1/capabilities")
+            if name == "stats_create_workspace":
+                return self.api.request(
+                    "POST", "/api/v1/workspaces", json_body=arguments
+                )
+            if name == "stats_list_workspaces":
+                return self.api.request("GET", "/api/v1/workspaces", query=arguments)
+            if name == "stats_get_workspace":
+                workspace_id = quote(arguments["workspace_id"], safe="")
+                return self.api.request("GET", f"/api/v1/workspaces/{workspace_id}")
+            if name == "stats_import_dataset":
+                content = arguments["content"]
+                if arguments["encoding"] == "base64":
+                    try:
+                        payload = base64.b64decode(
+                            content.encode("ascii"), validate=True
+                        )
+                    except (UnicodeEncodeError, ValueError) as exc:
+                        raise ValueError("content is not valid base64") from exc
+                else:
+                    payload = content.encode("utf-8")
+                if len(payload) > self.settings.max_upload_bytes:
+                    raise ValueError("upload exceeds configured maximum")
+                result = self.api.request(
+                    "POST",
+                    "/api/v1/datasets/import",
+                    multipart=(
+                        {
+                            "workspace_id": arguments["workspace_id"],
+                            "name": arguments["name"],
+                        },
+                        arguments["filename"],
+                        payload,
+                    ),
+                )
+                return self._dataset_result(result)
+            if name == "stats_list_datasets":
+                return self.api.request("GET", "/api/v1/datasets", query=arguments)
+            if name == "stats_get_dataset":
+                version_id = quote(arguments["dataset_version_id"], safe="")
+                return self.api.request("GET", f"/api/v1/datasets/{version_id}")
+            if name == "stats_get_dataset_schema":
+                version_id = quote(arguments["dataset_version_id"], safe="")
+                return self.api.request("GET", f"/api/v1/datasets/{version_id}/schema")
+            if name == "stats_profile_dataset":
+                version_id = quote(arguments["dataset_version_id"], safe="")
+                return self.api.request("GET", f"/api/v1/datasets/{version_id}/profile")
+            if name == "stats_preview_dataset":
+                version_id = quote(arguments["dataset_version_id"], safe="")
+                query = {
+                    key: value
+                    for key, value in arguments.items()
+                    if key != "dataset_version_id"
+                }
+                return self.api.request(
+                    "GET", f"/api/v1/datasets/{version_id}/preview", query=query
+                )
+            if name == "stats_transform_dataset":
+                version_id = quote(arguments["dataset_version_id"], safe="")
+                result = self.api.request(
+                    "POST",
+                    f"/api/v1/datasets/{version_id}/transform",
+                    json_body=arguments["operation"],
+                )
+                return self._dataset_result(result)
+            if name == "stats_list_tools":
+                return self.api.request("GET", "/api/v1/tools")
+            if name == "stats_describe_tool":
+                tool_id = quote(arguments["tool_id"], safe="")
+                return self.api.request("GET", f"/api/v1/tools/{tool_id}")
+            if name == "stats_validate_run":
+                return self.api.request(
+                    "POST", "/api/v1/runs/validate", json_body=arguments
+                )
+            if name == "stats_run_tool":
+                return self.api.request("POST", "/api/v1/runs", json_body=arguments)
+            if name == "stats_get_run":
+                run_id = quote(arguments["run_id"], safe="")
+                return self.api.request("GET", f"/api/v1/runs/{run_id}")
+            if name == "stats_list_runs":
+                return self.api.request("GET", "/api/v1/runs", query=arguments)
+            if name == "stats_rerun":
+                run_id = quote(arguments["run_id"], safe="")
+                return self.api.request("POST", f"/api/v1/runs/{run_id}/rerun")
+            if name in {"stats_list_run_artifacts", "stats_export_artifact"}:
+                run_id = quote(arguments["run_id"], safe="")
+                payload = self.api.request("GET", f"/api/v1/runs/{run_id}/artifacts")
+                artifacts = payload["artifacts"]
+                if name == "stats_export_artifact":
+                    artifact = next(
+                        (
+                            item
+                            for item in artifacts
+                            if item["artifact_id"] == arguments["artifact_id"]
+                        ),
+                        None,
+                    )
+                    if artifact is None:
+                        raise KeyError("artifact does not exist for run")
+                    return self._artifact_metadata(artifact)
+                offset = arguments.get("offset", 0)
+                limit = arguments.get("limit", MAX_ARTIFACT_LIST_LIMIT)
+                return {
+                    "run_id": arguments["run_id"],
+                    "offset": offset,
+                    "limit": limit,
+                    "total": len(artifacts),
+                    "artifacts": [
+                        self._artifact_metadata(item)
+                        for item in artifacts[offset : offset + limit]
+                    ],
+                }
+        except ApiResponseError as exc:
+            if (
+                name == "stats_run_tool"
+                and exc.status == 422
+                and isinstance(exc.payload, dict)
+                and exc.payload.get("status") == "rejected"
+            ):
+                return {
+                    key: value for key, value in exc.payload.items() if key != "detail"
+                }
+            if exc.status == 404:
+                raise KeyError("requested resource does not exist") from exc
+            if exc.status in {409, 413, 422}:
+                raise ValueError("canonical API rejected the request") from exc
+            raise McpError(
+                -32603,
+                "Canonical Stats API could not complete the operation.",
+                data_code="api_error",
+            ) from exc
         raise McpError(-32602, "Unknown tool.", data_code="unknown_tool")
 
     def _bounded_result(self, value: Any) -> Any:
@@ -829,13 +721,13 @@ class StdioMcpServer:
         if definition is None:
             raise McpError(-32602, "Unknown tool.", data_code="unknown_tool")
         try:
-            if name != "stats_run_tool":
-                _validate_schema(definition["inputSchema"], arguments, path="arguments")
-            elif (
-                len(_canonical(arguments).encode("utf-8"))
+            if (
+                name == "stats_run_tool"
+                and len(_canonical(arguments).encode("utf-8"))
                 > self.settings.max_execution_body_bytes
             ):
                 raise ValueError("run request exceeds configured maximum")
+            _validate_schema(definition["inputSchema"], arguments, path="arguments")
             result = self._bounded_result(self._invoke(name, arguments))
         except McpError:
             raise
@@ -988,17 +880,17 @@ class StdioMcpServer:
 
 def main() -> int:
     settings = get_settings()
-    services: ServiceContainer | None = None
     try:
-        services = ServiceContainer.build(settings)
-        return StdioMcpServer(settings, services).serve()
+        maximum_response_bytes = max(settings.max_execution_body_bytes, 65_536)
+        api = LoopbackApiClient(
+            settings.mcp_api_base_url,
+            maximum_response_bytes=maximum_response_bytes,
+        )
+        return StdioMcpServer(settings, api).serve()
     except (KeyboardInterrupt, BrokenPipeError):
         return 0
     except Exception:
         return 1
-    finally:
-        if services is not None:
-            services.close()
 
 
 if __name__ == "__main__":

@@ -69,6 +69,7 @@ class Settings:
     max_memory_bytes: int = 536_870_912
     recovery_grace_seconds: int = 300
     write_barrier_timeout_seconds: int = 30
+    mcp_api_base_url: str = "http://127.0.0.1:18181"
 
     def __post_init__(self) -> None:
         _deployment_identity(
@@ -192,5 +193,8 @@ def get_settings() -> Settings:
         recovery_grace_seconds=_integer_env("BMS_STATS_RECOVERY_GRACE_SECONDS", 300),
         write_barrier_timeout_seconds=_integer_env(
             "BMS_STATS_WRITE_BARRIER_TIMEOUT_SECONDS", 30
+        ),
+        mcp_api_base_url=os.environ.get(
+            "BMS_STATS_API_BASE_URL", "http://127.0.0.1:18181"
         ),
     )
