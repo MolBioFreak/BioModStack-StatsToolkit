@@ -103,23 +103,99 @@ class AnalyticsStore:
         self._upgrade_registry_receipts()
 
     def _upgrade_registry_receipts(self) -> None:
-        """Add fail-closed receipt columns to databases from the prior candidate."""
+        """Backfill exact-prior receipt columns from authoritative relations."""
         upgrades = (
             ("bms_dataset_registry", "content_fingerprint"),
             ("bms_run_input_registry", "schema_fingerprint"),
             ("bms_run_output_registry", "content_fingerprint"),
         )
-        for table, column in upgrades:
-            present = self._connection.execute(
-                "SELECT 1 FROM information_schema.columns "
-                "WHERE table_schema='main' AND table_name=? AND column_name=?",
-                [table, column],
-            ).fetchone()
-            if present is None:
-                self._connection.sql(
-                    f"ALTER TABLE {self._quoted(table)} "
-                    f"ADD COLUMN {self._quoted(column)} VARCHAR"
+        needs_backfill = False
+        self._connection.sql("BEGIN TRANSACTION")
+        try:
+            for table, column in upgrades:
+                present = self._connection.execute(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema='main' AND table_name=? AND column_name=?",
+                    [table, column],
+                ).fetchone()
+                if present is None:
+                    self._connection.sql(
+                        f"ALTER TABLE {self._quoted(table)} "
+                        f"ADD COLUMN {self._quoted(column)} VARCHAR"
+                    )
+                    needs_backfill = True
+                null_count = int(
+                    self._connection.execute(
+                        f"SELECT count(*) FROM {self._quoted(table)} "
+                        f"WHERE {self._quoted(column)} IS NULL"
+                    ).fetchone()[0]
                 )
+                needs_backfill = needs_backfill or null_count > 0
+            if not needs_backfill:
+                self._connection.sql("COMMIT")
+                return
+
+            registries = (
+                ("bms_dataset_registry", "row_count", "column_count"),
+                ("bms_run_input_registry", "item_count", None),
+                ("bms_run_output_registry", "item_count", None),
+            )
+            for table, row_field, column_field in registries:
+                selected = [
+                    "relation_name",
+                    row_field,
+                    "schema_fingerprint",
+                    "content_fingerprint",
+                ]
+                if column_field is not None:
+                    selected.append(column_field)
+                rows = self._connection.execute(
+                    "SELECT "
+                    + ",".join(self._quoted(field) for field in selected)
+                    + f" FROM {self._quoted(table)}"
+                ).fetchall()
+                for row in rows:
+                    relation = str(row[0])
+                    actual = self._relation_fingerprints(relation)
+                    expected_rows = int(row[1])
+                    expected_schema = row[2]
+                    expected_content = row[3]
+                    if actual["row_count"] != expected_rows:
+                        raise ValueError("registered row count contradicts relation")
+                    if (
+                        expected_schema is not None
+                        and expected_schema != actual["schema_fingerprint"]
+                    ):
+                        raise ValueError(
+                            "registered schema receipt contradicts relation"
+                        )
+                    if (
+                        expected_content is not None
+                        and expected_content != actual["content_fingerprint"]
+                    ):
+                        raise ValueError(
+                            "registered content receipt contradicts relation"
+                        )
+                    if column_field is not None and actual["column_count"] != int(
+                        row[4]
+                    ):
+                        raise ValueError("registered column count contradicts relation")
+                    self._connection.execute(
+                        f"UPDATE {self._quoted(table)} SET "
+                        "schema_fingerprint=?,content_fingerprint=? "
+                        "WHERE relation_name=?",
+                        [
+                            actual["schema_fingerprint"],
+                            actual["content_fingerprint"],
+                            relation,
+                        ],
+                    )
+            self._connection.sql("COMMIT")
+        except Exception as exc:
+            self._connection.sql("ROLLBACK")
+            raise RuntimeError(
+                "unable to backfill analytical registry receipts from authoritative relations"
+            ) from exc
 
     @staticmethod
     def _relation(prefix: str, *identity: str) -> str:
@@ -193,6 +269,105 @@ class AnalyticsStore:
             "schema_fingerprint": schema_fingerprint,
             "content_fingerprint": content_fingerprint,
         }
+
+    @staticmethod
+    def _rewrite_arrow_identities(
+        table: pa.Table, replacements: Mapping[str, str]
+    ) -> pa.Table:
+        rewritten = table
+        for name in ("workspace_id", "dataset_version_id", "run_id", "artifact_id"):
+            if name not in rewritten.column_names:
+                continue
+            index = rewritten.column_names.index(name)
+            column = rewritten.column(index)
+            values = [
+                replacements.get(str(value), str(value)) if value is not None else None
+                for value in column.to_pylist()
+            ]
+            rewritten = rewritten.set_column(
+                index, name, pa.array(values, type=column.type)
+            )
+        if "row_locator" in rewritten.column_names:
+            index = rewritten.column_names.index("row_locator")
+            column = rewritten.column(index)
+            values = []
+            for value in column.to_pylist():
+                text = str(value) if value is not None else None
+                if text is not None:
+                    for source, target in replacements.items():
+                        if text.startswith(source + ":"):
+                            text = target + text[len(source) :]
+                            break
+                values.append(text)
+            rewritten = rewritten.set_column(
+                index, "row_locator", pa.array(values, type=column.type)
+            )
+        return rewritten
+
+    @staticmethod
+    def _portable_parquet_bytes(table: pa.Table) -> bytes:
+        sink = pa.BufferOutputStream()
+        pq.write_table(
+            table.combine_chunks(),
+            sink,
+            compression="NONE",
+            use_dictionary=False,
+            write_statistics=True,
+        )
+        return sink.getvalue().to_pybytes()
+
+    def remap_portable_parquet(
+        self, payload: bytes, replacements: Mapping[str, str]
+    ) -> bytes:
+        """Rewrite identity-bearing columns in one verified portable Parquet object."""
+        try:
+            table = pq.read_table(pa.BufferReader(payload))
+        except Exception as exc:
+            raise ValueError("portable artifact is not readable Parquet") from exc
+        return self._portable_parquet_bytes(
+            self._rewrite_arrow_identities(table, replacements)
+        )
+
+    def remap_portable_relation(
+        self,
+        descriptor: Mapping[str, Any],
+        payload: bytes,
+        replacements: Mapping[str, str],
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Rewrite relation rows and recompute receipts from target-authoritative bytes."""
+        try:
+            table = pq.read_table(pa.BufferReader(payload))
+        except Exception as exc:
+            raise ValueError(
+                "portable bundle relation is not readable Parquet"
+            ) from exc
+        table = self._rewrite_arrow_identities(table, replacements)
+        rewritten_payload = self._portable_parquet_bytes(table)
+        probe = "bms_portable_receipt_probe"
+        with self._lock:
+            self._connection.sql("BEGIN TRANSACTION")
+            try:
+                self._materialize_arrow(probe, table)
+                fingerprints = self._relation_fingerprints(probe)
+                self._connection.sql("ROLLBACK")
+            except Exception:
+                self._connection.sql("ROLLBACK")
+                raise
+        rewritten = dict(descriptor)
+        for field in (
+            "row_count",
+            "schema_fingerprint",
+            "content_fingerprint",
+        ):
+            rewritten[field] = fingerprints[field]
+        if rewritten.get("registry_type") == "dataset":
+            rewritten["column_count"] = fingerprints["column_count"]
+        return rewritten_payload, rewritten
+
+    def relation_registered(self, relation: str) -> bool:
+        """Return whether a generated relation identity is already occupied."""
+        with self._lock:
+            return self._known_relation(relation)
 
     def register_dataset(
         self,
@@ -647,7 +822,7 @@ class AnalyticsStore:
             yield
 
     def integrity_status(self) -> dict[str, Any]:
-        """Perform bounded live query and exact internal catalog checks."""
+        """Validate catalogs and every registered relation receipt."""
         with self._lock:
             probe = int(self._connection.sql("SELECT 1").fetchone()[0])
             version_rows = self._connection.sql(
@@ -666,8 +841,28 @@ class AnalyticsStore:
                     "WHERE table_schema='main'"
                 ).fetchall()
             }
-            ok = probe == 1 and version_rows == [(1,)] and required <= tables
-            return {"ok": ok, "schema_version": 1}
+            catalog_ok = probe == 1 and version_rows == [(1,)] and required <= tables
+            checks: list[dict[str, Any]] = []
+            if required <= tables:
+                registered = self._connection.sql(
+                    """SELECT relation_name,row_count FROM bms_dataset_registry
+                       UNION ALL
+                       SELECT relation_name,item_count FROM bms_run_input_registry
+                       UNION ALL
+                       SELECT relation_name,item_count FROM bms_run_output_registry
+                       ORDER BY relation_name"""
+                ).fetchall()
+                checks = [
+                    self.verify_relation(str(relation), expected_rows=int(row_count))
+                    for relation, row_count in registered
+                ]
+            issues = [check for check in checks if not check["ok"]]
+            return {
+                "ok": catalog_ok and not issues,
+                "schema_version": 1,
+                "relations_checked": len(checks),
+                "issues": issues,
+            }
 
     def export_relation_parquet(self, relation: str) -> bytes:
         with self._lock:

@@ -51,6 +51,17 @@ PORTABLE_TABLES = (
     "idempotency_claims",
     "audit_records",
 )
+PORTABLE_ID_COLUMNS = {
+    "workspaces": "workspace_id",
+    "sources": "source_id",
+    "datasets": "dataset_id",
+    "dataset_versions": "dataset_version_id",
+    "columns": "column_record_id",
+    "runs": "run_id",
+    "artifacts": "artifact_id",
+    "run_events": "event_id",
+    "audit_records": "audit_id",
+}
 
 
 def utc_now() -> str:
@@ -2082,6 +2093,38 @@ class MetadataStore:
                 "SELECT * FROM portable_imports WHERE idempotency_key=?", (key,)
             ).fetchone()
         return self._row(row)
+
+    def get_portable_import_by_bundle(
+        self, bundle_sha256: str
+    ) -> dict[str, Any] | None:
+        with self._connect(readonly=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM portable_imports WHERE bundle_sha256=? "
+                "ORDER BY created_at LIMIT 1",
+                (bundle_sha256,),
+            ).fetchone()
+        return self._row(row)
+
+    def portable_identity_exists(self, entity_type: str, durable_id: str) -> bool:
+        """Check one allowlisted globally durable identity during import planning."""
+        column = PORTABLE_ID_COLUMNS.get(entity_type)
+        if column is None:
+            raise ValueError("unknown portable durable identity class")
+        with self._connect(readonly=True) as connection:
+            row = connection.execute(
+                f"SELECT 1 FROM {entity_type} WHERE {column}=?", (durable_id,)
+            ).fetchone()
+        return row is not None
+
+    def list_portable_id_mappings(self, import_id: str) -> list[dict[str, Any]]:
+        """Expose source-to-target provenance for one completed portable import."""
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                "SELECT entity_type,source_id,target_id FROM portable_id_mappings "
+                "WHERE import_id=? ORDER BY entity_type,source_id",
+                (import_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def publish_portable_import(
         self,

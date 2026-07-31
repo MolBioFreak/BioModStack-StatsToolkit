@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import inspect
+import json
 from pathlib import Path
 import stat
 
+import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -115,3 +118,208 @@ def test_query_surface_rejects_unknown_identifiers_and_has_no_sql_argument(
     with pytest.raises((KeyError, ValueError)):
         store.query_relation("x; ATTACH DATABASE '/tmp/x'")
     assert not hasattr(store, "execute")
+
+
+def _legacy_relation(prefix: str, *identity: str) -> str:
+    digest = hashlib.sha256("\x00".join(identity).encode()).hexdigest()[:24]
+    return f"{prefix}_{digest}"
+
+
+def _legacy_fingerprints(
+    connection: duckdb.DuckDBPyConnection, relation: str
+) -> tuple[str, str]:
+    described = connection.sql(f'DESCRIBE "{relation}"').fetchall()
+    schema = [
+        {
+            "name": str(row[0]),
+            "physical_type": str(row[1]),
+            "nullable": str(row[2]).upper() == "YES",
+        }
+        for row in described
+    ]
+    schema_fingerprint = hashlib.sha256(
+        json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    table = connection.sql(f'SELECT * FROM "{relation}"').to_arrow_table()
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table.combine_chunks())
+    content_fingerprint = hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
+    return schema_fingerprint, content_fingerprint
+
+
+def _exact_prior_registry_database(
+    path: Path, *, omit_output_relation: bool = False
+) -> dict[str, str]:
+    connection = duckdb.connect(str(path))
+    dataset_relation = _legacy_relation("ds", "dsv_legacy")
+    input_relation = _legacy_relation("ri", "run_legacy", "primary")
+    output_relation = _legacy_relation("ro", "run_legacy", "summary")
+    try:
+        connection.sql(
+            "CREATE TABLE bms_schema_version(version INTEGER PRIMARY KEY, applied_at VARCHAR NOT NULL)"
+        )
+        connection.execute("INSERT INTO bms_schema_version VALUES (1, 'legacy')")
+        connection.sql(
+            """CREATE TABLE bms_dataset_registry (
+                   dataset_version_id VARCHAR PRIMARY KEY,
+                   workspace_id VARCHAR NOT NULL,
+                   relation_name VARCHAR NOT NULL UNIQUE,
+                   parquet_sha256 VARCHAR NOT NULL,
+                   row_count BIGINT NOT NULL,
+                   column_count BIGINT NOT NULL,
+                   schema_fingerprint VARCHAR NOT NULL,
+                   registered_at VARCHAR NOT NULL)"""
+        )
+        connection.sql(
+            """CREATE TABLE bms_run_input_registry (
+                   run_id VARCHAR NOT NULL,
+                   logical_role VARCHAR NOT NULL,
+                   relation_name VARCHAR NOT NULL UNIQUE,
+                   source_dataset_version_id VARCHAR,
+                   item_count BIGINT NOT NULL,
+                   content_fingerprint VARCHAR NOT NULL,
+                   PRIMARY KEY(run_id, logical_role))"""
+        )
+        connection.sql(
+            """CREATE TABLE bms_run_output_registry (
+                   run_id VARCHAR NOT NULL,
+                   output_name VARCHAR NOT NULL,
+                   output_type VARCHAR NOT NULL,
+                   relation_name VARCHAR NOT NULL UNIQUE,
+                   parquet_sha256 VARCHAR,
+                   item_count BIGINT NOT NULL,
+                   schema_fingerprint VARCHAR NOT NULL,
+                   PRIMARY KEY(run_id, output_name))"""
+        )
+        connection.sql(
+            f'CREATE TABLE "{dataset_relation}" AS SELECT 1::BIGINT AS x, 2.5::DOUBLE AS y'
+        )
+        connection.sql(
+            f'''CREATE TABLE "{input_relation}" AS
+                SELECT 'run_legacy:primary:0'::VARCHAR AS row_locator,
+                       'run_legacy'::VARCHAR AS run_id,
+                       'dsv_legacy'::VARCHAR AS source_dataset_version_id'''
+        )
+        if not omit_output_relation:
+            connection.sql(
+                f'CREATE TABLE "{output_relation}" AS SELECT 42::BIGINT AS value'
+            )
+        dataset_schema, _ = _legacy_fingerprints(connection, dataset_relation)
+        _, input_content = _legacy_fingerprints(connection, input_relation)
+        output_schema = "0" * 64
+        if not omit_output_relation:
+            output_schema, _ = _legacy_fingerprints(connection, output_relation)
+        connection.execute(
+            "INSERT INTO bms_dataset_registry VALUES (?,?,?,?,?,?,?,?)",
+            [
+                "dsv_legacy",
+                "ws_legacy",
+                dataset_relation,
+                "a" * 64,
+                1,
+                2,
+                dataset_schema,
+                "legacy",
+            ],
+        )
+        connection.execute(
+            "INSERT INTO bms_run_input_registry VALUES (?,?,?,?,?,?)",
+            [
+                "run_legacy",
+                "primary",
+                input_relation,
+                "dsv_legacy",
+                1,
+                input_content,
+            ],
+        )
+        connection.execute(
+            "INSERT INTO bms_run_output_registry VALUES (?,?,?,?,?,?,?)",
+            [
+                "run_legacy",
+                "summary",
+                "table",
+                output_relation,
+                "b" * 64,
+                1,
+                output_schema,
+            ],
+        )
+    finally:
+        connection.close()
+    return {
+        "dataset": dataset_relation,
+        "run_input": input_relation,
+        "run_output": output_relation,
+    }
+
+
+def test_exact_prior_registry_schema_backfills_receipts_from_relations(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "prior.duckdb"
+    relations = _exact_prior_registry_database(path)
+
+    store = analytics_class()(path)
+    try:
+        status = store.integrity_status()
+        assert status["ok"] is True
+        for relation in relations.values():
+            receipt = store.verify_relation(relation, expected_rows=1)
+            assert receipt["ok"] is True
+            assert len(receipt["schema_fingerprint"]) == 64
+            assert len(receipt["content_fingerprint"]) == 64
+    finally:
+        store.close()
+
+    connection = duckdb.connect(str(path), read_only=True)
+    try:
+        for table, column in (
+            ("bms_dataset_registry", "content_fingerprint"),
+            ("bms_run_input_registry", "schema_fingerprint"),
+            ("bms_run_output_registry", "content_fingerprint"),
+        ):
+            assert (
+                connection.execute(
+                    f'SELECT count(*) FROM "{table}" WHERE "{column}" IS NULL'
+                ).fetchone()[0]
+                == 0
+            )
+    finally:
+        connection.close()
+
+
+def test_prior_registry_upgrade_fails_closed_when_relation_is_missing(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "missing.duckdb"
+    _exact_prior_registry_database(path, omit_output_relation=True)
+    with pytest.raises(RuntimeError, match="backfill.*receipt|receipt.*backfill"):
+        analytics_class()(path)
+
+
+def test_integrity_status_verifies_receipts_for_every_registry_relation(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "tampered.duckdb"
+    relations = _exact_prior_registry_database(path)
+    migrated = analytics_class()(path)
+    migrated.close()
+    connection = duckdb.connect(str(path))
+    try:
+        for relation in relations.values():
+            connection.execute(f'ALTER TABLE "{relation}" ADD COLUMN tampered BIGINT')
+    finally:
+        connection.close()
+
+    store = analytics_class()(path)
+    try:
+        status = store.integrity_status()
+        assert status["ok"] is False
+        rendered = json.dumps(status, sort_keys=True)
+        for relation in relations.values():
+            assert relation in rendered
+            assert store.verify_relation(relation, expected_rows=1)["ok"] is False
+    finally:
+        store.close()

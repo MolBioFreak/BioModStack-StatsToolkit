@@ -187,6 +187,299 @@ def test_nonempty_workspace_round_trip_replay_and_canonical_export(
         target.close()
 
 
+def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
+    tmp_path: Path,
+) -> None:
+    services = ServiceContainer.build(settings_for(tmp_path / "collisions"))
+    try:
+        workspace_id, version_id, run_id = populated(services)
+        rejected = services.runs.execute(
+            {
+                "workspace_id": workspace_id,
+                "tool_id": "unknown.tool",
+                "inputs": {},
+            }
+        )
+        rejected_run_id = str(rejected["run_id"])
+        idempotent = services.runs.execute(
+            {
+                "workspace_id": workspace_id,
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [3.0, 4.0, 5.0], "population_mean": 4.0},
+            },
+            idempotency_key="portable-canonical-hash",
+        )
+        idempotent_run_id = str(idempotent["run_id"])
+        value_column = next(
+            row
+            for row in services.metadata.list_columns(version_id)
+            if row["source_name"] == "value"
+        )
+        transformed = services.datasets.transform(
+            version_id,
+            {
+                "type": "filter",
+                "column_id": value_column["column_id"],
+                "operator": "gte",
+                "value": 9,
+            },
+        )
+        assert transformed["parent_version_id"] == version_id
+        dataset_bound = services.runs.execute(
+            {
+                "workspace_id": workspace_id,
+                "dataset_version_id": version_id,
+                "tool_id": "inference.one_sample_t",
+                "variables": {"values": [value_column["column_id"]]},
+                "parameters": {"population_mean": 9.0},
+            }
+        )
+        dataset_bound_run_id = str(dataset_bound["run_id"])
+        source_snapshot = services.metadata.export_workspace_snapshot(workspace_id)
+        source_relations = {
+            str(row["duckdb_relation_key"])
+            for table in ("dataset_versions", "run_inputs", "run_outputs")
+            for row in source_snapshot["tables"][table]
+            if row.get("duckdb_relation_key") is not None
+        }
+        export = services.portable.export_workspace(workspace_id)
+        payload = bundle_bytes(services, export["artifact_id"])
+
+        imported = services.portable.import_workspace(
+            payload, idempotency_key="all-collisions"
+        )
+        assert imported["workspace_id"] != workspace_id
+        mappings = services.metadata.list_portable_id_mappings(imported["import_id"])
+        by_type = {
+            (row["entity_type"], row["source_id"]): row["target_id"] for row in mappings
+        }
+        for entity_type, table, field in (
+            ("workspaces", "workspaces", "workspace_id"),
+            ("sources", "sources", "source_id"),
+            ("datasets", "datasets", "dataset_id"),
+            ("dataset_versions", "dataset_versions", "dataset_version_id"),
+            ("columns", "columns", "column_record_id"),
+            ("runs", "runs", "run_id"),
+            ("artifacts", "artifacts", "artifact_id"),
+            ("run_events", "run_events", "event_id"),
+            ("audit_records", "audit_records", "audit_id"),
+        ):
+            for row in source_snapshot["tables"][table]:
+                source_id = str(row[field])
+                assert by_type[(entity_type, source_id)] != source_id
+
+        target_workspace_id = by_type[("workspaces", workspace_id)]
+        target_version_id = by_type[("dataset_versions", version_id)]
+        target_run_id = by_type[("runs", run_id)]
+        target_rejected_run_id = by_type[("runs", rejected_run_id)]
+        target_idempotent_run_id = by_type[("runs", idempotent_run_id)]
+        target_dataset_bound_run_id = by_type[("runs", dataset_bound_run_id)]
+        assert imported["workspace_id"] == target_workspace_id
+
+        restored_dataset = services.datasets.get(target_version_id)
+        assert restored_dataset is not None
+        assert restored_dataset["workspace_id"] == target_workspace_id
+        assert restored_dataset["dataset_version_id"] == target_version_id
+
+        restored = services.runs.get(target_run_id)
+        assert restored["workspace_id"] == target_workspace_id
+        assert restored["run_id"] == target_run_id
+        assert restored["request"]["workspace_id"] == target_workspace_id
+        source_completed = next(
+            row for row in source_snapshot["tables"]["runs"] if row["run_id"] == run_id
+        )
+        assert (
+            restored["storage_receipt"]["artifact_id"]
+            == by_type[("artifacts", source_completed["result_artifact_id"])]
+        )
+        restored_error = services.runs.get(target_rejected_run_id)
+        assert restored_error["workspace_id"] == target_workspace_id
+        assert restored_error["run_id"] == target_rejected_run_id
+        source_rejected = next(
+            row
+            for row in source_snapshot["tables"]["runs"]
+            if row["run_id"] == rejected_run_id
+        )
+        assert (
+            restored_error["error_storage_receipt"]["artifact_id"]
+            == by_type[("artifacts", source_rejected["error_artifact_id"])]
+        )
+
+        imported_snapshot = services.metadata.export_workspace_snapshot(
+            target_workspace_id
+        )
+        artifacts_by_id = {
+            str(row["artifact_id"]): row
+            for row in imported_snapshot["tables"]["artifacts"]
+        }
+        runs_by_id = {
+            str(row["run_id"]): row for row in imported_snapshot["tables"]["runs"]
+        }
+        parameters_by_run: dict[str, list[dict[str, Any]]] = {}
+        for parameter in imported_snapshot["tables"]["run_parameters"]:
+            parameters_by_run.setdefault(str(parameter["run_id"]), []).append(parameter)
+        for mapped_run_id in (
+            target_run_id,
+            target_idempotent_run_id,
+            target_dataset_bound_run_id,
+        ):
+            run_row = runs_by_id[mapped_run_id]
+            original_artifact = artifacts_by_id[
+                str(run_row["original_request_artifact_id"])
+            ]
+            original_request = json.loads(
+                services.artifacts.read_verified(original_artifact)
+            )
+            if "inputs" in original_request:
+                canonical_inputs = original_request["inputs"]
+            else:
+                normalized_artifact = artifacts_by_id[
+                    str(run_row["normalized_request_artifact_id"])
+                ]
+                normalized_request = json.loads(
+                    services.artifacts.read_verified(normalized_artifact)
+                )
+                selected = set(original_request["parameters"])
+                selected.update(
+                    str(parameter["name"])
+                    for parameter in parameters_by_run[mapped_run_id]
+                    if parameter["source"] == "dataset_bound"
+                )
+                canonical_inputs = {
+                    name: normalized_request["inputs"][name]
+                    for name in sorted(selected)
+                }
+            canonical_request = {
+                "schema_version": "1.0",
+                "workspace_id": target_workspace_id,
+                "dataset_version_id": run_row["dataset_version_id"],
+                "tool_id": run_row["tool_id"],
+                "inputs": canonical_inputs,
+                "rerun_of_run_id": run_row["rerun_of_run_id"],
+            }
+            assert (
+                run_row["canonical_request_hash"]
+                == hashlib.sha256(
+                    json.dumps(
+                        canonical_request, sort_keys=True, separators=(",", ":")
+                    ).encode()
+                ).hexdigest()
+            )
+        rejected_row = runs_by_id[target_rejected_run_id]
+        assert (
+            rejected_row["canonical_request_hash"]
+            == rejected_row["original_request_hash"]
+        )
+        imported_claim = next(
+            row
+            for row in imported_snapshot["tables"]["idempotency_claims"]
+            if row["run_id"] == target_idempotent_run_id
+        )
+        assert imported_claim["scope"] == f"runs:{target_workspace_id}"
+        assert (
+            imported_claim["canonical_request_hash"]
+            == runs_by_id[target_idempotent_run_id]["canonical_request_hash"]
+        )
+        imported_claim_replay = services.runs.execute(
+            {
+                "workspace_id": target_workspace_id,
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [3.0, 4.0, 5.0], "population_mean": 4.0},
+            },
+            idempotency_key="portable-canonical-hash",
+        )
+        assert imported_claim_replay["run_id"] == target_idempotent_run_id
+
+        target_relations = {
+            str(row["duckdb_relation_key"])
+            for table in ("dataset_versions", "run_inputs", "run_outputs")
+            for row in imported_snapshot["tables"][table]
+            if row.get("duckdb_relation_key") is not None
+        }
+        assert target_relations.isdisjoint(source_relations)
+        for relation in target_relations:
+            matching = next(
+                row
+                for table in ("dataset_versions", "run_inputs", "run_outputs")
+                for row in imported_snapshot["tables"][table]
+                if row.get("duckdb_relation_key") == relation
+            )
+            receipt = services.analytics.verify_relation(
+                relation,
+                expected_rows=int(
+                    matching.get("row_count", matching.get("item_count", 0))
+                ),
+            )
+            assert receipt["ok"] is True
+            if receipt["registry_type"] == "run_input":
+                assert {
+                    row["run_id"]
+                    for row in services.analytics.query_relation(relation, limit=500)
+                } == {receipt["run_id"]}
+
+        forbidden_identity_values = {
+            workspace_id,
+            run_id,
+            rejected_run_id,
+            version_id,
+            *[
+                str(row["artifact_id"])
+                for row in source_snapshot["tables"]["artifacts"]
+            ],
+        }
+
+        def identity_values(value: object, key: str | None = None) -> set[str]:
+            identity_keys = {
+                "workspace_id",
+                "run_id",
+                "rerun_of_run_id",
+                "dataset_version_id",
+                "parent_version_id",
+                "current_dataset_version_id",
+                "artifact_id",
+                "dataset_manifest_artifact_id",
+            }
+            if isinstance(value, dict):
+                found: set[str] = set()
+                for item_key, item in value.items():
+                    found.update(identity_values(item, str(item_key)))
+                return found
+            if isinstance(value, list):
+                found = set()
+                for item in value:
+                    found.update(identity_values(item, key))
+                return found
+            return {str(value)} if key in identity_keys and value is not None else set()
+
+        for artifact in imported_snapshot["tables"]["artifacts"]:
+            if (
+                artifact["media_type"] != "application/json"
+                or artifact["kind"] == "source"
+            ):
+                continue
+            decoded = json.loads(services.artifacts.read_verified(artifact))
+            assert identity_values(decoded).isdisjoint(forbidden_identity_values)
+
+        replay = services.portable.import_workspace(
+            payload, idempotency_key="all-collisions"
+        )
+        assert replay == {**imported, "replayed": True}
+        before = (
+            services.metadata.table_counts(),
+            services.analytics.registry_status(),
+            set(services.artifacts.inventory()),
+        )
+        with pytest.raises(ValueError, match="conflict"):
+            services.portable.import_workspace(payload, idempotency_key="new-key")
+        assert (
+            services.metadata.table_counts(),
+            services.analytics.registry_status(),
+            set(services.artifacts.inventory()),
+        ) == before
+    finally:
+        services.close()
+
+
 @pytest.mark.parametrize(
     "mutation", ["payload", "manifest_hash", "manifest_schema", "extra"]
 )
