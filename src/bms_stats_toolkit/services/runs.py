@@ -32,6 +32,7 @@ from bms_stats_toolkit.persistence.metadata import (
     new_id,
     utc_now,
 )
+from bms_stats_toolkit.services.coordination import MutationGate
 
 if TYPE_CHECKING:
     from bms_stats_toolkit.services.datasets import DatasetService
@@ -174,12 +175,14 @@ class RunService:
         *,
         application_version: str,
         datasets: DatasetService | None = None,
+        coordination: MutationGate | None = None,
     ) -> None:
         self.metadata = metadata
         self.artifacts = artifacts
         self.analytics = analytics
         self.application_version = application_version
         self.datasets = datasets
+        self.coordination = coordination or MutationGate(timeout_seconds=30)
 
     def normalize(
         self,
@@ -447,7 +450,11 @@ class RunService:
             legacy=True,
         )
 
-    def execute(
+    def execute(self, request: Mapping[str, Any], **kwargs: Any) -> dict[str, Any]:
+        with self.coordination.mutation():
+            return self._execute(request, **kwargs)
+
+    def _execute(
         self,
         request: Mapping[str, Any],
         *,
@@ -959,6 +966,8 @@ class RunService:
         run = self.metadata.get_run(run_id)
         if run is None:
             raise KeyError("run does not exist")
+        if run["status"] == "recovery_required":
+            return self._run_summary(run)
         artifact_id = run["result_artifact_id"] or run["error_artifact_id"]
         if not artifact_id:
             return self._run_summary(run)

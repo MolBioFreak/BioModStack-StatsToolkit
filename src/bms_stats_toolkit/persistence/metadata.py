@@ -784,6 +784,17 @@ class MetadataStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_nonterminal_runs_before(self, cutoff: str) -> list[dict[str, Any]]:
+        """Return only stale active runs for the explicit reconciler owner."""
+        placeholders = ",".join("?" for _ in TERMINAL_STATUSES)
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                f"SELECT * FROM runs WHERE status NOT IN ({placeholders}) "
+                "AND created_at < ? ORDER BY created_at,run_id LIMIT 500",
+                [*sorted(TERMINAL_STATUSES), cutoff],
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def record_run_parameters(
         self, run_id: str, parameters: Sequence[Mapping[str, Any]]
     ) -> None:
@@ -948,6 +959,49 @@ class MetadataStore:
                 (run_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_all_artifacts(self) -> list[dict[str, Any]]:
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                "SELECT * FROM artifacts ORDER BY relative_path,artifact_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def table_counts(self) -> dict[str, int]:
+        """Return fixed-schema counts without exposing a free-form SQL surface."""
+        tables = (
+            "workspaces",
+            "sources",
+            "datasets",
+            "dataset_versions",
+            "columns",
+            "runs",
+            "run_inputs",
+            "run_outputs",
+            "artifacts",
+            "run_events",
+            "import_operations",
+            "audit_records",
+        )
+        with self._connect(readonly=True) as connection:
+            return {
+                table: int(
+                    connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                )
+                for table in tables
+            }
+
+    def relation_keys(self) -> set[str]:
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                """SELECT duckdb_relation_key FROM dataset_versions
+                   WHERE duckdb_relation_key IS NOT NULL
+                   UNION SELECT duckdb_relation_key FROM run_inputs
+                   WHERE duckdb_relation_key IS NOT NULL
+                   UNION SELECT duckdb_relation_key FROM run_outputs
+                   WHERE duckdb_relation_key IS NOT NULL"""
+            ).fetchall()
+        return {str(row[0]) for row in rows}
 
     def set_artifact_availability(self, artifact_id: str, state: str) -> None:
         if state not in {"present", "missing", "hash_mismatch", "quarantined"}:
@@ -1772,6 +1826,14 @@ class MetadataStore:
                     source.execute("PRAGMA wal_checkpoint(FULL)")
                     with sqlite3.connect(staging) as backup:
                         source.backup(backup)
+                        backup.execute("PRAGMA journal_mode=DELETE")
+                        if (
+                            backup.execute("PRAGMA integrity_check").fetchone()[0]
+                            != "ok"
+                        ):
+                            raise RuntimeError(
+                                "SQLite backup integrity verification failed"
+                            )
                 finally:
                     source.close()
             descriptor = os.open(staging, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -1780,7 +1842,9 @@ class MetadataStore:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-            with sqlite3.connect(f"file:{staging}?mode=ro", uri=True) as verify:
+            with sqlite3.connect(
+                f"file:{staging}?mode=ro&immutable=1", uri=True
+            ) as verify:
                 if verify.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise RuntimeError("SQLite backup integrity verification failed")
             try:

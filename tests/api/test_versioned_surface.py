@@ -43,6 +43,9 @@ EXPECTED_PATHS = {
     "/api/v1/runs/{run_id}/inputs/{name}",
     "/api/v1/runs/{run_id}/outputs/{name}",
     "/api/v1/artifacts/{artifact_id}",
+    "/api/v1/admin/backups",
+    "/api/v1/admin/backups/{backup_id}",
+    "/api/v1/admin/reconcile",
 }
 EXPECTED_RUNTIME_ROUTES = {
     ("GET", "/health/live"),
@@ -73,6 +76,9 @@ EXPECTED_RUNTIME_ROUTES = {
     ("GET", "/api/v1/runs/{run_id}/inputs/{name}"),
     ("GET", "/api/v1/runs/{run_id}/outputs/{name}"),
     ("GET", "/api/v1/artifacts/{artifact_id}"),
+    ("POST", "/api/v1/admin/backups"),
+    ("GET", "/api/v1/admin/backups/{backup_id}"),
+    ("POST", "/api/v1/admin/reconcile"),
 }
 REMOVED_OPENAPI_TERMS = re.compile(
     r"as"

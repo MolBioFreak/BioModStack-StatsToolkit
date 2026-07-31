@@ -700,6 +700,16 @@ class AnalyticsStore:
                 "schema_version": 1,
             }
 
+    def registered_relations(self) -> list[str]:
+        with self._lock:
+            rows = self._connection.execute(
+                """SELECT relation_name FROM bms_dataset_registry
+                   UNION ALL SELECT relation_name FROM bms_run_input_registry
+                   UNION ALL SELECT relation_name FROM bms_run_output_registry
+                   ORDER BY relation_name"""
+            ).fetchall()
+            return [str(row[0]) for row in rows]
+
     def checkpoint_copy(self, destination: str | Path) -> Path:
         target = Path(destination).resolve()
         if target.exists():

@@ -130,6 +130,65 @@ def create_app(
             )
         return parsed, bytes(body)
 
+    def require_private_admin(request: Request) -> None:
+        host = request.client.host if request.client is not None else ""
+        if host not in {"127.0.0.1", "::1", "testclient"}:
+            raise HTTPException(status_code=403, detail="admin route is private")
+        if request.query_params:
+            raise HTTPException(status_code=422, detail="admin routes accept no query")
+
+    async def empty_admin_body(request: Request) -> None:
+        require_private_admin(request)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 64 * 1024:
+                raise HTTPException(status_code=413, detail="admin body is too large")
+            body.extend(chunk)
+        if not body.strip():
+            return
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422, detail="admin body must be JSON"
+            ) from exc
+        if parsed != {}:
+            raise HTTPException(status_code=422, detail="admin body must be empty")
+
+    @application.post("/api/v1/admin/backups", status_code=201)
+    async def create_backup(request: Request) -> dict[str, Any]:
+        await empty_admin_body(request)
+        try:
+            return require_services().recovery.create_backup()
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=503, detail="write barrier timed out"
+            ) from exc
+
+    @application.get("/api/v1/admin/backups/{backup_id}")
+    def get_backup(backup_id: str, request: Request) -> dict[str, Any]:
+        require_private_admin(request)
+        try:
+            return require_services().recovery.verify_backup(backup_id)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(
+                status_code=404, detail="backup does not exist"
+            ) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=409, detail="backup verification failed"
+            ) from exc
+
+    @application.post("/api/v1/admin/reconcile")
+    async def reconcile(request: Request) -> dict[str, Any]:
+        await empty_admin_body(request)
+        try:
+            return require_services().reconciler.reconcile()
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=503, detail="write barrier timed out"
+            ) from exc
+
     @application.get("/api/v1/capabilities")
     def capabilities() -> dict[str, Any]:
         current = application.state.services

@@ -56,6 +56,8 @@ class Settings:
     max_profile_output_cells: int = 20_000
     max_operation_seconds: int = 30
     max_memory_bytes: int = 536_870_912
+    recovery_grace_seconds: int = 300
+    write_barrier_timeout_seconds: int = 30
 
     @classmethod
     def from_root(
@@ -84,7 +86,13 @@ class Settings:
             artifact_root if artifact_root is not None else root / "artifacts",
             label="artifact root",
         )
-        if backup == root or root in backup.parents:
+        resolved_root = root.resolve(strict=False)
+        resolved_backup = backup.resolve(strict=False)
+        if (
+            resolved_backup == resolved_root
+            or resolved_root in resolved_backup.parents
+            or resolved_backup in resolved_root.parents
+        ):
             raise ValueError("backup root must be separate from active state root")
         return cls(
             state_root=root,
@@ -142,4 +150,8 @@ def get_settings() -> Settings:
         ),
         max_operation_seconds=_integer_env("BMS_STATS_MAX_OPERATION_SECONDS", 30),
         max_memory_bytes=_integer_env("BMS_STATS_MAX_MEMORY_BYTES", 536_870_912),
+        recovery_grace_seconds=_integer_env("BMS_STATS_RECOVERY_GRACE_SECONDS", 300),
+        write_barrier_timeout_seconds=_integer_env(
+            "BMS_STATS_WRITE_BARRIER_TIMEOUT_SECONDS", 30
+        ),
     )

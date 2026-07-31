@@ -8,7 +8,10 @@ from bms_stats_toolkit.config import Settings
 from bms_stats_toolkit.persistence.analytics import AnalyticsStore
 from bms_stats_toolkit.persistence.artifacts import ArtifactStore
 from bms_stats_toolkit.persistence.metadata import MetadataStore
+from bms_stats_toolkit.services.coordination import MutationGate
 from bms_stats_toolkit.services.datasets import DatasetService
+from bms_stats_toolkit.services.reconciliation import ReconciliationService
+from bms_stats_toolkit.services.recovery import RecoveryService
 from bms_stats_toolkit.services.runs import RunService
 from bms_stats_toolkit.services.workspaces import WorkspaceService
 
@@ -19,10 +22,14 @@ class ServiceContainer:
     metadata: MetadataStore
     artifacts: ArtifactStore
     analytics: AnalyticsStore
+    coordination: MutationGate
     workspaces: WorkspaceService
     datasets: DatasetService
     runs: RunService
-    reconciliation_complete: bool = True
+    reconciler: ReconciliationService
+    recovery: RecoveryService
+    reconciliation_complete: bool = False
+    reconciliation_report: dict[str, object] | None = None
 
     @classmethod
     def build(cls, settings: Settings) -> "ServiceContainer":
@@ -31,22 +38,55 @@ class ServiceContainer:
         )
         artifacts = ArtifactStore(settings.artifact_root)
         analytics = AnalyticsStore(settings.duckdb_path)
-        datasets = DatasetService(metadata, artifacts, analytics, settings=settings)
-        return cls(
+        coordination = MutationGate(
+            timeout_seconds=settings.write_barrier_timeout_seconds
+        )
+        datasets = DatasetService(
+            metadata,
+            artifacts,
+            analytics,
+            settings=settings,
+            coordination=coordination,
+        )
+        runs = RunService(
+            metadata,
+            artifacts,
+            analytics,
+            application_version=settings.version,
+            datasets=datasets,
+            coordination=coordination,
+        )
+        reconciler = ReconciliationService(
+            metadata,
+            artifacts,
+            analytics,
+            coordination,
+            grace_seconds=settings.recovery_grace_seconds,
+        )
+        recovery = RecoveryService(
+            settings, metadata, artifacts, analytics, coordination
+        )
+        container = cls(
             settings=settings,
             metadata=metadata,
             artifacts=artifacts,
             analytics=analytics,
-            workspaces=WorkspaceService(metadata),
+            coordination=coordination,
+            workspaces=WorkspaceService(metadata, coordination),
             datasets=datasets,
-            runs=RunService(
-                metadata,
-                artifacts,
-                analytics,
-                application_version=settings.version,
-                datasets=datasets,
-            ),
+            runs=runs,
+            reconciler=reconciler,
+            recovery=recovery,
         )
+        try:
+            container.reconciliation_report = reconciler.reconcile()
+            container.reconciliation_complete = True
+        except Exception:
+            container.close()
+            raise
+        return container
 
     def close(self) -> None:
+        self.recovery.close()
+        self.artifacts.close()
         self.analytics.close()

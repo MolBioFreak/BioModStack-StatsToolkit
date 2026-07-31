@@ -313,3 +313,48 @@ class ArtifactStore:
                 except FileNotFoundError:
                     pass
                 os.close(staging_fd)
+
+    def inventory(self) -> dict[str, dict[str, object]]:
+        """Inventory regular governed objects through the pinned root descriptor."""
+        with self._lock:
+            inventory: dict[str, dict[str, object]] = {}
+
+            def walk(directory_fd: int, parts: tuple[str, ...]) -> None:
+                for name in sorted(os.listdir(directory_fd)):
+                    if not parts and name == ".staging":
+                        continue
+                    metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    current = (*parts, name)
+                    if stat.S_ISLNK(metadata.st_mode):
+                        raise RuntimeError("artifact inventory contains a symlink")
+                    if stat.S_ISDIR(metadata.st_mode):
+                        child = os.open(
+                            name,
+                            os.O_RDONLY
+                            | getattr(os, "O_DIRECTORY", 0)
+                            | getattr(os, "O_NOFOLLOW", 0),
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            walk(child, current)
+                        finally:
+                            os.close(child)
+                        continue
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                        raise RuntimeError(
+                            "artifact inventory contains an unsafe object"
+                        )
+                    relative = "/".join(current)
+                    data = self._read_relative(relative)
+                    inventory[relative] = {
+                        "size": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "mode": stat.S_IMODE(metadata.st_mode),
+                    }
+
+            root_fd = os.dup(self._root_fd)
+            try:
+                walk(root_fd, ())
+            finally:
+                os.close(root_fd)
+            return inventory

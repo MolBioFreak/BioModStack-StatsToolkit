@@ -23,6 +23,7 @@ from bms_stats_toolkit.persistence.metadata import (
     utc_now,
 )
 from bms_stats_toolkit.services.import_validation import BoundedImportReader
+from bms_stats_toolkit.services.coordination import MutationGate
 
 MAX_IMPORT_ROWS = 250_000
 MAX_IMPORT_COLUMNS = 1_024
@@ -37,13 +38,21 @@ class DatasetService:
         analytics: AnalyticsStore,
         *,
         settings: Settings,
+        coordination: MutationGate | None = None,
     ) -> None:
         self.metadata = metadata
         self.artifacts = artifacts
         self.analytics = analytics
         self.settings = settings
+        self.coordination = coordination or MutationGate(
+            timeout_seconds=settings.write_barrier_timeout_seconds
+        )
 
-    def import_bytes(
+    def import_bytes(self, **kwargs: Any) -> dict[str, Any]:
+        with self.coordination.mutation():
+            return self._import_bytes(**kwargs)
+
+    def _import_bytes(
         self,
         *,
         workspace_id: str,
@@ -146,7 +155,11 @@ class DatasetService:
     def _sniff_kind(self, payload: bytes) -> str:
         return BoundedImportReader(self.settings).sniff(payload)
 
-    def import_inline(
+    def import_inline(self, **kwargs: Any) -> dict[str, Any]:
+        with self.coordination.mutation():
+            return self._import_inline(**kwargs)
+
+    def _import_inline(
         self,
         *,
         workspace_id: str,
@@ -735,6 +748,12 @@ class DatasetService:
         raise ValueError("unknown column ID")
 
     def transform(
+        self, version_id: str, operation: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        with self.coordination.mutation():
+            return self._transform(version_id, operation)
+
+    def _transform(
         self, version_id: str, operation: Mapping[str, Any]
     ) -> dict[str, Any]:
         import time
