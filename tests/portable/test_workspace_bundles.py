@@ -664,6 +664,122 @@ def test_one_mutation_tampering_fails_before_any_publication(
     assert counts(target_settings) == before
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing_source",
+        "wrong_workspace_source",
+        "missing_dataset",
+        "wrong_workspace_dataset",
+        "wrong_dataset_for_version",
+        "missing_version",
+        "wrong_workspace_version",
+        "missing_artifact",
+        "wrong_workspace_artifact",
+        "missing_operation",
+        "wrong_workspace_operation",
+        "wrong_stage",
+    ],
+)
+def test_fully_rehashed_provenance_mutants_fail_before_any_publication(
+    tmp_path: Path, mutation: str
+) -> None:
+    source = ServiceContainer.build(settings_for(tmp_path / "source"))
+    try:
+        workspace_id, version_id, _ = populated(source)
+        alternate = source.datasets.import_inline(
+            workspace_id=workspace_id,
+            name="Alternate dataset",
+            records=[{"value": 1.0}],
+        )
+        export = source.portable.export_workspace(workspace_id)
+        original = bundle_bytes(source, export["artifact_id"])
+        members = tar_members(original)
+        snapshot = json.loads(members["metadata/workspace.json"])
+        tables = snapshot["tables"]
+        operation = next(
+            row
+            for row in tables["import_operations"]
+            if row["dataset_version_id"] == version_id
+        )
+        source_row = next(
+            row
+            for row in tables["sources"]
+            if row["source_id"] == operation["source_id"]
+        )
+        dataset = next(
+            row
+            for row in tables["datasets"]
+            if row["dataset_id"] == operation["dataset_id"]
+        )
+        version = next(
+            row
+            for row in tables["dataset_versions"]
+            if row["dataset_version_id"] == operation["dataset_version_id"]
+        )
+        edge = next(
+            row
+            for row in tables["import_artifacts"]
+            if row["import_operation_id"] == operation["import_operation_id"]
+            and row["stage"] == "normalized"
+        )
+        artifact = next(
+            row
+            for row in tables["artifacts"]
+            if row["artifact_id"] == edge["artifact_id"]
+        )
+        if mutation == "missing_source":
+            operation["source_id"] = "src_missing"
+        elif mutation == "wrong_workspace_source":
+            source_row["workspace_id"] = "ws_wrong"
+        elif mutation == "missing_dataset":
+            operation["dataset_id"] = "ds_missing"
+        elif mutation == "wrong_workspace_dataset":
+            dataset["workspace_id"] = "ws_wrong"
+        elif mutation == "wrong_dataset_for_version":
+            operation["dataset_id"] = alternate["dataset_id"]
+        elif mutation == "missing_version":
+            operation["dataset_version_id"] = "dsv_missing"
+        elif mutation == "wrong_workspace_version":
+            version["workspace_id"] = "ws_wrong"
+        elif mutation == "missing_artifact":
+            edge["artifact_id"] = "art_missing"
+        elif mutation == "wrong_workspace_artifact":
+            artifact["workspace_id"] = "ws_wrong"
+        elif mutation == "missing_operation":
+            edge["import_operation_id"] = "imp_missing"
+        elif mutation == "wrong_workspace_operation":
+            operation["workspace_id"] = "ws_wrong"
+        else:
+            edge["stage"] = "source"
+        hostile = rebuild_with_rehashed_member(
+            original,
+            "metadata/workspace.json",
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode(),
+        )
+    finally:
+        source.close()
+
+    target = ServiceContainer.build(settings_for(tmp_path / "target"))
+    try:
+        before = (
+            target.metadata.table_counts(),
+            target.analytics.registry_status(),
+            set(target.artifacts.inventory()),
+        )
+        with pytest.raises(ValueError, match="provenance closure"):
+            target.portable.import_workspace(
+                hostile, idempotency_key=f"hostile-{mutation}"
+            )
+        assert (
+            target.metadata.table_counts(),
+            target.analytics.registry_status(),
+            set(target.artifacts.inventory()),
+        ) == before
+    finally:
+        target.close()
+
+
 def test_fully_rehashed_bundle_with_artifact_receipt_contradiction_fails_closed(
     tmp_path: Path,
 ) -> None:

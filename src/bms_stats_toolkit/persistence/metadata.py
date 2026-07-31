@@ -18,7 +18,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, NoReturn, Sequence
 import uuid
 
 from bms_stats_toolkit.config import reject_symlink_components
@@ -2005,6 +2005,173 @@ class MetadataStore:
                 tuple(row[column] for column in columns),
             )
 
+    @staticmethod
+    def _validate_portable_provenance_closure(
+        tables: Mapping[str, Sequence[Mapping[str, Any]]],
+    ) -> None:
+        """Prove dataset-import provenance semantics absent from SQLite FKs."""
+
+        def invalid() -> NoReturn:
+            raise ValueError(
+                "portable bundle metadata provenance closure is inconsistent"
+            )
+
+        def indexed(table: str, field: str) -> dict[str, Mapping[str, Any]]:
+            result: dict[str, Mapping[str, Any]] = {}
+            for row in tables[table]:
+                value = row[field]
+                if value is None or str(value) in result:
+                    invalid()
+                result[str(value)] = row
+            return result
+
+        workspace_id = str(tables["workspaces"][0]["workspace_id"])
+        sources = indexed("sources", "source_id")
+        datasets = indexed("datasets", "dataset_id")
+        versions = indexed("dataset_versions", "dataset_version_id")
+        artifacts = indexed("artifacts", "artifact_id")
+        operations = indexed("import_operations", "import_operation_id")
+
+        for rows in (sources.values(), datasets.values(), versions.values()):
+            if any(str(row["workspace_id"]) != workspace_id for row in rows):
+                invalid()
+        if any(str(row["workspace_id"]) != workspace_id for row in operations.values()):
+            invalid()
+        if any(str(row["workspace_id"]) != workspace_id for row in artifacts.values()):
+            invalid()
+
+        for version in versions.values():
+            dataset = datasets.get(str(version["dataset_id"]))
+            source_id = version["source_id"]
+            source = sources.get(str(source_id)) if source_id is not None else None
+            if dataset is None or dataset["workspace_id"] != version["workspace_id"]:
+                invalid()
+            if source_id is not None and (
+                source is None or source["workspace_id"] != version["workspace_id"]
+            ):
+                invalid()
+
+        operation_versions: dict[str, Mapping[str, Any] | None] = {}
+        operation_sources: dict[str, Mapping[str, Any] | None] = {}
+        for operation_id, operation in operations.items():
+            source_id = operation["source_id"]
+            dataset_id = operation["dataset_id"]
+            version_id = operation["dataset_version_id"]
+            source = sources.get(str(source_id)) if source_id is not None else None
+            dataset = datasets.get(str(dataset_id)) if dataset_id is not None else None
+            version = versions.get(str(version_id)) if version_id is not None else None
+            if source_id is not None and (
+                source is None or source["workspace_id"] != operation["workspace_id"]
+            ):
+                invalid()
+            if dataset_id is not None and (
+                dataset is None or dataset["workspace_id"] != operation["workspace_id"]
+            ):
+                invalid()
+            if version_id is not None and (
+                version is None
+                or version["workspace_id"] != operation["workspace_id"]
+                or dataset is None
+                or version["dataset_id"] != dataset["dataset_id"]
+                or version["source_id"] != source_id
+            ):
+                invalid()
+            if operation["status"] == "completed" and (
+                dataset is None or version is None
+            ):
+                invalid()
+            operation_versions[operation_id] = version
+            operation_sources[operation_id] = source
+
+        stage_kinds = {
+            "source": "source",
+            "source_manifest": "manifest",
+            "normalized": "dataset_parquet",
+            "schema": "manifest",
+            "dataset_manifest": "manifest",
+            "workspace_manifest": "manifest",
+        }
+        version_artifact_fields = {
+            "normalized": "parquet_artifact_id",
+            "schema": "schema_artifact_id",
+            "dataset_manifest": "manifest_artifact_id",
+        }
+        stages_by_operation: dict[str, dict[str, str]] = {
+            operation_id: {} for operation_id in operations
+        }
+        linked_artifacts: set[str] = set()
+        for edge in tables["import_artifacts"]:
+            operation_id = str(edge["import_operation_id"])
+            artifact_id = str(edge["artifact_id"])
+            stage = str(edge["stage"])
+            operation = operations.get(operation_id)
+            artifact = artifacts.get(artifact_id)
+            if (
+                operation is None
+                or artifact is None
+                or stage not in stage_kinds
+                or artifact["workspace_id"] != operation["workspace_id"]
+                or artifact["kind"] != stage_kinds[stage]
+                or artifact["run_id"] is not None
+                or stage in stages_by_operation[operation_id]
+                or artifact_id in linked_artifacts
+            ):
+                invalid()
+            stages_by_operation[operation_id][stage] = artifact_id
+            linked_artifacts.add(artifact_id)
+
+            version = operation_versions[operation_id]
+            source = operation_sources[operation_id]
+            if stage == "source":
+                if (
+                    source is None
+                    or source["artifact_id"] != artifact_id
+                    or artifact["dataset_version_id"] is not None
+                ):
+                    invalid()
+            elif stage == "source_manifest":
+                if (
+                    source is None
+                    or source["manifest_artifact_id"] != artifact_id
+                    or artifact["dataset_version_id"] is not None
+                ):
+                    invalid()
+            elif stage in version_artifact_fields:
+                if version is None:
+                    if artifact["dataset_version_id"] is not None:
+                        invalid()
+                elif (
+                    version[version_artifact_fields[stage]] != artifact_id
+                    or artifact["dataset_version_id"] != version["dataset_version_id"]
+                ):
+                    invalid()
+            elif artifact["dataset_version_id"] is not None:
+                invalid()
+
+        dataset_stages = {
+            "normalized",
+            "schema",
+            "dataset_manifest",
+            "workspace_manifest",
+        }
+        for operation_id, operation in operations.items():
+            stages = stages_by_operation[operation_id]
+            source = operation_sources[operation_id]
+            if source is not None and stages.get("source") != source["artifact_id"]:
+                invalid()
+            if (
+                source is not None
+                and source["manifest_artifact_id"] is not None
+                and (stages.get("source_manifest") != source["manifest_artifact_id"])
+            ):
+                invalid()
+            if operation["status"] == "completed":
+                expected = set(dataset_stages)
+                if operation["operation_type"] == "import":
+                    expected.update(("source", "source_manifest"))
+                if set(stages) != expected:
+                    invalid()
+
     def validate_portable_snapshot(self, snapshot: Mapping[str, Any]) -> None:
         """Validate a metadata graph in an isolated in-memory SQLite schema."""
         if (
@@ -2027,12 +2194,17 @@ class MetadataStore:
                     .read_text(encoding="utf-8")
                 )
                 connection.executescript(migration)
+            for table in PORTABLE_TABLES:
+                columns = set(self._table_columns(connection, table))
+                if any(set(row) != columns for row in tables[table]):
+                    raise ValueError(f"portable bundle {table} row schema is invalid")
+            if len(tables["workspaces"]) != 1:
+                raise ValueError("portable bundle must contain exactly one workspace")
+            self._validate_portable_provenance_closure(tables)
             connection.execute("BEGIN")
             connection.execute("PRAGMA defer_foreign_keys=ON")
             for table in PORTABLE_TABLES:
                 self._insert_portable_rows(connection, table, tables[table])
-            if len(tables["workspaces"]) != 1:
-                raise ValueError("portable bundle must contain exactly one workspace")
             if connection.execute("PRAGMA foreign_key_check").fetchall():
                 raise ValueError("portable bundle metadata provenance is inconsistent")
             connection.commit()
