@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import sqlite3
 from pathlib import Path
+import threading
+import time
 from typing import Callable
 
 from fastapi.testclient import TestClient
@@ -9,6 +13,7 @@ import pytest
 
 from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
+from bms_stats_toolkit.persistence.metadata import SCHEMA_VERSION
 from bms_stats_toolkit.services.container import ServiceContainer
 
 
@@ -44,7 +49,7 @@ def test_default_readiness_truthfully_reports_required_durable_stores(
             {
                 "id": "sqlite",
                 "ready": True,
-                "detail": "metadata schema and transactional probe verified",
+                "detail": "metadata schema and read-only integrity verified",
             },
             {
                 "id": "duckdb",
@@ -156,5 +161,89 @@ def test_capabilities_is_observational_while_readiness_runs_live_probes(
         ready = client.get("/health/ready")
         assert ready.status_code == 200
         assert calls == {"sqlite": 1, "duckdb": 1, "artifacts": 1}
+    finally:
+        services.close()
+
+
+def test_capabilities_reports_the_authoritative_metadata_schema_version(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.get("/api/v1/capabilities")
+
+    assert response.status_code == 200
+    assert response.json()["persistence"]["sqlite"]["schema_version"] == SCHEMA_VERSION
+    assert response.json()["deployment"] == {
+        "source_revision": settings.source_revision,
+        "image_digest": settings.image_digest,
+    }
+
+
+def test_readiness_is_metadata_read_only_while_snapshot_blocks_application_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings.from_root(
+        tmp_path / "state",
+        backup_root=tmp_path / "backups",
+        write_barrier_timeout_seconds=3,
+    )
+    services = ServiceContainer.build(settings)
+    client = TestClient(create_app(settings=settings, services=services))
+    started = threading.Event()
+
+    def reject_readiness_write() -> None:
+        raise AssertionError("readiness must not enter the metadata write path")
+
+    def create_workspace() -> dict[str, object]:
+        started.set()
+        return services.workspaces.create("blocked during snapshot")
+
+    try:
+        with sqlite3.connect(settings.sqlite_path) as connection:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            before_probe_rows = connection.execute(
+                "SELECT count(*) FROM health_probe"
+            ).fetchone()[0]
+            before_total_rows = connection.execute(
+                "SELECT sum(rows) FROM ("
+                "SELECT count(*) AS rows FROM workspaces UNION ALL "
+                "SELECT count(*) FROM runs UNION ALL "
+                "SELECT count(*) FROM audit_records)"
+            ).fetchone()[0]
+        before_database = hashlib.sha256(settings.sqlite_path.read_bytes()).hexdigest()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with services.coordination.snapshot():
+                writer = pool.submit(create_workspace)
+                assert started.wait(timeout=1)
+                time.sleep(0.1)
+                assert writer.done() is False
+                with monkeypatch.context() as readiness_patch:
+                    readiness_patch.setattr(
+                        services.metadata, "_write", reject_readiness_write
+                    )
+                    ready = client.get("/health/ready")
+                assert ready.status_code == 200
+                assert writer.done() is False
+                assert (
+                    hashlib.sha256(settings.sqlite_path.read_bytes()).hexdigest()
+                    == before_database
+                )
+            created = writer.result(timeout=2)
+
+        assert created["name"] == "blocked during snapshot"
+        with sqlite3.connect(settings.sqlite_path) as connection:
+            assert (
+                connection.execute("SELECT count(*) FROM health_probe").fetchone()[0]
+                == before_probe_rows
+            )
+            after_total_rows = connection.execute(
+                "SELECT sum(rows) FROM ("
+                "SELECT count(*) AS rows FROM workspaces UNION ALL "
+                "SELECT count(*) FROM runs UNION ALL "
+                "SELECT count(*) FROM audit_records)"
+            ).fetchone()[0]
+        assert after_total_rows == before_total_rows + 2
     finally:
         services.close()

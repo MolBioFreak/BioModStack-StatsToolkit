@@ -14,6 +14,7 @@ from bms_stats_toolkit.services.portable import PortableWorkspaceService
 from bms_stats_toolkit.services.reconciliation import ReconciliationService
 from bms_stats_toolkit.services.recovery import RecoveryService
 from bms_stats_toolkit.services.runs import RunService
+from bms_stats_toolkit.services.upgrade_backup import create_pre_migration_backup
 from bms_stats_toolkit.services.workspaces import WorkspaceService
 
 
@@ -32,9 +33,11 @@ class ServiceContainer:
     portable: PortableWorkspaceService
     reconciliation_complete: bool = False
     reconciliation_report: dict[str, object] | None = None
+    pre_migration_backup: dict[str, object] | None = None
 
     @classmethod
     def build(cls, settings: Settings) -> "ServiceContainer":
+        pre_migration_backup = create_pre_migration_backup(settings)
         metadata = MetadataStore(
             settings.sqlite_path, application_version=settings.version
         )
@@ -89,6 +92,7 @@ class ServiceContainer:
             reconciler=reconciler,
             recovery=recovery,
             portable=portable,
+            pre_migration_backup=pre_migration_backup,
         )
         try:
             container.reconciliation_report = reconciler.reconcile()

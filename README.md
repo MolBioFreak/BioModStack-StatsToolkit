@@ -120,13 +120,13 @@ docker compose -f compose.stats-toolkit.yml config --quiet
 ## Containers
 
 ```bash
-test -z "$(git status --porcelain --untracked-files=all)"
-export BMS_STATS_SOURCE_REVISION="$(git rev-parse --verify HEAD^{commit})"
-docker compose -f compose.stats-toolkit.yml build
-export BMS_STATS_IMAGE_DIGEST="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local)"
-docker compose -f compose.stats-toolkit.yml config --quiet
-docker compose -f compose.stats-toolkit.yml up --no-build
+scripts/deploy-stats-toolkit.sh --execute
 ```
+
+The tool refuses dirty source, embeds the exact commit in immutable image
+metadata, starts the exact inspected lowercase `sha256:` image ID without a
+second build, and compares the running container and API-reported deployment
+identity. The API receives no container-engine control endpoint.
 
 The full validated identity and replacement/recovery procedure is documented
 in `docs/operators/stats-toolkit-durable-compose.md`.

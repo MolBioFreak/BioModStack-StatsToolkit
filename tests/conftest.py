@@ -10,4 +10,5 @@ TEST_IMAGE_DIGEST = "sha256:" + "89abcdef" * 8
 # modules construct Settings during import, so establish explicit valid fixture
 # receipts before collection rather than weakening the production contract.
 os.environ["BMS_STATS_SOURCE_REVISION"] = TEST_SOURCE_REVISION
+os.environ["BMS_STATS_BUILT_SOURCE_REVISION"] = TEST_SOURCE_REVISION
 os.environ["BMS_STATS_IMAGE_DIGEST"] = TEST_IMAGE_DIGEST

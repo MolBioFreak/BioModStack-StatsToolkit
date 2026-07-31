@@ -1,13 +1,19 @@
 ARG SOURCE_DATE_EPOCH=0
+ARG BMS_STATS_SOURCE_REVISION
 FROM python:3.12-alpine3.23@sha256:601d3d3797e90e2534782e69c85fafb7971b43f24c7b1b079b7e48dd435e458d AS builder
 
 ARG SOURCE_DATE_EPOCH
+ARG BMS_STATS_SOURCE_REVISION
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 
 WORKDIR /app
-RUN apk add --no-cache g++ musl-dev
+RUN case "$BMS_STATS_SOURCE_REVISION" in \
+      (*[!0-9a-f]*|'') echo "invalid BMS_STATS_SOURCE_REVISION" >&2; exit 1 ;; \
+    esac \
+    && test "${#BMS_STATS_SOURCE_REVISION}" -eq 40 \
+    && apk add --no-cache g++ musl-dev
 RUN python -m venv /opt/venv
 COPY requirements-runtime.lock /app/requirements-runtime.lock
 RUN /opt/venv/bin/pip install --require-hashes -r /app/requirements-runtime.lock
@@ -33,10 +39,13 @@ RUN chmod -R a=rX /app/src \
 FROM python:3.12-alpine3.23@sha256:601d3d3797e90e2534782e69c85fafb7971b43f24c7b1b079b7e48dd435e458d
 
 ARG SOURCE_DATE_EPOCH
+ARG BMS_STATS_SOURCE_REVISION
+LABEL org.opencontainers.image.revision="${BMS_STATS_SOURCE_REVISION}"
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/app/src" \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    BMS_STATS_BUILT_SOURCE_REVISION="${BMS_STATS_SOURCE_REVISION}"
 
 COPY --from=builder /normalized/rootfs/ /
 WORKDIR /app

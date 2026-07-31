@@ -72,7 +72,7 @@ class Settings:
     mcp_api_base_url: str = "http://127.0.0.1:18181"
 
     def __post_init__(self) -> None:
-        _deployment_identity(
+        source_revision = _deployment_identity(
             self.source_revision,
             name="BMS_STATS_SOURCE_REVISION",
             pattern=_SOURCE_REVISION,
@@ -82,6 +82,15 @@ class Settings:
             name="BMS_STATS_IMAGE_DIGEST",
             pattern=_IMAGE_DIGEST,
         )
+        built_source_revision = _deployment_identity(
+            os.environ.get("BMS_STATS_BUILT_SOURCE_REVISION"),
+            name="BMS_STATS_BUILT_SOURCE_REVISION",
+            pattern=_SOURCE_REVISION,
+        )
+        if source_revision != built_source_revision:
+            raise ValueError(
+                "BMS_STATS_SOURCE_REVISION does not match image-built source revision"
+            )
 
     @classmethod
     def from_root(

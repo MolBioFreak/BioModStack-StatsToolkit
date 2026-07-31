@@ -56,6 +56,32 @@ def test_environment_settings_accept_exact_deployment_identity(
     assert settings.image_digest == IMAGE_DIGEST
 
 
+def test_environment_settings_reject_missing_built_source_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BMS_STATS_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("BMS_STATS_BACKUP_ROOT", str(tmp_path / "backups"))
+    monkeypatch.setenv("BMS_STATS_SOURCE_REVISION", SOURCE_REVISION)
+    monkeypatch.setenv("BMS_STATS_IMAGE_DIGEST", IMAGE_DIGEST)
+    monkeypatch.delenv("BMS_STATS_BUILT_SOURCE_REVISION", raising=False)
+
+    with pytest.raises(ValueError, match="BMS_STATS_BUILT_SOURCE_REVISION"):
+        get_settings()
+
+
+def test_environment_settings_reject_source_revision_spoof_against_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BMS_STATS_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("BMS_STATS_BACKUP_ROOT", str(tmp_path / "backups"))
+    monkeypatch.setenv("BMS_STATS_SOURCE_REVISION", "f" * 40)
+    monkeypatch.setenv("BMS_STATS_BUILT_SOURCE_REVISION", SOURCE_REVISION)
+    monkeypatch.setenv("BMS_STATS_IMAGE_DIGEST", IMAGE_DIGEST)
+
+    with pytest.raises(ValueError, match="does not match image-built source revision"):
+        get_settings()
+
+
 @pytest.mark.parametrize(
     "value",
     [

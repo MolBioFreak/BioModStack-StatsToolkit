@@ -14,6 +14,7 @@ from bms_stats_toolkit.config import Settings, get_settings
 from bms_stats_toolkit.execution import TOOL_HANDLERS, tool_contract
 from bms_stats_toolkit.registry import CAPABILITY_REGISTRY, REGISTRY_VERSION
 from bms_stats_toolkit.routers.health import ReadinessCheck, build_health_router
+from bms_stats_toolkit.persistence.metadata import SCHEMA_VERSION
 from bms_stats_toolkit.services.container import ServiceContainer
 from bms_stats_toolkit.services.runs import IdempotencyConflict
 
@@ -93,7 +94,7 @@ def create_app(
         checks = {
             "sqlite": lambda: (
                 bool(services.metadata.integrity_status()["ok"]),
-                "metadata schema and transactional probe verified",
+                "metadata schema and read-only integrity verified",
             ),
             "duckdb": lambda: (
                 bool(services.analytics.integrity_status()["ok"]),
@@ -251,7 +252,7 @@ def create_app(
                 "required": True,
                 "sqlite": {
                     "role": "metadata_control",
-                    "schema_version": 3,
+                    "schema_version": SCHEMA_VERSION,
                     "ready": True,
                 },
                 "duckdb": {
@@ -267,6 +268,10 @@ def create_app(
             "execution": {
                 "durable_by_default": True,
                 "stateless_public_execution": False,
+            },
+            "deployment": {
+                "source_revision": configured.source_revision,
+                "image_digest": configured.image_digest,
             },
             "datasets": {
                 "import_formats": ["csv", "tsv", "xlsx", "parquet", "jsonl", "inline"]

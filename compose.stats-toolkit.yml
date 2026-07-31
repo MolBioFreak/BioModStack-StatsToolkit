@@ -2,7 +2,9 @@ x-stats-toolkit-api-image: &stats-toolkit-api-image
   build:
     context: .
     dockerfile: docker/stats-toolkit-api.Dockerfile
-  image: bms-stats-toolkit-api:local
+    args:
+      BMS_STATS_SOURCE_REVISION: ${BMS_STATS_SOURCE_REVISION:?set exact lowercase 40-hex commit}
+  image: "${BMS_STATS_IMAGE_REFERENCE:-bms-stats-toolkit-api:local}"
 
 services:
   bms-stats-toolkit-volume-init:

@@ -21,6 +21,13 @@ from bms_stats_toolkit.persistence.metadata import utc_now
 from bms_stats_toolkit.config import reject_symlink_components
 from bms_stats_toolkit.persistence.artifacts import ArtifactReceipt, ArtifactStore
 
+SCHEMA_VERSION = 1
+REQUIRED_REGISTRY_RECEIPTS = (
+    ("bms_dataset_registry", "content_fingerprint"),
+    ("bms_run_input_registry", "schema_fingerprint"),
+    ("bms_run_output_registry", "content_fingerprint"),
+)
+
 
 class AnalyticsStore:
     """Owns generated relations; callers can only use registered opaque keys."""
@@ -60,7 +67,7 @@ class AnalyticsStore:
         version = self._connection.sql(
             "SELECT max(version) FROM bms_schema_version"
         ).fetchone()[0]
-        if version != 1:
+        if version != SCHEMA_VERSION:
             raise RuntimeError(f"unsupported analytical schema version {version}")
         self._connection.sql(
             """CREATE TABLE IF NOT EXISTS bms_dataset_registry (

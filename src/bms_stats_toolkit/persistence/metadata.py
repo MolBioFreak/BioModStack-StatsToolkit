@@ -248,23 +248,26 @@ class MetadataStore:
             }
 
     def integrity_status(self) -> dict[str, Any]:
-        probe_id = new_id("probe")
-        with self._write() as connection:
-            connection.execute(
-                "INSERT INTO health_probe VALUES (?, ?)", (probe_id, utc_now())
-            )
-            assert connection.execute(
-                "SELECT probe_id FROM health_probe WHERE probe_id=?", (probe_id,)
-            ).fetchone()
-            connection.execute("DELETE FROM health_probe WHERE probe_id=?", (probe_id,))
+        """Verify the live metadata store without crossing the mutation boundary."""
         with self._connect(readonly=True) as connection:
             integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
             foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
+            schema = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            ledger_rows = int(
+                connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[
+                    0
+                ]
+            )
         return {
-            "ok": integrity == "ok" and not foreign_keys,
+            "ok": (
+                integrity == "ok"
+                and not foreign_keys
+                and schema == SCHEMA_VERSION
+                and ledger_rows == len(self._migration_definitions())
+            ),
             "integrity": integrity,
             "foreign_key_errors": len(foreign_keys),
-            "schema_version": self.schema_version,
+            "schema_version": schema,
         }
 
     @staticmethod

@@ -210,10 +210,26 @@ def test_api_image_has_only_api_expose_and_fixed_initializer() -> None:
 
     assert expose_lines == ["EXPOSE 18181"]
     assert "USER 10001:10001" in dockerfile
+    assert "ARG BMS_STATS_SOURCE_REVISION" in dockerfile
+    assert (
+        'org.opencontainers.image.revision="${BMS_STATS_SOURCE_REVISION}"' in dockerfile
+    )
+    assert (
+        'BMS_STATS_BUILT_SOURCE_REVISION="${BMS_STATS_SOURCE_REVISION}"' in dockerfile
+    )
     assert (
         "COPY --chmod=0555 docker/initialize_stats_toolkit_volumes.py /app/docker/initialize_stats_toolkit_volumes.py"
         in dockerfile
     )
+
+    rendered = _render_compose()
+    services = rendered["services"]
+    assert isinstance(services, dict)
+    api = services["bms-stats-toolkit-api"]
+    assert isinstance(api, dict)
+    api_build = api["build"]
+    assert isinstance(api_build, dict)
+    assert api_build["args"] == {"BMS_STATS_SOURCE_REVISION": SOURCE_REVISION}
 
 
 def test_initializer_sets_restrictive_mode_and_requested_owner_in_temp_roots(
@@ -288,11 +304,13 @@ def test_operator_runbook_covers_durable_first_boot_and_isolated_recovery() -> N
     runbook = runbook_path.read_text(encoding="utf-8")
 
     for required in (
-        'BMS_STATS_SOURCE_REVISION="$(git rev-parse --verify HEAD^{commit})"',
+        "scripts/deploy-stats-toolkit.sh --execute",
         "BMS_STATS_IMAGE_DIGEST",
         "docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local",
-        "docker compose -f compose.stats-toolkit.yml build",
-        "docker compose -f compose.stats-toolkit.yml up -d --no-build",
+        "org.opencontainers.image.revision",
+        "running container's `.Image`",
+        "/api/v1/capabilities",
+        "scripts/accept-stats-toolkit-recovery.sh --execute",
         "10001:10001",
         "mode=700",
         ACTIVE_VOLUME,
@@ -310,7 +328,8 @@ def test_operator_runbook_covers_durable_first_boot_and_isolated_recovery() -> N
     assert "never mount the active state volume into a restore container" in runbook
     assert "never overwrite the active root" in runbook
     assert "does not authorize a production or `main` deployment" in runbook
-    assert "git status --porcelain --untracked-files=all" in runbook
+    assert "refuses a dirty tree" in runbook
+    assert "up -d --no-build" in runbook
     assert "not-a-commit" in runbook
     assert "latest" in runbook
     assert "up -d --build" not in runbook

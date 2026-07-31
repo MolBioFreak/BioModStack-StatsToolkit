@@ -14,47 +14,25 @@ This runbook covers the Phase 2 Development Compose contract only. It does not a
 
 ## First boot
 
-From the reviewed checkout, bind the runtime to the exact clean commit and the
-exact API image ID. Build first, inspect the immutable local image ID, then
-start without another build:
+From the reviewed checkout, use the deployment tool. It refuses a dirty tree,
+resolves the exact commit, passes it as a Docker build argument, and embeds it
+as both the immutable `org.opencontainers.image.revision` OCI label and
+`BMS_STATS_BUILT_SOURCE_REVISION` image environment value. The application
+fails before opening durable stores unless the operator-supplied source receipt
+exactly matches that image-built value.
 
 ```bash
-test -z "$(git status --porcelain --untracked-files=all)" || {
-  echo "refusing a dirty deployment candidate" >&2
-  exit 1
-}
-export BMS_STATS_SOURCE_REVISION="$(git rev-parse --verify HEAD^{commit})"
-case "$BMS_STATS_SOURCE_REVISION" in
-  (*[!0-9a-f]*|'') echo "source revision is not lowercase 40-hex" >&2; exit 1 ;;
-esac
-test "${#BMS_STATS_SOURCE_REVISION}" -eq 40
-
-docker compose -f compose.stats-toolkit.yml build
-export BMS_STATS_IMAGE_DIGEST="$(
-  docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local
-)"
-case "$BMS_STATS_IMAGE_DIGEST" in
-  (sha256:*) image_hex="${BMS_STATS_IMAGE_DIGEST#sha256:}" ;;
-  (*) echo "API image identity is not an exact sha256 digest" >&2; exit 1 ;;
-esac
-case "$image_hex" in
-  (*[!0-9a-f]*|'') echo "API image identity is not lowercase hex" >&2; exit 1 ;;
-esac
-test "${#image_hex}" -eq 64
-
-docker compose -f compose.stats-toolkit.yml config --quiet
-docker compose -f compose.stats-toolkit.yml up -d --no-build
+scripts/deploy-stats-toolkit.sh --execute
 ```
 
-Keep both exported values unchanged for subsequent Compose operations on this
-candidate. Compose has no `unknown` fallback: missing values stop rendering,
-and the API validates both values before opening durable stores. Values such as
-`not-a-commit`, `latest`, uppercase hex, short values, and whitespace-padded
-values prevent API startup/readiness. `BMS_STATS_SOURCE_REVISION` must be the
-full lowercase 40-hex commit resolved from the clean checkout;
-`BMS_STATS_IMAGE_DIGEST` must be the inspected `sha256:` plus 64-lowercase-hex
-image ID from the completed build. Do not run another build between inspection
-and `up --no-build`.
+The tool builds before inspecting the API image ID, validates exact lowercase
+`sha256:` plus 64-hex form, switches Compose from its mutable build tag to that
+exact ID, renders, and starts with `up -d --no-build`. After start it inspects
+the running container's `.Image` and requires it to equal the inspected ID. It
+then requires `/api/v1/capabilities` to report the same source revision and
+image ID. No Docker socket is mounted into the application. Values such as
+`not-a-commit`, `latest`, uppercase hex, short values, whitespace-padded values,
+a source-revision spoof, a moved tag, or a different running image fail closed.
 
 Compose creates exactly two project-scoped named volumes. The `bms-stats-toolkit-volume-init` service must complete successfully before the API is created, and the web service waits for API readiness.
 
@@ -108,9 +86,11 @@ A process restart must preserve the named volumes:
 docker compose -f compose.stats-toolkit.yml restart bms-stats-toolkit-api
 ```
 
-The operator shell must still carry the same exact
-`BMS_STATS_SOURCE_REVISION` and `BMS_STATS_IMAGE_DIGEST`; missing or changed
-receipts are a hard stop, not a reason to substitute a tag.
+For manual follow-up Compose operations, resolve the same clean commit and
+re-inspect the same local image ID into `BMS_STATS_SOURCE_REVISION`,
+`BMS_STATS_IMAGE_DIGEST`, and `BMS_STATS_IMAGE_REFERENCE`. Missing or changed
+receipts are a hard stop, not a reason to substitute a tag. Prefer rerunning the
+deployment tool for a new build-and-start cycle.
 
 A container replacement must also preserve them and rerun the bounded initializer before the API starts:
 
@@ -124,9 +104,26 @@ After either operation, wait for `/health/ready`, then reload an already-recorde
 
 Restore is offline, maintenance-gated, and fail-closed. It must validate a backup manifest, hashes, SQLite/DuckDB integrity, schemas, references, and required artifacts in an isolated staging root before any switch is considered.
 
-During restore qualification, never mount the active state volume into a restore container. Create a new project-scoped scratch volume for the candidate restore, mount the backup volume read-only, and never overwrite the active root. Do not merge restored records into the live SQLite/DuckDB files. Preserve the replaced state as rollback material until an operator explicitly accepts the restored candidate.
+During restore qualification, never mount the active state volume into a restore container. The bounded offline restore CLI and recovery Compose overlay create a new project-scoped scratch volume for the candidate restore, mount the backup volume read-only, and never overwrite the active root. They do not merge restored records into the live SQLite/DuckDB files. Preserve the active state as rollback material until an operator separately reviews and authorizes a cutover.
 
-This deployment tranche does not add or authorize a destructive restore command. Until separately reviewed restore tooling exists and passes the full recovery drill, stop after isolated validation; do not manually copy database files into `bms_stats_toolkit_state`.
+Run the destructive acceptance drill only against disposable noncanonical ports.
+It force-replaces an isolated API container, verifies persisted state, creates a
+sealed backup, restores into a fresh volume with networking disabled, serves
+that restored volume on a second loopback port, verifies the marker, and removes
+both isolated projects and all their volumes on success or failure:
+
+```bash
+source_revision="$(git rev-parse --verify HEAD^{commit})"
+image_id="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local)"
+scripts/accept-stats-toolkit-recovery.sh --execute \
+  --image "$image_id" --source-revision "$source_revision" \
+  --api-port 49181 --restore-port 49182
+```
+
+Do not use ports `18180` or `18181`, the canonical Compose project, or a
+Production volume for this drill. Successful isolated restore qualification is
+not authority to replace active state; no active-volume cutover command is
+provided.
 
 ## Development-only shutdown
 
