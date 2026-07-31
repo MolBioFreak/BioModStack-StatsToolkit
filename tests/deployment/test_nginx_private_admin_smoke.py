@@ -30,7 +30,13 @@ class DisposableNginx:
     api_container: str
     web_container: str
 
-    def request(self, method: str, target: str, body: bytes = b"") -> int:
+    @dataclass(frozen=True)
+    class Response:
+        status: int
+        headers: dict[str, str]
+        body: bytes
+
+    def response(self, method: str, target: str, body: bytes = b"") -> Response:
         request = (
             f"{method} {target} HTTP/1.1\r\n"
             "Host: localhost\r\n"
@@ -55,16 +61,30 @@ class DisposableNginx:
                 check=False,
                 capture_output=True,
             )
-            status_line = completed.stdout.split(b"\r\n", maxsplit=1)[0]
+            head, separator, response_body = completed.stdout.partition(b"\r\n\r\n")
+            status_line, *header_lines = head.split(b"\r\n")
             match = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: .*)?", status_line)
             if match is not None:
-                return int(match.group(1))
+                headers = {
+                    key.decode("ascii").lower(): value.decode("latin-1").strip()
+                    for line in header_lines
+                    for key, delimiter, value in (line.partition(b":"),)
+                    if delimiter
+                }
+                return self.Response(
+                    status=int(match.group(1)),
+                    headers=headers,
+                    body=response_body if separator else b"",
+                )
             time.sleep(0.1)
         assert completed is not None
         raise AssertionError(
             f"no HTTP status for {method} {target}: "
             f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
         )
+
+    def request(self, method: str, target: str, body: bytes = b"") -> int:
+        return self.response(method, target, body).status
 
     def upstream_requests(self) -> int:
         # Nginx writes access records after finishing the response; allow the
@@ -205,6 +225,50 @@ def test_ordinary_durable_health_and_static_routes_remain_available(
     assert disposable_nginx.upstream_requests() >= before + 9
     assert disposable_nginx.request("GET", "/stats/") == 200
     assert disposable_nginx.request("GET", "/stats/embed/") == 200
+
+
+def test_stripped_ingress_root_serves_only_the_toolkit_entry(
+    disposable_nginx: DisposableNginx,
+) -> None:
+    get_response = disposable_nginx.response("GET", "/")
+    assert get_response.status == 200
+    assert get_response.body == b"STATIC_OK\n"
+    assert "location" not in get_response.headers
+    assert get_response.headers["cache-control"] == "no-store"
+    assert "etag" not in get_response.headers
+
+    head_response = disposable_nginx.response("HEAD", "/")
+    assert head_response.status == 200
+    assert head_response.body == b""
+    assert "location" not in head_response.headers
+    assert head_response.headers["cache-control"] == "no-store"
+    assert "etag" not in head_response.headers
+
+    before = disposable_nginx.upstream_requests()
+    assert disposable_nginx.request("POST", "/", b"{}") == 405
+    assert disposable_nginx.upstream_requests() == before
+
+    for target in ("/index.html", "/assets/app.js", "/etc/passwd"):
+        assert disposable_nginx.request("GET", target) == 404, target
+
+
+def test_origin_only_ingress_stripping_cannot_escape_the_external_mount(
+    disposable_nginx: DisposableNginx,
+) -> None:
+    external_mount = "/stats/embed"
+    external_entry = f"{external_mount}/"
+    stripped_entry = external_entry.removeprefix(external_mount)
+    assert stripped_entry == "/"
+
+    entry_response = disposable_nginx.response("GET", stripped_entry)
+    assert entry_response.status == 200
+    assert entry_response.body == b"STATIC_OK\n"
+    assert "location" not in entry_response.headers
+
+    external_api = f"{external_mount}/api/v1/capabilities"
+    stripped_api = external_api.removeprefix(external_mount)
+    assert stripped_api == "/api/v1/capabilities"
+    assert disposable_nginx.request("GET", stripped_api) == 418
 
 
 def test_ordinary_api_payloads_remain_bounded_to_one_mebibyte(

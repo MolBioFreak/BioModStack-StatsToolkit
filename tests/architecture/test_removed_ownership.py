@@ -462,7 +462,8 @@ def test_product_route_is_literal_stats_across_manifest_and_web_runtime() -> Non
     assert "listen 127.0.0.1:18180;" in nginx
     assert "listen 18180;" not in nginx
     assert "absolute_redirect off;" in nginx
-    assert "return 302 /stats/;" in nginx
+    assert nginx.count("return 302 /stats/;") == 1
+    assert "try_files /stats/index.html =404;" in nginx
     assert nginx.count("if ($request_method !~ ^(GET|HEAD)$) {") == 3
     assert nginx.count("return 405;") == 3
     assert "location = /stats {" in nginx

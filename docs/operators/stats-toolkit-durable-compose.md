@@ -23,6 +23,15 @@ tailscale serve --set-path /stats/embed http://127.0.0.1:18180
 
 The intended mapping is `/stats/embed -> http://127.0.0.1:18180`. Do not append
 `/stats/`, `/api/v1/`, a collection name, or a resource path to the proxy target.
+Tailscale Serve strips the configured `/stats/embed` prefix before forwarding:
+an external GET or HEAD for `/stats/embed/` reaches the web origin as exact `/`,
+while `/stats/embed/api/v1/workspaces` reaches it as `/api/v1/workspaces`. The
+exact stripped root directly serves the immutable `/stats/index.html` entry with
+`Cache-Control: no-store`, ETags disabled, and no redirect or `Location` header,
+so the browser remains inside the external mount. POST at exact `/` is denied,
+and no other root-relative static path is exposed; local `/stats` and `/stats/`
+behavior is unchanged.
+
 Origin-only routing preserves dynamic collection and resource-ID suffixes such
 as `/api/v1/workspaces`, `/api/v1/runs/{run_id}`, and
 `/api/v1/datasets/{version_id}/preview`; fixed backend-path mappings can collapse
@@ -43,10 +52,13 @@ tests/deployment/test_nginx_private_admin_smoke.py
 ```
 
 The probe creates only disposable, isolated Nginx containers and removes them in
-a `finally` path. It covers GET and POST for reconcile, backups, exact and
-trailing-slash namespaces, queries, duplicate slashes, percent escapes, and dot
-segment normalization; it also proves no denied request reached the upstream
-stub while ordinary durable, health, static, and 1 MiB-bound behavior remains.
+a `finally` path. It proves stripped-root GET and HEAD return the toolkit entry
+without a `Location`, stripped-root POST is denied, root-relative static paths
+remain closed, and stripped API suffixes still reach the API. It also covers GET
+and POST for reconcile, backups, exact and trailing-slash namespaces, queries,
+duplicate slashes, percent escapes, and dot-segment normalization; no denied
+request reaches the upstream stub while ordinary durable, health, static, and
+1 MiB-bound behavior remains.
 
 This command is documentation, not deployment authorization. Snapshot and
 preserve unrelated Serve handlers, keep Funnel/public exposure disabled, and

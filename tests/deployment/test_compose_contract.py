@@ -247,7 +247,9 @@ def test_nginx_tailnet_embed_mount_has_health_and_immutable_static_aliases() -> 
     assert "return 302 /stats/embed/;" in nginx
     assert "location /stats/embed/ {" in nginx
     assert "rewrite ^/stats/embed(/.*)$ /stats$1 break;" in nginx
-    assert nginx.count('add_header Cache-Control "no-store" always;') == 2
+    assert "location = / {" in nginx
+    assert "try_files /stats/index.html =404;" in nginx
+    assert nginx.count('add_header Cache-Control "no-store" always;') == 3
     assert nginx.count("try_files $uri $uri/ /stats/index.html;") == 2
 
 
@@ -258,6 +260,10 @@ def test_operator_runbook_uses_origin_only_tailnet_mapping() -> None:
 
     assert "tailscale serve --set-path /stats/embed http://127.0.0.1:18180" in runbook
     assert "/stats/embed -> http://127.0.0.1:18180" in runbook
+    assert "strips the configured `/stats/embed` prefix" in runbook
+    assert "reaches the web origin as exact `/`" in runbook
+    assert "no redirect or `Location` header" in runbook
+    assert "no other root-relative static path is exposed" in runbook
     assert "dynamic collection and resource-ID suffixes" in runbook
     assert "fixed backend-path mappings" in runbook
     assert "returns `404` at Nginx" in runbook
