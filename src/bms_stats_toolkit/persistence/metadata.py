@@ -13,6 +13,7 @@ import json
 from importlib.resources import files
 from pathlib import Path
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -25,6 +26,7 @@ from bms_stats_toolkit.config import reject_symlink_components
 SCHEMA_VERSION = 4
 DEFAULT_WORKSPACE_ID = "ws_default"
 TERMINAL_STATUSES = {"completed", "rejected", "failed", "recovery_required"}
+UTC_BOUND_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
 ALLOWED_TRANSITIONS = {
     "accepted": {"validating", "rejected", "failed", "recovery_required"},
     "validating": {"prepared", "rejected", "failed", "recovery_required"},
@@ -62,6 +64,16 @@ def new_id(prefix: str) -> str:
 
 def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def normalize_utc_bound(value: str, *, label: str) -> str:
+    if not isinstance(value, str) or UTC_BOUND_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"{label} must be a strict UTC timestamp ending in Z")
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a valid UTC timestamp") from exc
+    return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 class MetadataStore:
@@ -784,10 +796,28 @@ class MetadataStore:
         workspace_id: str | None = None,
         tool_id: str | None = None,
         status: str | None = None,
+        created_from: str | None = None,
+        created_to: str | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         self._page(offset, limit)
+        normalized_from = (
+            normalize_utc_bound(created_from, label="created_from")
+            if created_from is not None
+            else None
+        )
+        normalized_to = (
+            normalize_utc_bound(created_to, label="created_to")
+            if created_to is not None
+            else None
+        )
+        if (
+            normalized_from is not None
+            and normalized_to is not None
+            and normalized_from > normalized_to
+        ):
+            raise ValueError("created_from must not be after created_to")
         predicates: list[str] = []
         parameters: list[Any] = []
         for column, value in (
@@ -798,6 +828,12 @@ class MetadataStore:
             if value is not None:
                 predicates.append(f"{column}=?")
                 parameters.append(value)
+        if normalized_from is not None:
+            predicates.append("created_at>=?")
+            parameters.append(normalized_from)
+        if normalized_to is not None:
+            predicates.append("created_at<=?")
+            parameters.append(normalized_to)
         where = " WHERE " + " AND ".join(predicates) if predicates else ""
         parameters.extend([limit, offset])
         with self._connect(readonly=True) as connection:

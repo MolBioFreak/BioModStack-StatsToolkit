@@ -19,6 +19,8 @@ export type HistoryFilters = {
   workspaceId: string | undefined
   toolId: string
   status: RunStatus | ''
+  createdFrom: string
+  createdTo: string
   offset: number
   limit: number
 }
@@ -127,7 +129,15 @@ export class DurableWorkbenchController {
       datasetError: null,
       history: {
         ...emptyCollection<RunSummary>(),
-        filters: { workspaceId: undefined, toolId: '', status: '', offset: 0, limit: historyPageSize },
+        filters: {
+          workspaceId: undefined,
+          toolId: '',
+          status: '',
+          createdFrom: '',
+          createdTo: '',
+          offset: 0,
+          limit: historyPageSize,
+        },
         hasNext: false,
       },
       selectedRun: null,
@@ -431,6 +441,8 @@ export class DurableWorkbenchController {
         workspaceId,
         toolId: filters.toolId || undefined,
         status: filters.status,
+        createdFrom: filters.createdFrom || undefined,
+        createdTo: filters.createdTo || undefined,
         offset: filters.offset,
         limit: filters.limit,
       }
@@ -456,7 +468,12 @@ export class DurableWorkbenchController {
     }
   }
 
-  async setHistoryFilters(patch: { toolId?: string; status?: RunStatus | '' }): Promise<void> {
+  async setHistoryFilters(patch: {
+    toolId?: string
+    status?: RunStatus | ''
+    createdFrom?: string
+    createdTo?: string
+  }): Promise<void> {
     this.publish({
       ...this.state,
       history: {

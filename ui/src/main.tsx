@@ -142,6 +142,20 @@ function formatTimestamp(value: string | null | undefined): string {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString()
 }
 
+function utcToLocalDateTimeInput(value: string): string {
+  if (!value) return ''
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return ''
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function localDateTimeInputToUtc(value: string): string {
+  if (!value) return ''
+  const date = new Date(value)
+  return Number.isFinite(date.getTime()) ? date.toISOString() : ''
+}
+
 function downloadCsv(filename: string, value: string) {
   const blob = new Blob([value], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -646,6 +660,8 @@ function App() {
         <div className="history-filters" aria-label="Run history filters">
           <label>Tool<select value={durable.history.filters.toolId} onChange={(event) => void durableController.setHistoryFilters({ toolId: event.target.value })}><option value="">All tools</option>{state?.catalog.tools.map((tool) => <option key={tool.id} value={tool.id}>{TOOL_PRESENTATION[tool.id]?.label ?? tool.id}</option>)}</select></label>
           <label>Status<select value={durable.history.filters.status} onChange={(event) => void durableController.setHistoryFilters({ status: event.target.value as RunStatus | '' })}><option value="">All statuses</option>{RUN_STATUSES.map((status) => <option value={status} key={status}>{status.replace('_', ' ')}</option>)}</select></label>
+          <label>Created from (local time)<input type="datetime-local" step="1" value={utcToLocalDateTimeInput(durable.history.filters.createdFrom)} onChange={(event) => void durableController.setHistoryFilters({ createdFrom: localDateTimeInputToUtc(event.target.value) })} /></label>
+          <label>Created to (local time)<input type="datetime-local" step="1" value={utcToLocalDateTimeInput(durable.history.filters.createdTo)} onChange={(event) => void durableController.setHistoryFilters({ createdTo: localDateTimeInputToUtc(event.target.value) })} /></label>
         </div>
         {durable.history.error ? <p className="alert" role="alert">Run history unavailable: {durable.history.error}</p> : null}
         <div className="table-scroll">

@@ -110,6 +110,8 @@ export type RunFilters = {
   workspaceId?: string
   toolId?: string
   status?: RunStatus | ''
+  createdFrom?: string
+  createdTo?: string
   offset?: number
   limit?: number
 }
@@ -143,6 +145,7 @@ const RUN_STATUSES = new Set<RunStatus>([
 const PARAMETER_SOURCES = new Set<ParameterSource>([
   'selected', 'defaulted', 'method_fixed', 'derived', 'dataset_bound',
 ])
+const STRICT_UTC_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?Z$/
 
 export class ApiError extends Error {
   readonly statusCode: number
@@ -194,6 +197,24 @@ function boundedInteger(value: number | undefined, fallback: number, minimum: nu
 
 function boundedId(value: string, label: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/.test(value)) throw new Error(`invalid ${label} ID`)
+  return value
+}
+
+function strictUtcTimestamp(value: string, label: string): string {
+  const match = value.match(STRICT_UTC_TIMESTAMP)
+  if (!match) throw new Error(`${label} must be a strict UTC timestamp ending in Z`)
+  const milliseconds = Date.parse(value)
+  if (!Number.isFinite(milliseconds)) throw new Error(`${label} must be a valid UTC timestamp`)
+  const parsed = new Date(milliseconds)
+  const parts = match.slice(1, 7).map(Number)
+  if (
+    parsed.getUTCFullYear() !== parts[0]
+    || parsed.getUTCMonth() + 1 !== parts[1]
+    || parsed.getUTCDate() !== parts[2]
+    || parsed.getUTCHours() !== parts[3]
+    || parsed.getUTCMinutes() !== parts[4]
+    || parsed.getUTCSeconds() !== parts[5]
+  ) throw new Error(`${label} must be a valid UTC timestamp`)
   return value
 }
 
@@ -561,6 +582,17 @@ export class DurableApi {
       if (!isRunStatus(filters.status)) throw new Error('invalid run status filter')
       query.set('status', filters.status)
     }
+    const createdFrom = filters.createdFrom
+      ? strictUtcTimestamp(filters.createdFrom, 'createdFrom')
+      : undefined
+    const createdTo = filters.createdTo
+      ? strictUtcTimestamp(filters.createdTo, 'createdTo')
+      : undefined
+    if (createdFrom && createdTo && Date.parse(createdFrom) > Date.parse(createdTo)) {
+      throw new Error('createdFrom must not be after createdTo')
+    }
+    if (createdFrom) query.set('created_from', createdFrom)
+    if (createdTo) query.set('created_to', createdTo)
     query.set('offset', String(offset))
     query.set('limit', String(limit))
     return this.get(`api/v1/runs?${query.toString()}`, parseRunList, signal)

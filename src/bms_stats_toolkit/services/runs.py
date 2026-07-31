@@ -1046,6 +1046,8 @@ class RunService:
         workspace_id: str | None = None,
         tool_id: str | None = None,
         status: str | None = None,
+        created_from: str | None = None,
+        created_to: str | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
@@ -1055,6 +1057,8 @@ class RunService:
                 workspace_id=workspace_id,
                 tool_id=tool_id,
                 status=status,
+                created_from=created_from,
+                created_to=created_to,
                 offset=offset,
                 limit=limit,
             )

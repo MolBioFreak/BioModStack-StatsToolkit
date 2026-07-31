@@ -92,7 +92,7 @@ test('durable API uses bounded same-origin workspace and canonical run requests'
   assert.equal(calls[2].init.headers['Content-Type'], 'application/json')
 })
 
-test('history request encodes workspace tool status and bounded pagination', async () => {
+test('history request encodes workspace tool status inclusive UTC bounds and bounded pagination', async () => {
   const calls = []
   const api = new DurableApi(async (url, init = {}) => {
     calls.push({ url, init })
@@ -103,16 +103,23 @@ test('history request encodes workspace tool status and bounded pagination', asy
     workspaceId: 'ws_default',
     toolId: 'models.simple_ols',
     status: 'recovery_required',
+    createdFrom: '2026-07-30T10:00:00.123Z',
+    createdTo: '2026-07-31T11:30:00Z',
     offset: 20,
     limit: 10,
   })
 
   assert.equal(
     calls[0].url,
-    'api/v1/runs?workspace_id=ws_default&tool_id=models.simple_ols&status=recovery_required&offset=20&limit=10',
+    'api/v1/runs?workspace_id=ws_default&tool_id=models.simple_ols&status=recovery_required&created_from=2026-07-30T10%3A00%3A00.123Z&created_to=2026-07-31T11%3A30%3A00Z&offset=20&limit=10',
   )
   assert.equal(calls[0].init.method, 'GET')
   assert.throws(() => api.listRuns({ offset: 0, limit: 501 }), /limit must be between 1 and 100/)
+  assert.throws(() => api.listRuns({ createdFrom: '2026-07-31T10:00:00+00:00' }), /strict UTC/)
+  assert.throws(
+    () => api.listRuns({ createdFrom: '2026-07-31T12:00:00Z', createdTo: '2026-07-31T11:00:00Z' }),
+    /createdFrom must not be after createdTo/,
+  )
 })
 
 test('dataset file import uses multipart fields and refreshable dataset URLs', async () => {

@@ -50,6 +50,11 @@ _RUN_STATUSES = (
     "failed",
     "recovery_required",
 )
+_UTC_BOUND = {
+    "type": "string",
+    "maxLength": 27,
+    "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$",
+}
 
 
 class McpError(Exception):
@@ -397,6 +402,8 @@ def build_tool_definitions(settings: Settings) -> tuple[dict[str, Any], ...]:
                     "workspace_id": deepcopy(_STRING_ID),
                     "tool_id": {"type": "string", "enum": list(_TOOL_IDS)},
                     "status": {"type": "string", "enum": list(_RUN_STATUSES)},
+                    "created_from": deepcopy(_UTC_BOUND),
+                    "created_to": deepcopy(_UTC_BOUND),
                     **page,
                 }
             ),

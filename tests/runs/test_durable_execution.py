@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
 
 from fastapi.testclient import TestClient
 
@@ -125,6 +126,59 @@ def test_all_nine_allowlisted_examples_persist_without_changing_kernel_results(
         history = client.get("/api/v1/runs?limit=20")
         assert history.status_code == 200
         assert {item["run_id"] for item in history.json()["runs"]} == run_ids
+
+
+def test_rest_run_history_forwards_inclusive_utc_bounds_and_rejects_invalid_ranges(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    application = create_app(settings=settings)
+    metadata = application.state.services.metadata
+    runs = [
+        metadata.create_run(
+            workspace_id="ws_default",
+            tool_id="models.simple_ols",
+            tool_version="1.0.0",
+            request_hash=str(index) * 64,
+            actor="rest",
+        )
+        for index in range(1, 4)
+    ]
+    timestamps = (
+        "2026-07-31T10:00:00.000000Z",
+        "2026-07-31T11:00:00.000000Z",
+        "2026-07-31T12:00:00.000000Z",
+    )
+    with sqlite3.connect(metadata.path) as connection:
+        connection.executemany(
+            "UPDATE runs SET created_at=? WHERE run_id=?",
+            zip(timestamps, (run["run_id"] for run in runs), strict=True),
+        )
+
+    with TestClient(application) as client:
+        response = client.get(
+            "/api/v1/runs",
+            params={
+                "created_from": "2026-07-31T10:00:00Z",
+                "created_to": "2026-07-31T11:00:00Z",
+                "offset": 1,
+                "limit": 1,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert [item["run_id"] for item in response.json()["runs"]] == [
+            runs[0]["run_id"]
+        ]
+
+        for params in (
+            {"created_from": "2026-07-31T10:00:00+00:00"},
+            {
+                "created_from": "2026-07-31T12:00:00Z",
+                "created_to": "2026-07-31T11:00:00Z",
+            },
+        ):
+            rejected = client.get("/api/v1/runs", params=params)
+            assert rejected.status_code == 422
 
 
 def test_validation_failure_is_a_durable_rejected_run(tmp_path: Path) -> None:

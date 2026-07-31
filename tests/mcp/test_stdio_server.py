@@ -391,6 +391,15 @@ def test_static_tool_list_matches_compact_spec_and_nine_kernel_enum(
         assert (
             branch["properties"]["inputs"] == TOOL_CONTRACTS[tool_id]["request_schema"]
         )
+    history_schema = next(
+        tool["inputSchema"] for tool in tools if tool["name"] == "stats_list_runs"
+    )
+    for name in ("created_from", "created_to"):
+        assert history_schema["properties"][name] == {
+            "type": "string",
+            "maxLength": 27,
+            "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$",
+        }
 
 
 def test_all_nine_run_branches_validate_and_cross_tool_inputs_fail_closed(
@@ -644,14 +653,28 @@ def test_process_workflow_is_durable_and_field_equivalent(mcp: McpProcess) -> No
     rerun = mcp.call("stats_rerun", {"run_id": run_id})
     assert rerun["status"] == "completed"
     assert rerun["rerun_of_run_id"] == run_id
+    unfiltered_history = mcp.call(
+        "stats_list_runs",
+        {
+            "workspace_id": workspace["workspace_id"],
+            "offset": 0,
+            "limit": 10,
+        },
+    )
+    completed_summary = next(
+        item for item in unfiltered_history["runs"] if item["run_id"] == run_id
+    )
     history = mcp.call(
         "stats_list_runs",
-        {"workspace_id": workspace["workspace_id"], "offset": 0, "limit": 10},
+        {
+            "workspace_id": workspace["workspace_id"],
+            "created_from": completed_summary["created_at"],
+            "created_to": completed_summary["created_at"],
+            "offset": 0,
+            "limit": 10,
+        },
     )
-    assert {item["run_id"] for item in history["runs"]} >= {
-        run_id,
-        rerun["run_id"],
-    }
+    assert [item["run_id"] for item in history["runs"]] == [run_id]
 
     rejected = mcp.call(
         "stats_run_tool",

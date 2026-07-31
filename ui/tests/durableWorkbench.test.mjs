@@ -227,7 +227,7 @@ test('guided durable rejection retains run identity status and safe message', as
   assert.equal(controller.snapshot.executionFailure.message, 'zero variance is not valid')
 })
 
-test('history filters and pagination issue new bounded server queries', async () => {
+test('history filters and pagination issue new bounded server queries with UTC bounds', async () => {
   const queries = []
   const controller = new DurableWorkbenchController(baseApi({
     listRuns: async (filters) => {
@@ -239,10 +239,17 @@ test('history filters and pagination issue new bounded server queries', async ()
     },
   }), { historyPageSize: 2 })
   await controller.initialize()
-  await controller.setHistoryFilters({ toolId: 'models.simple_ols', status: 'completed' })
+  await controller.setHistoryFilters({
+    toolId: 'models.simple_ols',
+    status: 'completed',
+    createdFrom: '2026-07-30T10:00:00Z',
+    createdTo: '2026-07-31T10:00:00Z',
+  })
 
   assert.equal(controller.snapshot.history.filters.toolId, 'models.simple_ols')
   assert.equal(controller.snapshot.history.filters.status, 'completed')
+  assert.equal(controller.snapshot.history.filters.createdFrom, '2026-07-30T10:00:00Z')
+  assert.equal(controller.snapshot.history.filters.createdTo, '2026-07-31T10:00:00Z')
   assert.equal(controller.snapshot.history.hasNext, true)
   await controller.nextHistoryPage()
   assert.equal(controller.snapshot.history.filters.offset, 2)
@@ -251,7 +258,9 @@ test('history filters and pagination issue new bounded server queries', async ()
   await controller.previousHistoryPage()
   assert.equal(controller.snapshot.history.filters.offset, 0)
   assert.deepEqual(queries.at(-1), {
-    workspaceId: 'ws_default', toolId: 'models.simple_ols', status: 'completed', offset: 0, limit: 2,
+    workspaceId: 'ws_default', toolId: 'models.simple_ols', status: 'completed',
+    createdFrom: '2026-07-30T10:00:00Z', createdTo: '2026-07-31T10:00:00Z',
+    offset: 0, limit: 2,
   })
 })
 

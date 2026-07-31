@@ -113,6 +113,69 @@ def test_run_lifecycle_is_conditional_and_terminal_state_is_immutable(
     ]
 
 
+def test_run_history_uses_inclusive_utc_bounds_before_pagination(
+    tmp_path: Path,
+) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+    created = [
+        store.create_run(
+            workspace_id="ws_default",
+            tool_id="inference.welch_t",
+            tool_version="1.0.0",
+            request_hash=str(index) * 64,
+            actor="rest",
+        )
+        for index in range(1, 5)
+    ]
+    timestamps = (
+        "2026-07-31T09:00:00.000000Z",
+        "2026-07-31T10:00:00.000000Z",
+        "2026-07-31T11:00:00.000000Z",
+        "2026-07-31T12:00:00.000000Z",
+    )
+    with sqlite3.connect(store.path) as connection:
+        connection.executemany(
+            "UPDATE runs SET created_at=? WHERE run_id=?",
+            zip(timestamps, (run["run_id"] for run in created), strict=True),
+        )
+
+    page = store.list_runs(
+        created_from="2026-07-31T09:00:00Z",
+        created_to="2026-07-31T11:00:00Z",
+        offset=1,
+        limit=1,
+    )
+
+    assert [run["run_id"] for run in page] == [created[1]["run_id"]]
+    assert [
+        run["run_id"]
+        for run in store.list_runs(
+            created_from="2026-07-31T09:00:00Z",
+            created_to="2026-07-31T11:00:00Z",
+            limit=10,
+        )
+    ] == [created[2]["run_id"], created[1]["run_id"], created[0]["run_id"]]
+
+
+@pytest.mark.parametrize(
+    ("created_from", "created_to"),
+    (
+        ("2026-07-31T10:00:00+00:00", None),
+        ("2026-07-31T10:00:00", None),
+        ("2026-07-31", None),
+        ("2026-02-30T10:00:00Z", None),
+        ("2026-07-31T11:00:00Z", "2026-07-31T10:00:00Z"),
+    ),
+)
+def test_run_history_rejects_non_utc_or_inverted_bounds(
+    tmp_path: Path, created_from: str | None, created_to: str | None
+) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+
+    with pytest.raises(ValueError, match="created_(from|to)|range"):
+        store.list_runs(created_from=created_from, created_to=created_to)
+
+
 def test_unknown_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "metadata.sqlite3"
     with sqlite3.connect(path) as connection:
