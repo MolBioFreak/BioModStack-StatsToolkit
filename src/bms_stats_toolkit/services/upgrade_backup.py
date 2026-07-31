@@ -127,9 +127,17 @@ def _copy_regular_file(source: Path, destination: Path) -> None:
 
 def _artifact_receipts(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [
-        {"relative_path": str(row[0]), "sha256": str(row[1]), "size": int(row[2])}
+        {
+            "artifact_id": str(row[0]),
+            "relative_path": str(row[1]),
+            "sha256": str(row[2]),
+            "size": int(row[3]),
+            "availability_state": str(row[4]),
+            "immutable": int(row[5]),
+        }
         for row in connection.execute(
-            "SELECT relative_path, sha256, size_bytes FROM artifacts ORDER BY relative_path"
+            "SELECT artifact_id,relative_path,sha256,size_bytes,availability_state,immutable "
+            "FROM artifacts ORDER BY relative_path,artifact_id"
         ).fetchall()
     ]
 
@@ -203,25 +211,25 @@ def _unique_artifact_receipts(
         relative = str(receipt["relative_path"])
         digest = str(receipt["sha256"])
         size = int(receipt["size"])
-        RecoveryService._parts(relative)
         prior_digest = by_digest.get(digest)
         prior_path = by_path.get(relative)
         if prior_path is not None and (
             str(prior_path["sha256"]) != digest or int(prior_path["size"]) != size
         ):
             raise RuntimeError("pre-migration contradictory artifact receipts")
-        if (
-            len(digest) != 64
-            or any(character not in "0123456789abcdef" for character in digest)
-            or size < 0
-            or relative != f"sha256/{digest[:2]}/{digest}"
-        ):
-            raise RuntimeError("pre-migration artifact receipt is not canonical CAS")
         identity = (relative, size)
         if prior_digest is not None and prior_digest != identity:
             raise RuntimeError("pre-migration contradictory artifact receipts")
         by_digest[digest] = identity
         by_path.setdefault(relative, receipt)
+    for receipt in receipts:
+        RecoveryService._validate_retained_artifact_receipt(
+            relative=str(receipt["relative_path"]),
+            digest=str(receipt["sha256"]),
+            size=int(receipt["size"]),
+            availability=str(receipt["availability_state"]),
+            immutable=int(receipt["immutable"]),
+        )
     return by_path
 
 
@@ -236,10 +244,15 @@ def _copy_artifacts(
         source = settings.artifact_root.joinpath(*parts)
         destination_relative = f"artifacts/{relative}"
         destination = staging_path.joinpath("artifacts", *parts)
-        _copy_regular_file(source, destination)
-        record = _file_record(destination, destination_relative)
+        try:
+            _copy_regular_file(source, destination)
+            record = _file_record(destination, destination_relative)
+        except OSError as exc:
+            raise RuntimeError(
+                "pre-migration retained artifact verification failed"
+            ) from exc
         if record["sha256"] != receipt["sha256"] or record["size"] != receipt["size"]:
-            raise RuntimeError("pre-migration artifact closure verification failed")
+            raise RuntimeError("pre-migration retained artifact verification failed")
         copied.append(destination_relative)
     return copied
 
@@ -255,6 +268,7 @@ def _seal_package(
     analytics_changes: list[str],
     artifact_paths: list[str],
     artifact_receipts: int,
+    artifact_availability_states: dict[str, int],
     sqlite_table_counts: dict[str, int],
     analytics_table_counts: dict[str, int],
     settings: Settings,
@@ -289,6 +303,7 @@ def _seal_package(
         "artifact_closure": {
             "receipts": artifact_receipts,
             "objects": len(artifact_paths),
+            "availability_states": artifact_availability_states,
         },
         "files": files,
     }
@@ -342,6 +357,8 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
             sqlite_table_counts = _sqlite_table_counts(metadata_source)
             analytics_table_counts = _analytics_table_counts(analytics_source)
             analytics_registry_rows = _analytics_registry_rows(analytics_source)
+            receipts = _artifact_receipts(metadata_source)
+            _unique_artifact_receipts(receipts)
 
             root = reject_symlink_components(settings.backup_root, label="backup root")
             root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -393,7 +410,6 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                         settings.duckdb_path,
                         staging_path / "stats-analytics.duckdb",
                     )
-                    receipts = _artifact_receipts(metadata_source)
                     artifact_paths = _copy_artifacts(settings, staging_path, receipts)
 
                     with sqlite3.connect(
@@ -416,6 +432,10 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                         if _sqlite_table_counts(snapshot) != sqlite_table_counts:
                             raise RuntimeError(
                                 "pre-migration SQLite snapshot contents changed"
+                            )
+                        if _artifact_receipts(snapshot) != receipts:
+                            raise RuntimeError(
+                                "pre-migration SQLite artifact receipts changed"
                             )
                     snapshot_analytics = duckdb.connect(
                         str(staging_path / "stats-analytics.duckdb"), read_only=True
@@ -450,6 +470,18 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                         analytics_changes=analytics_changes,
                         artifact_paths=artifact_paths,
                         artifact_receipts=len(receipts),
+                        artifact_availability_states={
+                            state: sum(
+                                receipt["availability_state"] == state
+                                for receipt in receipts
+                            )
+                            for state in sorted(
+                                {
+                                    str(receipt["availability_state"])
+                                    for receipt in receipts
+                                }
+                            )
+                        },
                         sqlite_table_counts=sqlite_table_counts,
                         analytics_table_counts=analytics_table_counts,
                         settings=settings,

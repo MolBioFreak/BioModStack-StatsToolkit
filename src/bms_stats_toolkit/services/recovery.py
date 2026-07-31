@@ -30,6 +30,7 @@ from bms_stats_toolkit.services.coordination import MutationGate
 _BACKUP_ID = re.compile(r"^bkp_[0-9a-f]{32}$")
 _UPGRADE_BACKUP_ID = re.compile(r"^upgrade_[0-9a-f]{32}$")
 _SAFE_PART = re.compile(r"^[A-Za-z0-9._-]+$")
+_RETAINED_ARTIFACT_STATES = frozenset({"present", "quarantined"})
 
 
 class RecoveryService:
@@ -222,6 +223,27 @@ class RecoveryService:
             "mode": mode,
         }
 
+    @classmethod
+    def _validate_retained_artifact_receipt(
+        cls,
+        *,
+        relative: str,
+        digest: str,
+        size: int,
+        availability: str,
+        immutable: int,
+    ) -> None:
+        cls._parts(relative)
+        if (
+            availability not in _RETAINED_ARTIFACT_STATES
+            or int(immutable) != 1
+            or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+            or size < 0
+            or relative != f"sha256/{digest[:2]}/{digest}"
+        ):
+            raise RuntimeError("pre-migration retained artifact receipt is invalid")
+
     def create_backup(self) -> dict[str, Any]:
         backup_id = f"bkp_{uuid.uuid4().hex}"
         staging_name = f".staging-{backup_id}"
@@ -407,6 +429,7 @@ class RecoveryService:
             upgrade_targets = manifest.get("upgrade_targets")
             sqlite_counts = manifest.get("sqlite_table_counts")
             analytical_counts = manifest.get("analytical_table_counts")
+            availability_counts = closure.get("availability_states")
             if (
                 not isinstance(source_schemas, dict)
                 or set(source_schemas) != {"sqlite", "duckdb"}
@@ -430,6 +453,14 @@ class RecoveryService:
                 or not self._valid_count_map(analytical_counts)
                 or type(closure.get("receipts")) is not int
                 or closure["receipts"] < closure["objects"]
+                or (
+                    availability_counts is not None
+                    and (
+                        not self._valid_count_map(availability_counts)
+                        or set(availability_counts) - _RETAINED_ARTIFACT_STATES
+                        or sum(availability_counts.values()) != closure["receipts"]
+                    )
+                )
             ):
                 raise RuntimeError("pre-migration backup manifest verification failed")
         return manifest, payloads
@@ -637,6 +668,7 @@ class RecoveryService:
             raise RuntimeError("pre-migration SQLite acceptance failed")
 
         unique: dict[str, tuple[str, int]] = {}
+        availability_states: dict[str, int] = {}
         for raw_relative, raw_digest, raw_size, availability, immutable in receipts:
             relative = str(raw_relative)
             digest = str(raw_digest)
@@ -646,16 +678,25 @@ class RecoveryService:
                 raise RuntimeError(
                     "pre-migration restored artifact receipts contradict"
                 )
-            if (
-                availability != "present"
-                or int(immutable) != 1
-                or len(digest) != 64
-                or relative != f"sha256/{digest[:2]}/{digest}"
-            ):
-                raise RuntimeError("pre-migration restored artifact receipt is invalid")
+            state = str(availability)
+            self._validate_retained_artifact_receipt(
+                relative=relative,
+                digest=digest,
+                size=size,
+                availability=state,
+                immutable=int(immutable),
+            )
             unique[relative] = (digest, size)
+            availability_states[state] = availability_states.get(state, 0) + 1
         closure = manifest["artifact_closure"]
-        if len(receipts) != closure["receipts"] or len(unique) != closure["objects"]:
+        if (
+            len(receipts) != closure["receipts"]
+            or len(unique) != closure["objects"]
+            or (
+                closure.get("availability_states") is not None
+                and availability_states != closure["availability_states"]
+            )
+        ):
             raise RuntimeError("pre-migration restored artifact closure differs")
         for relative, (digest, size) in unique.items():
             payload, _ = self._read_bytes(staging_fd, f"artifacts/{relative}")

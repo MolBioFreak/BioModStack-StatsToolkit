@@ -30,7 +30,10 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 def _prepare_schema_three_state(
-    settings: Settings, *, duplicate_artifact_payload: bytes | None = None
+    settings: Settings,
+    *,
+    duplicate_artifact_payload: bytes | None = None,
+    quarantine_result: bool = False,
 ) -> str:
     services = ServiceContainer.build(settings)
     try:
@@ -42,6 +45,15 @@ def _prepare_schema_three_state(
             }
         )
         run_id = str(completed["run_id"])
+        if quarantine_result:
+            result = next(
+                receipt
+                for receipt in services.metadata.list_artifacts_for_run(run_id)
+                if receipt["kind"] == "result"
+            )
+            services.metadata.set_artifact_availability(
+                str(result["artifact_id"]), "quarantined"
+            )
         if duplicate_artifact_payload is not None:
             for _ in range(2):
                 receipt = services.artifacts.put_bytes(
@@ -245,7 +257,7 @@ def test_pre_migration_backup_rejects_contradictory_shared_cas_receipts_before_u
                 "0" * 64,
                 len(payload),
                 "2026-07-31T00:00:00Z",
-                "present",
+                "quarantined",
                 1,
             ),
         )
@@ -360,6 +372,160 @@ def test_generated_pre_migration_package_restores_only_in_explicit_mode(
     finally:
         analytical.close()
     assert (package / "manifest.json").is_file()
+
+
+def test_schema_three_upgrade_package_restores_valid_quarantined_artifact_exactly(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    run_id = _prepare_schema_three_state(settings, quarantine_result=True)
+    with sqlite3.connect(settings.sqlite_path) as source:
+        expected = source.execute(
+            "SELECT artifact_id,relative_path,sha256,size_bytes,availability_state,immutable "
+            "FROM artifacts WHERE run_id=? AND kind='result'",
+            (run_id,),
+        ).fetchone()
+    assert expected is not None
+    assert expected[4:] == ("quarantined", 1)
+
+    upgraded = ServiceContainer.build(settings)
+    try:
+        assert upgraded.pre_migration_backup is not None
+        backup_id = str(upgraded.pre_migration_backup["backup_id"])
+        target = tmp_path / "restore-volume" / "quarantined"
+        target.parent.mkdir()
+        restored = upgraded.recovery.restore_backup(
+            backup_id, target, pre_migration=True
+        )
+    finally:
+        upgraded.close()
+
+    assert restored["status"] == "verified"
+    with sqlite3.connect(
+        f"file:{target / 'stats-metadata.sqlite3'}?mode=ro&immutable=1", uri=True
+    ) as metadata:
+        actual = metadata.execute(
+            "SELECT artifact_id,relative_path,sha256,size_bytes,availability_state,immutable "
+            "FROM artifacts WHERE artifact_id=?",
+            (expected[0],),
+        ).fetchone()
+    assert actual == expected
+    payload = (target / "artifacts" / str(expected[1])).read_bytes()
+    assert len(payload) == expected[3]
+    assert hashlib.sha256(payload).hexdigest() == expected[2]
+
+
+def test_legacy_schema_three_package_restores_valid_quarantined_artifact(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    _prepare_schema_three_state(settings, quarantine_result=True)
+    upgraded = ServiceContainer.build(settings)
+    try:
+        assert upgraded.pre_migration_backup is not None
+        backup_id = str(upgraded.pre_migration_backup["backup_id"])
+        package = settings.backup_root / backup_id
+        manifest_path = package / "manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        assert (
+            manifest["artifact_closure"].pop("availability_states")["quarantined"] == 1
+        )
+        manifest_bytes = json.dumps(
+            manifest, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+        manifest_path.write_bytes(manifest_bytes)
+        (package / "manifest.sha256").write_text(
+            hashlib.sha256(manifest_bytes).hexdigest() + "\n", encoding="utf-8"
+        )
+        target = tmp_path / "restore-volume" / "legacy-quarantined"
+        target.parent.mkdir()
+
+        restored = upgraded.recovery.restore_backup(
+            backup_id, target, pre_migration=True
+        )
+    finally:
+        upgraded.close()
+
+    assert restored["status"] == "verified"
+    with sqlite3.connect(target / "stats-metadata.sqlite3") as metadata:
+        assert metadata.execute(
+            "SELECT count(*) FROM artifacts WHERE availability_state='quarantined'"
+        ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("damage", ["missing", "tampered"])
+def test_quarantined_artifact_damage_halts_before_upgrade_and_package_publication(
+    tmp_path: Path, damage: str
+) -> None:
+    settings = _settings(tmp_path)
+    run_id = _prepare_schema_three_state(settings, quarantine_result=True)
+    with sqlite3.connect(settings.sqlite_path) as source:
+        relative = str(
+            source.execute(
+                "SELECT relative_path FROM artifacts "
+                "WHERE run_id=? AND kind='result' AND availability_state='quarantined'",
+                (run_id,),
+            ).fetchone()[0]
+        )
+    artifact = settings.artifact_root / relative
+    if damage == "missing":
+        artifact.unlink()
+    else:
+        artifact.write_bytes(b"tampered quarantined bytes")
+
+    with pytest.raises(RuntimeError, match="retained artifact verification"):
+        ServiceContainer.build(settings)
+
+    assert _upgrade_packages(settings) == []
+    with sqlite3.connect(f"file:{settings.sqlite_path}?mode=ro", uri=True) as metadata:
+        assert metadata.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert metadata.execute(
+            "SELECT availability_state FROM artifacts WHERE run_id=? AND kind='result'",
+            (run_id,),
+        ).fetchone() == ("quarantined",)
+    analytical = duckdb.connect(str(settings.duckdb_path), read_only=True)
+    try:
+        assert (
+            analytical.execute(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='bms_run_output_registry' "
+                "AND column_name='content_fingerprint'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        analytical.close()
+
+
+def test_tampered_quarantined_upgrade_package_leaves_no_partial_restore_target(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    run_id = _prepare_schema_three_state(settings, quarantine_result=True)
+    upgraded = ServiceContainer.build(settings)
+    try:
+        assert upgraded.pre_migration_backup is not None
+        backup_id = str(upgraded.pre_migration_backup["backup_id"])
+        package = settings.backup_root / backup_id
+        with sqlite3.connect(package / "stats-metadata.sqlite3") as snapshot:
+            relative = str(
+                snapshot.execute(
+                    "SELECT relative_path FROM artifacts "
+                    "WHERE run_id=? AND kind='result' AND availability_state='quarantined'",
+                    (run_id,),
+                ).fetchone()[0]
+            )
+        (package / "artifacts" / relative).write_bytes(b"tampered package bytes")
+        target = tmp_path / "restore-volume" / "must-not-exist"
+        target.parent.mkdir()
+
+        with pytest.raises(RuntimeError, match="backup file verification"):
+            upgraded.recovery.restore_backup(backup_id, target, pre_migration=True)
+
+        assert not target.exists()
+        assert not any(target.parent.glob(".restore-*"))
+    finally:
+        upgraded.close()
 
 
 def test_fresh_and_already_current_state_do_not_create_upgrade_backup(
