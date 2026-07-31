@@ -224,7 +224,9 @@ def test_nginx_routes_complete_durable_api_namespace_under_all_mounts() -> None:
         assert nginx.index(exact) < nginx.index(broad)
         assert nginx.index(prefix) < nginx.index(broad)
 
-    assert nginx.count("return 404;") == 6
+    assert nginx.count("return 404;") == 8
+    assert nginx.count('if ($request_uri != "/") {') == 1
+    assert nginx.count("if ($request != $exact_root_request) {") == 1
     assert "listen 127.0.0.1:18180;" in nginx
     assert "client_max_body_size 1m;" in nginx
     assert "limit_except" not in nginx

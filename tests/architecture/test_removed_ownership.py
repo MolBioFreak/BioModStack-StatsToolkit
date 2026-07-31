@@ -464,6 +464,12 @@ def test_product_route_is_literal_stats_across_manifest_and_web_runtime() -> Non
     assert "absolute_redirect off;" in nginx
     assert nginx.count("return 302 /stats/;") == 1
     assert "try_files /stats/index.html =404;" in nginx
+    assert nginx.count('if ($request_uri != "/") {') == 1
+    assert (
+        nginx.count('set $exact_root_request "$request_method / $server_protocol";')
+        == 1
+    )
+    assert nginx.count("if ($request != $exact_root_request) {") == 1
     assert nginx.count("if ($request_method !~ ^(GET|HEAD)$) {") == 3
     assert nginx.count("return 405;") == 3
     assert "location = /stats {" in nginx

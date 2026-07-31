@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -23,6 +24,41 @@ NGINX_IMAGE = (
     "dcea25a6593307a74b09e59a47f8695c4d56943750e45add532ae0bf8b24bfd6"
 )
 ALIASES = ("/api/v1", "/stats/api/v1", "/stats/embed/api/v1")
+NORMALIZED_ALTERNATE_ROOT_TARGETS = (
+    "/foo/..",
+    "/foo/../",
+    "/.",
+    "/./",
+    "/%2e",
+    "/%2e/",
+    "/%2e%2f",
+    "/%2e%2F",
+    "//",
+    "///",
+    "/%2f",
+    "/%2F",
+    "/foo%2f..",
+    "/foo%2F../",
+    "/\\",
+    "/%5c",
+    "/foo\\..",
+    "/foo/%5c..",
+    "/?probe=true",
+    "/?",
+    "/#fragment",
+    "/#",
+    "http://localhost/",
+)
+REVIEWER_REPRO_ROOT_TARGETS = ("/foo/..", "/foo/../", "/%2e", "/%2e/", "//")
+RAW_ROOT_GUARD = (
+    '        if ($request_uri != "/") {\n'
+    "            return 404;\n"
+    "        }\n"
+    '        set $exact_root_request "$request_method / $server_protocol";\n'
+    "        if ($request != $exact_root_request) {\n"
+    "            return 404;\n"
+    "        }\n"
+)
 
 
 @dataclass(frozen=True)
@@ -115,8 +151,11 @@ def _run_container(arguments: list[str]) -> None:
     )
 
 
-@pytest.fixture(scope="module")
-def disposable_nginx() -> Iterator[DisposableNginx]:
+@contextmanager
+def _running_disposable_nginx(
+    *,
+    web_config_text: str | None = None,
+) -> Iterator[DisposableNginx]:
     suffix = uuid.uuid4().hex[:12]
     api_container = f"stats-nginx-admin-api-{suffix}"
     web_container = f"stats-nginx-admin-web-{suffix}"
@@ -133,6 +172,16 @@ def disposable_nginx() -> Iterator[DisposableNginx]:
             encoding="utf-8",
         )
         stub_config.chmod(0o644)
+        web_config = root / "web.conf"
+        web_config.write_text(
+            web_config_text
+            if web_config_text is not None
+            else (ROOT / "docker/stats-toolkit-web.nginx.conf").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        web_config.chmod(0o644)
         static_root = root / "stats"
         static_root.mkdir(mode=0o755)
         (static_root / "index.html").write_text("STATIC_OK\n", encoding="utf-8")
@@ -154,8 +203,7 @@ def disposable_nginx() -> Iterator[DisposableNginx]:
                     "--network",
                     f"container:{api_container}",
                     "--volume",
-                    f"{ROOT / 'docker/stats-toolkit-web.nginx.conf'}:"
-                    "/etc/nginx/conf.d/default.conf:ro",
+                    f"{web_config}:/etc/nginx/conf.d/default.conf:ro",
                     "--volume",
                     f"{static_root}:/usr/share/nginx/html/stats:ro",
                     NGINX_IMAGE,
@@ -177,6 +225,12 @@ def disposable_nginx() -> Iterator[DisposableNginx]:
                 check=False,
                 capture_output=True,
             )
+
+
+@pytest.fixture(scope="module")
+def disposable_nginx() -> Iterator[DisposableNginx]:
+    with _running_disposable_nginx() as containers:
+        yield containers
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
@@ -250,6 +304,29 @@ def test_stripped_ingress_root_serves_only_the_toolkit_entry(
 
     for target in ("/index.html", "/assets/app.js", "/etc/passwd"):
         assert disposable_nginx.request("GET", target) == 404, target
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST"])
+def test_normalized_alternate_root_targets_fail_closed(
+    disposable_nginx: DisposableNginx,
+    method: str,
+) -> None:
+    for target in NORMALIZED_ALTERNATE_ROOT_TARGETS:
+        response = disposable_nginx.response(method, target)
+        assert response.status == 404, (method, target, response)
+        assert response.body != b"STATIC_OK\n", (method, target)
+
+
+def test_raw_root_guard_negative_control_reproduces_review_finding() -> None:
+    config = (ROOT / "docker/stats-toolkit-web.nginx.conf").read_text(encoding="utf-8")
+    assert config.count(RAW_ROOT_GUARD) == 1
+    unguarded_config = config.replace(RAW_ROOT_GUARD, "", 1)
+
+    with _running_disposable_nginx(web_config_text=unguarded_config) as nginx:
+        for target in REVIEWER_REPRO_ROOT_TARGETS:
+            response = nginx.response("GET", target)
+            assert response.status == 200, (target, response)
+            assert response.body == b"STATIC_OK\n", target
 
 
 def test_origin_only_ingress_stripping_cannot_escape_the_external_mount(
