@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from fastapi.testclient import TestClient
+import pytest
 
 from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
+from bms_stats_toolkit.persistence.metadata import canonical_json
 
 
 SOURCE_REVISION = "0123456789abcdef0123456789abcdef01234567"
@@ -17,6 +22,60 @@ IMAGE_DIGEST = "sha256:" + "89abcdef" * 8
 def client_for(tmp_path: Path) -> TestClient:
     settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
     return TestClient(create_app(settings=settings))
+
+
+def replace_result_envelope(
+    application,
+    run_id: str,
+    mutate: Callable[[dict[str, object]], None],
+) -> None:
+    services = application.state.services
+    run = services.metadata.get_run(run_id)
+    assert run is not None
+    artifact = services.metadata.get_artifact(run["result_artifact_id"])
+    assert artifact is not None
+    payload = json.loads(services.artifacts.read_verified(artifact))
+    mutate(payload)
+    replacement = services.artifacts.put_json(payload, kind="result")
+    services.metadata.register_artifact(
+        replacement.as_record(workspace_id=run["workspace_id"], run_id=run_id)
+    )
+    with sqlite3.connect(services.metadata.path) as connection:
+        connection.execute(
+            "UPDATE runs SET result_artifact_id=?, result_hash=? WHERE run_id=?",
+            (replacement.artifact_id, replacement.sha256, run_id),
+        )
+
+
+def completed_dataset_run(client: TestClient) -> dict[str, object]:
+    imported = client.post(
+        "/api/v1/datasets/import",
+        json={
+            "workspace_id": "ws_default",
+            "name": "Authority measurements",
+            "records": [{"value": 9}, {"value": 10}, {"value": 11}],
+        },
+    )
+    assert imported.status_code == 201, imported.text
+    dataset_version_id = imported.json()["dataset_version_id"]
+    dataset = client.get(f"/api/v1/datasets/{dataset_version_id}").json()
+    value_column = next(
+        column["column_id"]
+        for column in dataset["columns"]
+        if column["display_name"] == "value"
+    )
+    completed = client.post(
+        "/api/v1/runs",
+        json={
+            "workspace_id": "ws_default",
+            "dataset_version_id": dataset_version_id,
+            "tool_id": "inference.one_sample_t",
+            "variables": {"values": [value_column]},
+            "parameters": {"population_mean": 10},
+        },
+    )
+    assert completed.status_code == 200, completed.text
+    return completed.json()
 
 
 def test_legacy_execution_is_durable_attributed_queryable_and_reloadable(
@@ -423,3 +482,219 @@ def test_get_endpoints_are_observational(tmp_path: Path) -> None:
             )
         after = client.get(f"/api/v1/runs/{created['run_id']}/events").json()
         assert after == before
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    (
+        lambda payload: payload.pop("dataset_version_id"),
+        lambda payload: payload.__setitem__("dataset_version_id", "dsv_contradiction"),
+        lambda payload: payload.pop("dataset"),
+        lambda payload: payload["dataset"].pop("dataset_version_id"),
+        lambda payload: payload.__setitem__(
+            "dataset", {"dataset_version_id": "dsv_contradiction"}
+        ),
+        lambda payload: payload["request"].pop("dataset_version_id"),
+        lambda payload: payload["request"].__setitem__(
+            "dataset_version_id", "dsv_contradiction"
+        ),
+    ),
+)
+def test_dataset_completed_result_requires_every_exact_dataset_authority(
+    tmp_path: Path,
+    mutate: Callable[[dict[str, object]], None],
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    application = create_app(settings=settings)
+    with TestClient(application) as client:
+        completed = completed_dataset_run(client)
+        replace_result_envelope(application, str(completed["run_id"]), mutate)
+
+        response = client.get(f"/api/v1/runs/{completed['run_id']}")
+        assert response.status_code == 409
+        assert response.json() == {
+            "detail": "run evidence is unavailable",
+            "code": "run_evidence_corrupt",
+        }
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    (
+        lambda payload: payload.pop("dataset_version_id"),
+        lambda payload: payload.__setitem__("dataset_version_id", "dsv_unexpected"),
+        lambda payload: payload.pop("dataset"),
+        lambda payload: payload.__setitem__(
+            "dataset", {"dataset_version_id": "dsv_unexpected"}
+        ),
+        lambda payload: payload["request"].pop("dataset_version_id"),
+        lambda payload: payload["request"].__setitem__(
+            "dataset_version_id", "dsv_unexpected"
+        ),
+    ),
+)
+def test_inline_completed_result_requires_consistently_absent_dataset_authority(
+    tmp_path: Path,
+    mutate: Callable[[dict[str, object]], None],
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    application = create_app(settings=settings)
+    with TestClient(application) as client:
+        completed = client.post(
+            "/api/v1/runs",
+            json={
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [9, 10, 11], "population_mean": 10},
+            },
+        ).json()
+        replace_result_envelope(application, completed["run_id"], mutate)
+
+        response = client.get(f"/api/v1/runs/{completed['run_id']}")
+        assert response.status_code == 409
+        assert response.json()["code"] == "run_evidence_corrupt"
+
+
+@pytest.mark.parametrize("metadata_mode", ("missing", "mismatch"))
+def test_dataset_completed_result_requires_exact_metadata_dataset_authority(
+    tmp_path: Path, metadata_mode: str
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    application = create_app(settings=settings)
+    with TestClient(application) as client:
+        completed = completed_dataset_run(client)
+        if metadata_mode == "missing":
+            contradictory_id = None
+        else:
+            imported = client.post(
+                "/api/v1/datasets/import",
+                json={
+                    "workspace_id": "ws_default",
+                    "name": "Contradictory authority",
+                    "records": [{"value": 1}],
+                },
+            )
+            assert imported.status_code == 201, imported.text
+            contradictory_id = imported.json()["dataset_version_id"]
+        with sqlite3.connect(application.state.services.metadata.path) as connection:
+            connection.execute(
+                "UPDATE runs SET dataset_version_id = ? WHERE run_id = ?",
+                (contradictory_id, completed["run_id"]),
+            )
+            connection.commit()
+
+        response = client.get(f"/api/v1/runs/{completed['run_id']}")
+        assert response.status_code == 409
+        assert response.json()["code"] == "run_evidence_corrupt"
+
+
+def _seed_accepted_idempotent_run(
+    services,
+    *,
+    body: dict[str, object],
+    key: str,
+    rerun_of_run_id: str | None = None,
+) -> dict[str, Any]:
+    canonical_request = {
+        "schema_version": "1.0",
+        "workspace_id": body["workspace_id"],
+        "dataset_version_id": None,
+        "tool_id": body["tool_id"],
+        "rerun_of_run_id": rerun_of_run_id,
+        "inputs": body["inputs"],
+    }
+    request_hash = hashlib.sha256(
+        canonical_json(canonical_request).encode()
+    ).hexdigest()
+    disposition, run = services.metadata.create_idempotent_run(
+        scope="runs:ws_default",
+        key=key,
+        workspace_id="ws_default",
+        tool_id=str(body["tool_id"]),
+        tool_version="1.0.0",
+        request_hash=request_hash,
+        actor="test",
+        rerun_of_run_id=rerun_of_run_id,
+    )
+    assert disposition == "claimed"
+    return run
+
+
+def _age_and_reconcile(services, run_id: str) -> None:
+    with sqlite3.connect(services.metadata.path) as connection:
+        connection.execute(
+            "UPDATE runs SET created_at=? WHERE run_id=?",
+            ("2000-01-01T00:00:00.000000Z", run_id),
+        )
+    services.reconciler.reconcile()
+
+
+def test_reconciled_idempotent_create_replay_returns_authoritative_recovery(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    application = create_app(settings=settings)
+    services = application.state.services
+    body = {
+        "workspace_id": "ws_default",
+        "tool_id": "inference.one_sample_t",
+        "inputs": {"values": [9, 10, 11], "population_mean": 10},
+    }
+    accepted = _seed_accepted_idempotent_run(
+        services, body=body, key="reconciled-create"
+    )
+    _age_and_reconcile(services, accepted["run_id"])
+    with TestClient(application) as client:
+        replay = client.post(
+            "/api/v1/runs",
+            json=body,
+            headers={"Idempotency-Key": "reconciled-create"},
+        )
+        assert replay.status_code == 409, replay.text
+        assert replay.json()["run_id"] == accepted["run_id"]
+        assert replay.json()["status"] == "recovery_required"
+        assert replay.json()["deployment"] is None
+        assert replay.json()["recovery"]["explanation"] == (
+            "Execution stopped before result materialization began."
+        )
+        assert "error" not in replay.json()
+
+
+def test_reconciled_rerun_child_replay_returns_authoritative_recovery(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    application = create_app(settings=settings)
+    services = application.state.services
+    with TestClient(application) as client:
+        parent = client.post(
+            "/api/v1/runs",
+            json={
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [9, 10, 11], "population_mean": 10},
+            },
+        ).json()
+        body = {
+            "workspace_id": "ws_default",
+            "tool_id": "inference.one_sample_t",
+            "inputs": parent["request"]["inputs"],
+        }
+        child = _seed_accepted_idempotent_run(
+            services,
+            body=body,
+            key="reconciled-rerun",
+            rerun_of_run_id=parent["run_id"],
+        )
+        _age_and_reconcile(services, child["run_id"])
+
+        replay = client.post(
+            f"/api/v1/runs/{parent['run_id']}/rerun",
+            headers={"Idempotency-Key": "reconciled-rerun"},
+        )
+        assert replay.status_code == 409, replay.text
+        assert replay.json()["run_id"] == child["run_id"]
+        assert replay.json()["rerun_of_run_id"] == parent["run_id"]
+        assert replay.json()["status"] == "recovery_required"
+        assert replay.json()["deployment"] is None
+        assert "error" not in replay.json()

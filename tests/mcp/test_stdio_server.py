@@ -19,7 +19,12 @@ import pytest
 
 from bms_stats_toolkit.config import Settings
 from bms_stats_toolkit.execution import TOOL_CONTRACTS, TOOL_HANDLERS
-from bms_stats_toolkit.mcp.server import _validate_schema, build_tool_definitions
+from bms_stats_toolkit.mcp.server import (
+    ApiResponseError,
+    StdioMcpServer,
+    _validate_schema,
+    build_tool_definitions,
+)
 
 
 EXPECTED_TOOL_IDS = frozenset(TOOL_HANDLERS)
@@ -463,6 +468,46 @@ def test_mcp_rejects_mixed_inline_and_dataset_authority_before_rest_admission(
         assert response["error"]["data"]["code"] == "validation_error"
 
     assert mcp.call("stats_list_runs", {"offset": 0, "limit": 10})["runs"] == []
+
+
+def test_mcp_get_run_preserves_canonical_rest_corruption_failure(
+    tmp_path: Path,
+) -> None:
+    class CorruptRunApi:
+        def request(self, method: str, path: str, **kwargs: object) -> object:
+            assert method == "GET"
+            assert path == "/api/v1/runs/run_corrupt"
+            raise ApiResponseError(
+                409,
+                {
+                    "detail": "run evidence is unavailable",
+                    "code": "run_evidence_corrupt",
+                },
+            )
+
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    server = StdioMcpServer(settings, CorruptRunApi())  # type: ignore[arg-type]
+    response = server.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "stats_get_run",
+                "arguments": {"run_id": "run_corrupt"},
+            },
+        }
+    )
+
+    assert response == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+            "code": -32603,
+            "message": "Canonical run evidence is corrupt.",
+            "data": {"code": "run_evidence_corrupt"},
+        },
+    }
 
 
 def test_transform_schema_matches_the_dataset_runtime_contract() -> None:

@@ -80,15 +80,21 @@ test('durable API uses bounded same-origin workspace and canonical run requests'
   const workspaces = await api.listWorkspaces()
   assert.equal(workspaces.workspaces[0].name, 'Default workspace')
   await api.createWorkspace({ name: 'Process development', description: 'DOE history' })
-  const run = await api.createRun({
+  const inlineRun = await api.createRun({
     workspaceId: 'ws_default',
     toolId: 'inference.one_sample_t',
     inputs: { values: [1, 2, 3], population_mean: 1 },
+  })
+  const datasetRun = await api.createRun({
+    workspaceId: 'ws_default',
+    toolId: 'inference.one_sample_t',
     datasetVersionId: 'dsv_measurements',
+    variables: { values: ['col_measurement'] },
+    parameters: { population_mean: 1 },
   })
 
-  assert.equal(run.run_id, 'run_123')
-  assert.equal(run.provenance.engine.package, 'scipy')
+  assert.equal(inlineRun.run_id, 'run_123')
+  assert.equal(datasetRun.provenance.engine.package, 'scipy')
   assert.deepEqual(JSON.parse(calls[1].init.body), {
     name: 'Process development',
     description: 'DOE history',
@@ -98,10 +104,17 @@ test('durable API uses bounded same-origin workspace and canonical run requests'
     workspace_id: 'ws_default',
     tool_id: 'inference.one_sample_t',
     inputs: { values: [1, 2, 3], population_mean: 1 },
-    dataset_version_id: 'dsv_measurements',
   })
-  assert.equal(calls[2].init.method, 'POST')
-  assert.equal(calls[2].init.headers['Content-Type'], 'application/json')
+  assert.deepEqual(JSON.parse(calls[3].init.body), {
+    schema_version: '1.0',
+    workspace_id: 'ws_default',
+    tool_id: 'inference.one_sample_t',
+    dataset_version_id: 'dsv_measurements',
+    variables: { values: ['col_measurement'] },
+    parameters: { population_mean: 1 },
+  })
+  assert.equal(calls[3].init.method, 'POST')
+  assert.equal(calls[3].init.headers['Content-Type'], 'application/json')
 })
 
 test('history request encodes workspace tool status inclusive UTC bounds and bounded pagination', async () => {

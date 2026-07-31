@@ -172,12 +172,23 @@ export type RunFilters = {
   offset?: number
   limit?: number
 }
-export type CreateRunRequest = {
+type CreateRunRequestBase = {
   workspaceId: string
   toolId: string
-  inputs: JsonObject
-  datasetVersionId?: string
 }
+export type InlineCreateRunRequest = CreateRunRequestBase & {
+  inputs: JsonObject
+  datasetVersionId?: never
+  variables?: never
+  parameters?: never
+}
+export type DatasetCreateRunRequest = CreateRunRequestBase & {
+  datasetVersionId: string
+  variables: Record<string, string[]>
+  parameters?: JsonObject
+  inputs?: never
+}
+export type CreateRunRequest = InlineCreateRunRequest | DatasetCreateRunRequest
 
 export type DurableFetchResponse = {
   ok: boolean
@@ -803,10 +814,14 @@ export class DurableApi {
     const workspaceId = boundedId(input.workspaceId, 'workspace')
     const toolId = boundedId(input.toolId, 'tool')
     const body: JsonObject = {
-      schema_version: '1.0', workspace_id: workspaceId, tool_id: toolId, inputs: input.inputs,
+      schema_version: '1.0', workspace_id: workspaceId, tool_id: toolId,
     }
     if (input.datasetVersionId !== undefined) {
       body.dataset_version_id = boundedId(input.datasetVersionId, 'dataset version')
+      body.variables = input.variables
+      body.parameters = input.parameters ?? {}
+    } else {
+      body.inputs = input.inputs
     }
     return this.postJson('api/v1/runs', body, parseRunDetail, signal)
   }

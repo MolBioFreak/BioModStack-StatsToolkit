@@ -321,9 +321,18 @@ def create_app(
         if payload.get("status") == "rejected":
             payload = {**payload, "detail": payload["error"]["message"]}
             return JSONResponse(payload, status_code=422)
-        if payload.get("status") in {"failed", "recovery_required"}:
+        if payload.get("status") == "failed":
             payload = {**payload, "detail": payload["error"]["message"]}
             return JSONResponse(payload, status_code=500)
+        if payload.get("status") == "recovery_required":
+            recovery = payload.get("recovery")
+            detail = (
+                recovery.get("summary")
+                if isinstance(recovery, dict)
+                and isinstance(recovery.get("summary"), str)
+                else "Recorded execution evidence requires operator recovery."
+            )
+            return JSONResponse({**payload, "detail": detail}, status_code=409)
         return payload
 
     @application.post("/api/v1/tools/{tool_id}/execute")
@@ -635,15 +644,19 @@ def create_app(
         return {"offset": offset, "limit": limit, "runs": runs}
 
     @application.get("/api/v1/runs/{run_id}")
-    def get_run(run_id: str) -> dict[str, Any]:
+    def get_run(run_id: str) -> Any:
         try:
             return require_services().runs.get(run_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
-        except RuntimeError as exc:
-            raise HTTPException(
-                status_code=409, detail="run evidence is unavailable"
-            ) from exc
+        except RuntimeError:
+            return JSONResponse(
+                {
+                    "detail": "run evidence is unavailable",
+                    "code": "run_evidence_corrupt",
+                },
+                status_code=409,
+            )
 
     @application.get("/api/v1/runs/{run_id}/events")
     def run_events(run_id: str) -> dict[str, Any]:

@@ -13,6 +13,7 @@
     "src/platformState.ts",
     "src/toolExecution.ts",
     "src/analysisWorkbench.ts",
+    "src/createRunRequest.type-test.ts",
     "src/durableApi.ts",
     "src/durableWorkbench.ts",
     "src/RunProvenanceReceipt.tsx"

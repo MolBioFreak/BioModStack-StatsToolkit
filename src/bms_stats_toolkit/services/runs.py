@@ -1070,10 +1070,8 @@ class RunService:
         payload = json.loads(self.artifacts.read_verified(artifact))
         if not isinstance(payload, dict):
             raise RuntimeError("run artifact envelope is malformed")
-        recorded_dataset = payload.get("dataset_version_id", run["dataset_version_id"])
-        if recorded_dataset != run["dataset_version_id"]:
-            raise RuntimeError("run artifact dataset identity is contradictory")
-        payload["dataset_version_id"] = run["dataset_version_id"]
+        if run["status"] == "completed":
+            self._verify_completed_dataset_authority(run, payload)
         receipt_name = (
             "storage_receipt" if run["result_artifact_id"] else "error_storage_receipt"
         )
@@ -1084,6 +1082,31 @@ class RunService:
         }
         payload["deployment"] = self._deployment_receipt(run)
         return payload
+
+    @staticmethod
+    def _verify_completed_dataset_authority(
+        run: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> None:
+        if "dataset_version_id" not in payload or "dataset" not in payload:
+            raise RuntimeError("run artifact dataset authority is incomplete")
+        request = payload.get("request")
+        if not isinstance(request, dict) or "dataset_version_id" not in request:
+            raise RuntimeError("run request dataset authority is incomplete")
+        recorded = run["dataset_version_id"]
+        top_level = payload["dataset_version_id"]
+        nested = payload["dataset"]
+        requested = request["dataset_version_id"]
+        if recorded is None:
+            if top_level is not None or nested is not None or requested is not None:
+                raise RuntimeError("inline run dataset authority is contradictory")
+            return
+        if (
+            top_level != recorded
+            or not isinstance(nested, dict)
+            or nested.get("dataset_version_id") != recorded
+            or requested != recorded
+        ):
+            raise RuntimeError("dataset run authority is contradictory")
 
     @staticmethod
     def _deployment_receipt(

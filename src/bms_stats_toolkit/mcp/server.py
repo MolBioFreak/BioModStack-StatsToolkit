@@ -718,6 +718,16 @@ class StdioMcpServer:
                 }
         except ApiResponseError as exc:
             if (
+                exc.status == 409
+                and isinstance(exc.payload, dict)
+                and exc.payload.get("code") == "run_evidence_corrupt"
+            ):
+                raise McpError(
+                    -32603,
+                    "Canonical run evidence is corrupt.",
+                    data_code="run_evidence_corrupt",
+                ) from exc
+            if (
                 name == "stats_run_tool"
                 and exc.status == 422
                 and isinstance(exc.payload, dict)
