@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run_admission_rejected_fixture",
+  "workspace_id": "ws_default",
+  "status": "rejected",
+  "deployment": {
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+  },
+  "error": {
+    "code": "validation_error",
+    "message": "The statistical request was rejected."
+  },
+  "provenance": {
+    "runtime": {
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+    }
+  },
+  "error_storage_receipt": {
+    "artifact_id": "art_admission_error_fixture",
+    "sha256": "ddf0d6073752cadd08c18af386ba7e0516c3ce78368c69a1f422ff1bf9a1d877",
+    "size_bytes": 548
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run_runtime_rejected_fixture",
+  "workspace_id": "ws_default",
+  "status": "rejected",
+  "deployment": {
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+  },
+  "error": {
+    "code": "validation_error",
+    "message": "t-test is undefined for zero-variance data"
+  },
+  "provenance": {
+    "runtime": {
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+    }
+  },
+  "error_storage_receipt": {
+    "artifact_id": "art_runtime_error_fixture",
+    "sha256": "b9d8ea5c09488d1e4ac561c5d6e474742a253216fd1bb01fdcc340e9e18250d4",
+    "size_bytes": 553
+  }
+}

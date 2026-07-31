@@ -1,0 +1,99 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run_completed_fixture",
+  "workspace_id": "ws_default",
+  "rerun_of_run_id": null,
+  "status": "completed",
+  "deployment": {
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+  },
+  "tool": {
+    "id": "inference.one_sample_t",
+    "version": "1.0.0"
+  },
+  "tool_id": "inference.one_sample_t",
+  "tool_version": "1.0.0",
+  "dataset": null,
+  "request": {
+    "schema_version": "1.0",
+    "workspace_id": "ws_default",
+    "tool_id": "inference.one_sample_t",
+    "tool_version": "1.0.0",
+    "dataset_version_id": null,
+    "inputs": {
+      "values": [9, 10, 11],
+      "population_mean": 10,
+      "alpha": 0.05
+    },
+    "fixed_choices": {
+      "alternative": "two-sided",
+      "missing_policy": "error"
+    }
+  },
+  "parameters": {
+    "alpha": { "value": 0.05, "source": "defaulted" },
+    "alternative": { "value": "two-sided", "source": "method_fixed" },
+    "missing_policy": { "value": "error", "source": "method_fixed" },
+    "population_mean": { "value": 10, "source": "selected" }
+  },
+  "population": {
+    "rows_total": 3,
+    "rows_used": 3,
+    "rows_excluded": 0,
+    "exclusion_reasons": {}
+  },
+  "result": {
+    "method": "scipy_one_sample_t",
+    "statistic": 0.0,
+    "p_value": 1.0,
+    "alpha": 0.05,
+    "significant": false,
+    "estimates": { "sample_mean": 10.0, "population_mean": 10.0 },
+    "sample_sizes": [3],
+    "effect_size": 0.0,
+    "effect_size_method": "cohen_dz_one_sample",
+    "method_version": "1.0.0"
+  },
+  "diagnostics": [],
+  "warnings": [],
+  "provenance": {
+    "kernel": {
+      "module": "bms_stats_toolkit.tools.inference.t_tests",
+      "callable": "one_sample_t",
+      "version": "1.0.0"
+    },
+    "engine": {
+      "package": "scipy",
+      "method": "scipy.stats.ttest_1samp",
+      "version": "1.18.0"
+    },
+    "runtime": {
+      "python": "3.12.13",
+      "numpy": "2.5.1",
+      "application": "1.0.0",
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+    }
+  },
+  "outputs": [],
+  "artifacts": [
+    {
+      "artifact_id": "art_request_fixture",
+      "byte_size": 115,
+      "immutable": true,
+      "kind": "request_original",
+      "media_type": "application/json",
+      "relative_path": "sha256/5a/5a396b8593841694d623cf4c4e6231080a1092f62b9b871c2535eb92aae95880",
+      "sha256": "5a396b8593841694d623cf4c4e6231080a1092f62b9b871c2535eb92aae95880"
+    }
+  ],
+  "started_at": "2026-07-31T11:12:19.385449Z",
+  "completed_at": "2026-07-31T11:12:19.398075Z",
+  "storage_receipt": {
+    "artifact_id": "art_result_fixture",
+    "sha256": "43511d48a9c02e5f56dc8ee5cbab7ed8f46c2c31e0f94005cea45aae89b0e818",
+    "size_bytes": 4585
+  },
+  "api_version": "v1"
+}

@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import test from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 
 import {
   ApiError,
   DurableApi,
+  parseRunResponse,
 } from '../node_modules/.tmp/status-tests/durableApi.js'
+import { RunProvenanceReceipt } from '../node_modules/.tmp/status-tests/RunProvenanceReceipt.js'
 
 function jsonResponse(status, body) {
   return {
@@ -12,6 +18,10 @@ function jsonResponse(status, body) {
     status,
     text: async () => JSON.stringify(body),
   }
+}
+
+function fixture(name) {
+  return JSON.parse(readFileSync(resolve('tests', 'fixtures', name), 'utf8'))
 }
 
 const workspace = {
@@ -29,6 +39,7 @@ const completedRun = {
   run_id: 'run_123',
   workspace_id: 'ws_default',
   status: 'completed',
+  deployment: { source_revision: 'abc', image_digest: 'sha256:def' },
   tool: { id: 'inference.one_sample_t', version: '1.0.0' },
   tool_id: 'inference.one_sample_t',
   tool_version: '1.0.0',
@@ -207,4 +218,78 @@ test('structured failures retain safe detail durable run identity and terminal s
 test('malformed successful JSON is rejected instead of becoming UI authority', async () => {
   const api = new DurableApi(async () => jsonResponse(200, { workspaces: [{ name: 'Missing ID' }] }))
   await assert.rejects(() => api.listWorkspaces(), /Malformed workspace list response/)
+})
+
+test('real API terminal outcome fixtures preserve exact deployment authority without fabricating execution provenance', async () => {
+  const responses = new Map([
+    ['run_completed_fixture', fixture('run-completed.json')],
+    ['run_runtime_rejected_fixture', fixture('run-runtime-rejected.json')],
+    ['run_admission_rejected_fixture', fixture('run-admission-rejected.json')],
+  ])
+  const api = new DurableApi(async (url) => {
+    const runId = url.split('/').at(-1)
+    return jsonResponse(200, responses.get(runId))
+  })
+  const expectedDeployment = {
+    source_revision: '0123456789abcdef0123456789abcdef01234567',
+    image_digest: `sha256:${'89abcdef'.repeat(8)}`,
+  }
+
+  const completed = await api.getRun('run_completed_fixture')
+  assert.equal(completed.status, 'completed')
+  assert.deepEqual(completed.deployment, expectedDeployment)
+  assert.equal(completed.provenance.kernel.callable, 'one_sample_t')
+  assert.equal(completed.provenance.engine.method, 'scipy.stats.ttest_1samp')
+  assert.equal(completed.provenance.runtime.python, '3.12.13')
+  assert.equal(completed.artifacts[0].size_bytes, 115)
+
+  for (const runId of ['run_runtime_rejected_fixture', 'run_admission_rejected_fixture']) {
+    const rejected = await api.getRun(runId)
+    assert.equal(rejected.status, 'rejected')
+    assert.deepEqual(rejected.deployment, expectedDeployment)
+    assert.deepEqual(rejected.provenance, { runtime: expectedDeployment })
+    assert.equal(rejected.tool_id, null)
+    assert.equal(rejected.result, undefined)
+  }
+})
+
+test('completed terminal outcome without a result cannot become UI authority', () => {
+  const response = fixture('run-completed.json')
+  delete response.result
+  assert.throws(() => parseRunResponse(response), /Malformed run response/)
+})
+
+test('contradictory runtime and deployment identity cannot become UI authority', () => {
+  const response = fixture('run-completed.json')
+  response.provenance.runtime.source_revision = 'different-revision'
+  assert.throws(() => parseRunResponse(response), /Malformed run response/)
+})
+
+test('real API terminal outcomes render exact deployment identity and completed-only execution provenance', () => {
+  const completed = renderToStaticMarkup(createElement(RunProvenanceReceipt, {
+    run: parseRunResponse(fixture('run-completed.json')),
+  }))
+  const rejected = [
+    fixture('run-runtime-rejected.json'),
+    fixture('run-admission-rejected.json'),
+  ].map((response) => renderToStaticMarkup(createElement(RunProvenanceReceipt, {
+    run: parseRunResponse(response),
+  })))
+
+  for (const receipt of [completed, ...rejected]) {
+    assert.match(receipt, /Source revision/)
+    assert.match(receipt, /0123456789abcdef0123456789abcdef01234567/)
+    assert.match(receipt, /Image digest/)
+    assert.match(receipt, /sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef/)
+  }
+  assert.match(completed, /Kernel implementation/)
+  assert.match(completed, /one_sample_t/)
+  assert.match(completed, /Engine package/)
+  assert.match(completed, /scipy\.stats\.ttest_1samp/)
+  assert.match(completed, /Python/)
+  assert.match(completed, /3\.12\.13/)
+  for (const receipt of rejected) {
+    assert.doesNotMatch(receipt, /Kernel implementation|Engine package|Python|NumPy|Application/)
+    assert.doesNotMatch(receipt, /unavailable/)
+  }
 })

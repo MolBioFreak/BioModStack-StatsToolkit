@@ -102,6 +102,7 @@ export class DurableWorkbenchController {
   private readonly listeners = new Set<Listener>()
   private readonly workspacesLane = new RequestLane()
   private readonly datasetsLane = new RequestLane()
+  private readonly datasetImportLane = new RequestLane()
   private readonly datasetDetailLane = new RequestLane()
   private readonly historyLane = new RequestLane()
   private readonly runLane = new RequestLane()
@@ -162,6 +163,7 @@ export class DurableWorkbenchController {
   dispose(): void {
     this.workspacesLane.invalidate()
     this.datasetsLane.invalidate()
+    this.datasetImportLane.invalidate()
     this.datasetDetailLane.invalidate()
     this.historyLane.invalidate()
     this.runLane.invalidate()
@@ -223,6 +225,7 @@ export class DurableWorkbenchController {
 
   private clearWorkspaceScope(): void {
     this.datasetsLane.invalidate()
+    this.datasetImportLane.invalidate()
     this.datasetDetailLane.invalidate()
     this.historyLane.invalidate()
     this.runLane.invalidate()
@@ -235,6 +238,8 @@ export class DurableWorkbenchController {
       datasetDetail: null,
       datasetPreview: null,
       datasetDetailStatus: 'idle',
+      datasetActionStatus: 'idle',
+      datasetError: null,
       history: {
         ...this.state.history,
         status: 'ready',
@@ -253,6 +258,7 @@ export class DurableWorkbenchController {
 
   private async activateWorkspace(workspace: Workspace): Promise<void> {
     this.datasetsLane.invalidate()
+    this.datasetImportLane.invalidate()
     this.datasetDetailLane.invalidate()
     this.historyLane.invalidate()
     this.runLane.invalidate()
@@ -265,6 +271,7 @@ export class DurableWorkbenchController {
       datasetDetail: null,
       datasetPreview: null,
       datasetDetailStatus: 'idle',
+      datasetActionStatus: 'idle',
       datasetError: null,
       history: {
         ...emptyCollection<RunSummary>(),
@@ -357,16 +364,24 @@ export class DurableWorkbenchController {
   async importDataset(name: string, file: File): Promise<void> {
     const workspaceId = this.state.activeWorkspaceId
     if (!workspaceId) throw new Error('Select an active workspace before importing a dataset.')
+    const request = this.datasetImportLane.begin()
     this.update({ datasetActionStatus: 'loading', datasetError: null })
     try {
-      const imported = await this.api.importDataset({ workspaceId, name, file })
-      if (this.state.activeWorkspaceId !== workspaceId) return
+      const imported = await this.api.importDataset({ workspaceId, name, file }, request.signal)
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return
       await this.refreshDatasets()
-      this.update({ datasetActionStatus: 'ready' })
-      if (this.state.datasets.items.some((item) => item.dataset_version_id === imported.dataset_version_id)) {
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return
+      const importedIsSelectable = this.state.datasets.items.some(
+        (item) => item.workspace_id === workspaceId
+          && item.dataset_version_id === imported.dataset_version_id,
+      )
+      if (importedIsSelectable) {
         await this.selectDataset(imported.dataset_version_id)
+        if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return
       }
+      this.update({ datasetActionStatus: 'ready' })
     } catch (error) {
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId || isAbort(error)) return
       this.update({ datasetActionStatus: 'error', datasetError: errorMessage(error) })
       throw error
     }

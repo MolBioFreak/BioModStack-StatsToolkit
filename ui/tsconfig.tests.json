@@ -14,6 +14,7 @@
     "src/toolExecution.ts",
     "src/analysisWorkbench.ts",
     "src/durableApi.ts",
-    "src/durableWorkbench.ts"
+    "src/durableWorkbench.ts",
+    "src/RunProvenanceReceipt.tsx"
   ]
 }

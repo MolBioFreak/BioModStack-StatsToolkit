@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import test from 'node:test'
 
-import { ApiError } from '../node_modules/.tmp/status-tests/durableApi.js'
+import { ApiError, parseRunResponse } from '../node_modules/.tmp/status-tests/durableApi.js'
 import { DurableWorkbenchController } from '../node_modules/.tmp/status-tests/durableWorkbench.js'
 
 const defaultWorkspace = {
@@ -17,6 +19,20 @@ const projectWorkspace = {
   ...defaultWorkspace,
   workspace_id: 'ws_project',
   name: 'Project workspace',
+}
+
+function fixture(name) {
+  return JSON.parse(readFileSync(resolve('tests', 'fixtures', name), 'utf8'))
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((onResolve, onReject) => {
+    resolve = onResolve
+    reject = onReject
+  })
+  return { promise, resolve, reject }
 }
 
 function runSummary(id, workspaceId = 'ws_default', toolId = 'models.simple_ols', status = 'completed') {
@@ -119,6 +135,68 @@ test('workspace selection is server-backed and resets dataset run and history sc
   assert.equal(controller.snapshot.selectedRun, null)
   assert.equal(controller.snapshot.history.filters.workspaceId, 'ws_project')
   assert.deepEqual(calls.slice(-2), [['datasets', 'ws_project'], ['runs', 'ws_project']])
+})
+
+test('late dataset-import success is cancelled and cannot mutate an activated workspace', async () => {
+  const pendingImport = deferred()
+  let importSignal
+  const controller = new DurableWorkbenchController(baseApi({
+    importDataset: async ({ workspaceId }, signal) => {
+      assert.equal(workspaceId, 'ws_default')
+      importSignal = signal
+      return pendingImport.promise
+    },
+  }))
+  await controller.initialize()
+
+  const importing = controller.importDataset('Old workspace data', { name: 'old.csv' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(controller.snapshot.datasetActionStatus, 'loading')
+
+  await controller.selectWorkspace('ws_project')
+  assert.equal(importSignal.aborted, true)
+  assert.equal(controller.snapshot.datasetActionStatus, 'idle')
+  assert.equal(controller.snapshot.datasetError, null)
+
+  pendingImport.resolve({
+    workspace_id: 'ws_default',
+    dataset_id: 'ds_old',
+    dataset_version_id: 'dsv_old',
+    name: 'Old workspace data',
+    shape: { rows: 1, columns: 1 },
+    columns: [{ column_id: 'value', display_name: 'value' }],
+    created_at: '2026-07-31T12:00:00Z',
+  })
+  await importing
+
+  assert.equal(controller.snapshot.activeWorkspaceId, 'ws_project')
+  assert.equal(controller.snapshot.datasetActionStatus, 'idle')
+  assert.equal(controller.snapshot.selectedDatasetVersionId, null)
+  assert.deepEqual(controller.snapshot.datasets.items, [])
+})
+
+test('late dataset-import failure is cancelled and cannot publish an error into an activated workspace', async () => {
+  const pendingImport = deferred()
+  let importSignal
+  const controller = new DurableWorkbenchController(baseApi({
+    importDataset: async (_input, signal) => {
+      importSignal = signal
+      return pendingImport.promise
+    },
+  }))
+  await controller.initialize()
+
+  const importing = controller.importDataset('Old workspace data', { name: 'old.csv' })
+  await new Promise((resolve) => setImmediate(resolve))
+  await controller.selectWorkspace('ws_project')
+  pendingImport.reject(new Error('late failure from ws_default'))
+
+  await assert.doesNotReject(importing)
+  assert.equal(importSignal.aborted, true)
+  assert.equal(controller.snapshot.activeWorkspaceId, 'ws_project')
+  assert.equal(controller.snapshot.datasetActionStatus, 'idle')
+  assert.equal(controller.snapshot.datasetError, null)
+  assert.deepEqual(controller.snapshot.datasets.items, [])
 })
 
 test('guided execution creates a durable run in the active workspace and selects server artifacts', async () => {
@@ -285,6 +363,26 @@ test('a fresh controller reproduces a selected run only through GET run detail',
   assert.deepEqual(getCalls, ['run_saved', 'run_saved'])
   assert.deepEqual(reloaded.snapshot.selectedRun, first.snapshot.selectedRun)
   assert.equal(reloaded.snapshot.runArtifacts[0].artifact_id, 'art_run_saved')
+})
+
+test('fresh controllers reload every real terminal outcome with identical deployment authority', async () => {
+  for (const fixtureName of [
+    'run-completed.json',
+    'run-runtime-rejected.json',
+    'run-admission-rejected.json',
+  ]) {
+    const expected = parseRunResponse(fixture(fixtureName))
+    const api = baseApi({ getRun: async () => parseRunResponse(fixture(fixtureName)) })
+    const first = new DurableWorkbenchController(api)
+    const reloaded = new DurableWorkbenchController(api)
+
+    await first.loadRun(expected.run_id)
+    await reloaded.loadRun(expected.run_id)
+
+    assert.equal(reloaded.snapshot.selectedRun.status, expected.status)
+    assert.deepEqual(reloaded.snapshot.selectedRun.deployment, expected.deployment)
+    assert.deepEqual(reloaded.snapshot.selectedRun.provenance, expected.provenance)
+  }
 })
 
 test('rerun posts to the server then reloads the returned run instead of recalculating', async () => {

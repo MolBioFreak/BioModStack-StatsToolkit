@@ -60,6 +60,7 @@ export type ArtifactMetadata = {
   [key: string]: unknown
 }
 export type StorageReceipt = { artifact_id: string; sha256: string; size_bytes: number }
+export type DeploymentProvenance = { source_revision: string; image_digest: string }
 export type RunSummary = {
   schema_version: string
   run_id: string
@@ -73,6 +74,7 @@ export type RunSummary = {
   started_at: string | null
   completed_at: string | null
   failed_at: string | null
+  deployment: DeploymentProvenance
 }
 export type RunProvenance = {
   kernel: { module: string; callable: string; version: string }
@@ -85,7 +87,8 @@ export type RunProvenance = {
     image_digest: string
   }
 }
-export type RunDetail = Omit<RunSummary, 'tool_id' | 'tool_version' | 'created_at'> & {
+export type DeploymentOnlyRunProvenance = { runtime: DeploymentProvenance }
+type RunDetailBase = Omit<RunSummary, 'tool_id' | 'tool_version' | 'created_at' | 'status'> & {
   tool_id: string | null
   tool_version: string | null
   created_at: string | null
@@ -97,13 +100,27 @@ export type RunDetail = Omit<RunSummary, 'tool_id' | 'tool_version' | 'created_a
   result?: unknown
   diagnostics?: unknown[]
   warnings?: unknown[]
-  provenance?: RunProvenance
   outputs?: unknown[]
   artifacts?: ArtifactMetadata[]
   storage_receipt?: StorageReceipt
   error_storage_receipt?: StorageReceipt
   error?: { code?: string; message?: string; [key: string]: unknown }
 }
+export type CompletedRunDetail = RunDetailBase & {
+  status: 'completed'
+  provenance: RunProvenance
+  result: unknown
+}
+export type RejectedRunDetail = RunDetailBase & {
+  status: 'rejected'
+  provenance: DeploymentOnlyRunProvenance
+  error: { code?: string; message?: string; [key: string]: unknown }
+}
+export type OtherRunDetail = RunDetailBase & {
+  status: Exclude<RunStatus, 'completed' | 'rejected'>
+  provenance?: RunProvenance | DeploymentOnlyRunProvenance
+}
+export type RunDetail = CompletedRunDetail | RejectedRunDetail | OtherRunDetail
 export type RunList = { offset: number; limit: number; runs: RunSummary[] }
 export type RunArtifacts = { run_id: string; artifacts: ArtifactMetadata[] }
 export type RunFilters = {
@@ -347,6 +364,7 @@ function parseRunSummary(value: unknown): RunSummary {
     started_at: nullableString(value, 'started_at', 'run'),
     completed_at: nullableString(value, 'completed_at', 'run'),
     failed_at: nullableString(value, 'failed_at', 'run'),
+    deployment: parseDeployment(value.deployment),
   }
 }
 
@@ -373,12 +391,23 @@ function parseParameters(value: unknown): Record<string, ParameterReceipt> | und
   return parsed
 }
 
-function parseProvenance(value: unknown): RunProvenance | undefined {
-  if (value === undefined) return undefined
+function parseDeployment(value: unknown): DeploymentProvenance {
+  if (!isRecord(value)) throw new Error('Malformed run response')
+  return {
+    source_revision: requiredString(value, 'source_revision', 'run'),
+    image_digest: requiredString(value, 'image_digest', 'run'),
+  }
+}
+
+function sameDeployment(left: DeploymentProvenance, right: DeploymentProvenance): boolean {
+  return left.source_revision === right.source_revision && left.image_digest === right.image_digest
+}
+
+function parseFullProvenance(value: unknown, deployment: DeploymentProvenance): RunProvenance {
   if (!isRecord(value) || !isRecord(value.kernel) || !isRecord(value.engine) || !isRecord(value.runtime)) {
     throw new Error('Malformed run response')
   }
-  return {
+  const parsed: RunProvenance = {
     kernel: {
       module: requiredString(value.kernel, 'module', 'run'),
       callable: requiredString(value.kernel, 'callable', 'run'),
@@ -397,6 +426,31 @@ function parseProvenance(value: unknown): RunProvenance | undefined {
       image_digest: requiredString(value.runtime, 'image_digest', 'run'),
     },
   }
+  if (!sameDeployment(parsed.runtime, deployment)) throw new Error('Malformed run response')
+  return parsed
+}
+
+function parseDeploymentOnlyProvenance(
+  value: unknown,
+  deployment: DeploymentProvenance,
+): DeploymentOnlyRunProvenance {
+  if (!isRecord(value) || !isRecord(value.runtime) || value.kernel !== undefined || value.engine !== undefined) {
+    throw new Error('Malformed run response')
+  }
+  const runtime = parseDeployment(value.runtime)
+  if (!sameDeployment(runtime, deployment)) throw new Error('Malformed run response')
+  return { runtime }
+}
+
+function parseOptionalProvenance(
+  value: unknown,
+  deployment: DeploymentProvenance,
+): RunProvenance | DeploymentOnlyRunProvenance | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new Error('Malformed run response')
+  return value.kernel !== undefined || value.engine !== undefined
+    ? parseFullProvenance(value, deployment)
+    : parseDeploymentOnlyProvenance(value, deployment)
 }
 
 function parseRunDetail(value: unknown): RunDetail {
@@ -415,7 +469,8 @@ function parseRunDetail(value: unknown): RunDetail {
   const error = value.error === undefined
     ? undefined
     : isRecord(value.error) ? value.error as RunDetail['error'] : (() => { throw new Error('Malformed run response') })()
-  return {
+  const deployment = parseDeployment(value.deployment)
+  const common: RunDetailBase = {
     schema_version: requiredString(value, 'schema_version', 'run'),
     run_id: requiredString(value, 'run_id', 'run'),
     workspace_id: requiredString(value, 'workspace_id', 'run'),
@@ -423,7 +478,6 @@ function parseRunDetail(value: unknown): RunDetail {
     rerun_of_run_id: nullableString(value, 'rerun_of_run_id', 'run'),
     tool_id: toolId,
     tool_version: toolVersion,
-    status: value.status,
     created_at: typeof value.created_at === 'string' ? value.created_at : null,
     started_at: nullableString(value, 'started_at', 'run'),
     completed_at: nullableString(value, 'completed_at', 'run'),
@@ -436,12 +490,35 @@ function parseRunDetail(value: unknown): RunDetail {
     result: value.result,
     diagnostics: value.diagnostics === undefined ? undefined : Array.isArray(value.diagnostics) ? value.diagnostics : undefined,
     warnings: value.warnings === undefined ? undefined : Array.isArray(value.warnings) ? value.warnings : undefined,
-    provenance: parseProvenance(value.provenance),
     outputs: value.outputs === undefined ? undefined : Array.isArray(value.outputs) ? value.outputs : undefined,
     artifacts,
     storage_receipt: parseStorageReceipt(value.storage_receipt),
     error_storage_receipt: parseStorageReceipt(value.error_storage_receipt),
     error,
+    deployment,
+  }
+  if (value.status === 'completed') {
+    if (value.result === undefined) throw new Error('Malformed run response')
+    return {
+      ...common,
+      status: 'completed',
+      provenance: parseFullProvenance(value.provenance, deployment),
+      result: value.result,
+    }
+  }
+  if (value.status === 'rejected') {
+    if (!error) throw new Error('Malformed run response')
+    return {
+      ...common,
+      status: 'rejected',
+      provenance: parseDeploymentOnlyProvenance(value.provenance, deployment),
+      error,
+    }
+  }
+  return {
+    ...common,
+    status: value.status,
+    provenance: parseOptionalProvenance(value.provenance, deployment),
   }
 }
 
@@ -460,13 +537,17 @@ function parseRunList(value: unknown): RunList {
 
 function parseArtifact(value: unknown): ArtifactMetadata {
   if (!isRecord(value)) throw new Error('Malformed artifact response')
+  const recordedSize = value.size_bytes ?? value.byte_size
+  if (typeof recordedSize !== 'number' || !Number.isFinite(recordedSize)) {
+    throw new Error('Malformed artifact response')
+  }
   return {
     ...value,
     artifact_id: requiredString(value, 'artifact_id', 'artifact'),
     kind: requiredString(value, 'kind', 'artifact'),
     media_type: requiredString(value, 'media_type', 'artifact'),
     sha256: requiredString(value, 'sha256', 'artifact'),
-    size_bytes: finiteNumber(value, 'size_bytes', 'artifact'),
+    size_bytes: recordedSize,
   }
 }
 

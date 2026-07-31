@@ -11,6 +11,7 @@ import { GuidedToolForm } from './GuidedToolForm'
 import { DurableApi, type RunDetail, type RunStatus } from './durableApi'
 import { DurableWorkbenchController } from './durableWorkbench'
 import { nextPlatformStateAfterFailure } from './platformState'
+import { RunProvenanceReceipt } from './RunProvenanceReceipt'
 import { ScientificVisualization } from './ScientificVisualization'
 import { formatJson, parseToolInput, toolApiUrl } from './toolExecution'
 
@@ -565,16 +566,7 @@ function App() {
                     {selectedRun.rerun_of_run_id ? <div><dt>Rerun of</dt><dd><code>{selectedRun.rerun_of_run_id}</code></dd></div> : null}
                   </dl>
 
-                  <div className="provenance-grid">
-                    <article>
-                      <h5>Kernel implementation</h5>
-                      <dl><div><dt>Module</dt><dd><code>{selectedRun.provenance?.kernel.module ?? 'unavailable'}</code></dd></div><div><dt>Callable</dt><dd><code>{selectedRun.provenance?.kernel.callable ?? 'unavailable'}</code></dd></div><div><dt>Version</dt><dd>{selectedRun.provenance?.kernel.version ?? 'unavailable'}</dd></div></dl>
-                    </article>
-                    <article>
-                      <h5>Engine package</h5>
-                      <dl><div><dt>Package</dt><dd>{selectedRun.provenance?.engine.package ?? 'unavailable'}</dd></div><div><dt>Method</dt><dd><code>{selectedRun.provenance?.engine.method ?? 'unavailable'}</code></dd></div><div><dt>Version</dt><dd>{selectedRun.provenance?.engine.version ?? 'unavailable'}</dd></div></dl>
-                    </article>
-                  </div>
+                  <RunProvenanceReceipt run={selectedRun} />
 
                   <div className="parameter-provenance">
                     <h5>Parameter provenance</h5>

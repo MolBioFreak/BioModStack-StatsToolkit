@@ -64,6 +64,7 @@ test('posts the parsed object to the discovered execution URL', async () => {
         run_id: 'run_123',
         workspace_id: 'ws_default',
         status: 'completed',
+        deployment: { source_revision: 'abc', image_digest: 'sha256:def' },
         tool: { id: 'inference.one_sample_t', version: '1.0.0' },
         tool_id: 'inference.one_sample_t',
         tool_version: '1.0.0',

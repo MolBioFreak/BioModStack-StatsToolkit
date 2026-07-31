@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import test from 'node:test'
 
 const mainSource = readFileSync(resolve('src/main.tsx'), 'utf8')
+const provenanceSource = readFileSync(resolve('src/RunProvenanceReceipt.tsx'), 'utf8')
 const cssSource = readFileSync(resolve('src/index.css'), 'utf8')
 
 test('first visit waits for real user input instead of auto-running example data', () => {
@@ -43,8 +44,10 @@ test('durable workbench exposes workspace dataset history provenance and saved a
     'Saved run receipt',
     'Saved artifacts',
     'Parameter provenance',
+    'Source revision',
+    'Image digest',
   ]) {
-    assert.match(mainSource, new RegExp(label))
+    assert.match(`${mainSource}\n${provenanceSource}`, new RegExp(label))
   }
   assert.match(mainSource, /DurableWorkbenchController/)
   assert.match(mainSource, /createRun/)
