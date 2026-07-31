@@ -35,6 +35,8 @@ ID_FIELDS = {
     "columns": ("column_record_id",),
     "runs": ("run_id",),
     "artifacts": ("artifact_id",),
+    "import_operations": ("import_operation_id",),
+    "import_artifacts": ("import_operation_id", "artifact_id"),
     "run_events": ("event_id",),
     "audit_records": ("audit_id",),
 }
@@ -51,6 +53,7 @@ REFERENCE_ENTITIES = {
     "rerun_of_run_id": "runs",
     "run_id": "runs",
     "artifact_id": "artifacts",
+    "import_operation_id": "import_operations",
     "manifest_artifact_id": "artifacts",
     "schema_artifact_id": "artifacts",
     "parquet_artifact_id": "artifacts",
@@ -459,8 +462,16 @@ class PortableWorkspaceService:
                 or declared[path]["semantic_role"] != "immutable_artifact"
             ):
                 raise ValueError("portable bundle artifact member is missing")
-            if artifact["size_bytes"] != declared[path]["byte_count"]:
-                raise ValueError("portable bundle artifact size contradicts metadata")
+            data = payloads[path]
+            if (
+                artifact["sha256"] != _sha256(data)
+                or artifact["size_bytes"] != len(data)
+                or declared[path]["sha256"] != artifact["sha256"]
+                or declared[path]["byte_count"] != artifact["size_bytes"]
+            ):
+                raise ValueError(
+                    "portable bundle artifact receipt contradicts verified metadata member"
+                )
             expected_artifact_owners.setdefault(path, []).append(
                 _owner("artifact", str(artifact["artifact_id"]))
             )

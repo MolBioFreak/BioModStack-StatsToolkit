@@ -47,6 +47,8 @@ PORTABLE_TABLES = (
     "run_inputs",
     "run_outputs",
     "artifacts",
+    "import_operations",
+    "import_artifacts",
     "run_events",
     "idempotency_claims",
     "audit_records",
@@ -59,6 +61,7 @@ PORTABLE_ID_COLUMNS = {
     "columns": "column_record_id",
     "runs": "run_id",
     "artifacts": "artifact_id",
+    "import_operations": "import_operation_id",
     "run_events": "event_id",
     "audit_records": "audit_id",
 }
@@ -1927,6 +1930,16 @@ class MetadataStore:
             "artifacts": (
                 "SELECT * FROM artifacts WHERE workspace_id=? "
                 "AND kind NOT IN ('workspace_bundle','workspace_bundle_source')",
+                (workspace_id,),
+            ),
+            "import_operations": (
+                "SELECT * FROM import_operations WHERE workspace_id=?",
+                (workspace_id,),
+            ),
+            "import_artifacts": (
+                "SELECT ia.* FROM import_artifacts ia JOIN import_operations o "
+                "ON o.import_operation_id=ia.import_operation_id "
+                "WHERE o.workspace_id=?",
                 (workspace_id,),
             ),
             "run_events": (

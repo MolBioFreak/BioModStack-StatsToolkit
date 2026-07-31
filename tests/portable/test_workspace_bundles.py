@@ -88,6 +88,19 @@ def rebuild_tar(members: list[tuple[str, bytes]]) -> bytes:
     return stream.getvalue()
 
 
+def rebuild_with_rehashed_member(payload: bytes, path: str, data: bytes) -> bytes:
+    members = tar_members(payload)
+    manifest = json.loads(members["manifest.json"])
+    receipt = next(item for item in manifest["members"] if item["path"] == path)
+    receipt["sha256"] = hashlib.sha256(data).hexdigest()
+    receipt["byte_count"] = len(data)
+    members[path] = data
+    members["manifest.json"] = json.dumps(
+        manifest, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return rebuild_tar(list(members.items()))
+
+
 def counts(settings: Settings) -> tuple[dict[str, int], dict[str, int], set[str]]:
     services = ServiceContainer.build(settings)
     try:
@@ -236,6 +249,10 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
         )
         dataset_bound_run_id = str(dataset_bound["run_id"])
         source_snapshot = services.metadata.export_workspace_snapshot(workspace_id)
+        source_operations = source_snapshot["tables"]["import_operations"]
+        source_import_artifacts = source_snapshot["tables"]["import_artifacts"]
+        assert source_operations
+        assert source_import_artifacts
         source_relations = {
             str(row["duckdb_relation_key"])
             for table in ("dataset_versions", "run_inputs", "run_outputs")
@@ -261,6 +278,11 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
             ("columns", "columns", "column_record_id"),
             ("runs", "runs", "run_id"),
             ("artifacts", "artifacts", "artifact_id"),
+            (
+                "import_operations",
+                "import_operations",
+                "import_operation_id",
+            ),
             ("run_events", "run_events", "event_id"),
             ("audit_records", "audit_records", "audit_id"),
         ):
@@ -315,6 +337,49 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
         runs_by_id = {
             str(row["run_id"]): row for row in imported_snapshot["tables"]["runs"]
         }
+        imported_operation_ids = {
+            str(row["import_operation_id"])
+            for row in imported_snapshot["tables"]["import_operations"]
+        }
+        imported_artifact_ids = set(artifacts_by_id)
+        for source_operation in source_operations:
+            mapped_operation_id = by_type[
+                ("import_operations", source_operation["import_operation_id"])
+            ]
+            assert mapped_operation_id in imported_operation_ids
+            imported_operation = next(
+                row
+                for row in imported_snapshot["tables"]["import_operations"]
+                if row["import_operation_id"] == mapped_operation_id
+            )
+            assert imported_operation["workspace_id"] == target_workspace_id
+        for receipt in imported_snapshot["tables"]["import_artifacts"]:
+            assert receipt["import_operation_id"] in imported_operation_ids
+            assert receipt["artifact_id"] in imported_artifact_ids
+            artifact = artifacts_by_id[str(receipt["artifact_id"])]
+            assert artifact["workspace_id"] == target_workspace_id
+        assert len(imported_snapshot["tables"]["import_artifacts"]) == len(
+            source_import_artifacts
+        )
+        for source_receipt in source_import_artifacts:
+            source_pair = "\x00".join(
+                (
+                    str(source_receipt["import_operation_id"]),
+                    str(source_receipt["artifact_id"]),
+                )
+            )
+            target_pair = "\x00".join(
+                (
+                    by_type[
+                        (
+                            "import_operations",
+                            source_receipt["import_operation_id"],
+                        )
+                    ],
+                    by_type[("artifacts", source_receipt["artifact_id"])],
+                )
+            )
+            assert by_type[("import_artifacts", source_pair)] == target_pair
         parameters_by_run: dict[str, list[dict[str, Any]]] = {}
         for parameter in imported_snapshot["tables"]["run_parameters"]:
             parameters_by_run.setdefault(str(parameter["run_id"]), []).append(parameter)
@@ -423,6 +488,10 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
             rejected_run_id,
             version_id,
             *[
+                str(row["import_operation_id"])
+                for row in source_snapshot["tables"]["import_operations"]
+            ],
+            *[
                 str(row["artifact_id"])
                 for row in source_snapshot["tables"]["artifacts"]
             ],
@@ -438,6 +507,7 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
                 "current_dataset_version_id",
                 "artifact_id",
                 "dataset_manifest_artifact_id",
+                "import_operation_id",
             }
             if isinstance(value, dict):
                 found: set[str] = set()
@@ -460,6 +530,17 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
             decoded = json.loads(services.artifacts.read_verified(artifact))
             assert identity_values(decoded).isdisjoint(forbidden_identity_values)
 
+        workspace_manifest = artifacts_by_id[
+            str(imported_snapshot["tables"]["workspaces"][0]["manifest_artifact_id"])
+        ]
+        workspace_manifest_payload = json.loads(
+            services.artifacts.read_verified(workspace_manifest)
+        )
+        assert workspace_manifest_payload["workspace_id"] == target_workspace_id
+        assert (
+            workspace_manifest_payload["import_operation_id"] in imported_operation_ids
+        )
+
         replay = services.portable.import_workspace(
             payload, idempotency_key="all-collisions"
         )
@@ -478,6 +559,60 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
         ) == before
     finally:
         services.close()
+
+
+def test_operation_and_artifact_collisions_remap_without_workspace_collision(
+    tmp_path: Path,
+) -> None:
+    source = ServiceContainer.build(settings_for(tmp_path / "source"))
+    target = ServiceContainer.build(settings_for(tmp_path / "target"))
+    try:
+        workspace_id, _, _ = populated(source)
+        source_snapshot = source.metadata.export_workspace_snapshot(workspace_id)
+        source_operation_id = str(
+            source_snapshot["tables"]["import_operations"][0]["import_operation_id"]
+        )
+        source_artifact_id = str(
+            source_snapshot["tables"]["import_artifacts"][0]["artifact_id"]
+        )
+        export = source.portable.export_workspace(workspace_id)
+        payload = bundle_bytes(source, export["artifact_id"])
+
+        target.metadata.create_import_operation(
+            workspace_id="ws_default",
+            operation_type="import",
+            import_operation_id=source_operation_id,
+        )
+        occupied = target.artifacts.put_bytes(
+            b"occupied artifact identity",
+            kind="collision_fixture",
+            media_type="application/octet-stream",
+        ).as_record(workspace_id="ws_default")
+        occupied["artifact_id"] = source_artifact_id
+        target.metadata.register_artifact(occupied)
+
+        imported = target.portable.import_workspace(
+            payload, idempotency_key="independent-collisions"
+        )
+        assert imported["workspace_id"] == workspace_id
+        mappings = {
+            (row["entity_type"], row["source_id"]): row["target_id"]
+            for row in target.metadata.list_portable_id_mappings(imported["import_id"])
+        }
+        mapped_operation_id = mappings[("import_operations", source_operation_id)]
+        mapped_artifact_id = mappings[("artifacts", source_artifact_id)]
+        assert mapped_operation_id != source_operation_id
+        assert mapped_artifact_id != source_artifact_id
+        operation = target.metadata.get_import_operation(mapped_operation_id)
+        assert operation is not None
+        assert operation["workspace_id"] == workspace_id
+        assert any(
+            row["artifact_id"] == mapped_artifact_id
+            for row in target.metadata.list_import_artifacts(mapped_operation_id)
+        )
+    finally:
+        target.close()
+        source.close()
 
 
 @pytest.mark.parametrize(
@@ -524,6 +659,43 @@ def test_one_mutation_tampering_fails_before_any_publication(
     try:
         with pytest.raises(ValueError, match="bundle"):
             target.portable.import_workspace(hostile, idempotency_key="hostile")
+    finally:
+        target.close()
+    assert counts(target_settings) == before
+
+
+def test_fully_rehashed_bundle_with_artifact_receipt_contradiction_fails_closed(
+    tmp_path: Path,
+) -> None:
+    source = ServiceContainer.build(settings_for(tmp_path / "source"))
+    try:
+        workspace_id, _, _ = populated(source)
+        export = source.portable.export_workspace(workspace_id)
+        original = bundle_bytes(source, export["artifact_id"])
+        members = tar_members(original)
+        snapshot = json.loads(members["metadata/workspace.json"])
+        source_artifact = next(
+            row for row in snapshot["tables"]["artifacts"] if row["kind"] == "source"
+        )
+        path = f"artifacts/{source_artifact['sha256']}"
+        records = json.loads(members[path])
+        records[0]["value"] = 8.5
+        contradictory = rebuild_with_rehashed_member(
+            original,
+            path,
+            json.dumps(records, sort_keys=True, separators=(",", ":")).encode(),
+        )
+    finally:
+        source.close()
+
+    target_settings = settings_for(tmp_path / "target")
+    before = counts(target_settings)
+    target = ServiceContainer.build(target_settings)
+    try:
+        with pytest.raises(ValueError, match="artifact.*metadata"):
+            target.portable.import_workspace(
+                contradictory, idempotency_key="contradictory-receipt"
+            )
     finally:
         target.close()
     assert counts(target_settings) == before
