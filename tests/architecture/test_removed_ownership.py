@@ -116,7 +116,8 @@ PROHIBITED_BOUNDARY_CASES = (
 ALLOWED_LOCALHOST_NETWORK_LINE = (
     "compose.stats-toolkit.yml",
     'test: ["CMD", "python", "-c", "import urllib.request; '
-    "urllib.request.urlopen('http://127.0.0.1:18181/health/ready', timeout=5).read()\"]",
+    "urllib.request.urlopen('http://127.0.0.1:${BMS_STATS_API_PORT:-18181}/health/ready', "
+    'timeout=5).read()"]',
 )
 ALLOWED_STANDARD_CACHE_LINE = (
     "docker/stats-toolkit-web.nginx.conf",

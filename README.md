@@ -84,7 +84,9 @@ docker compose -f compose.stats-toolkit.yml config --quiet
 docker compose -f compose.stats-toolkit.yml up --build
 ```
 
-The web surface is available at `http://127.0.0.1:18180/stats/`; the API listens on `http://127.0.0.1:18181`.
+The web surface is available at `http://127.0.0.1:18180/stats/`; the API listens on `http://127.0.0.1:18181`. Port `18182` remains closed. The API keeps its root filesystem read-only and runs as `10001:10001`; a bounded one-shot initializer owns the separate active-state and backup named-volume roots before the API starts.
+
+See [the durable Compose operator runbook](docs/operators/stats-toolkit-durable-compose.md) for first boot, ownership and mount inspection, backup separation, restart/container-replacement checks, and isolated recovery rules. This Phase 2 deployment contract is Development-only and does not authorize a production or `main` deployment.
 
 ## Extracted generic numerical kernels
 
