@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run_recovery_required_fixture",
+  "workspace_id": "ws_default",
+  "dataset_version_id": null,
+  "rerun_of_run_id": null,
+  "tool_id": "inference.one_sample_t",
+  "tool_version": "1.0.0",
+  "status": "recovery_required",
+  "created_at": "2000-01-01T00:00:00.000000Z",
+  "started_at": "2026-07-31T12:22:33.430211Z",
+  "completed_at": null,
+  "failed_at": "2026-07-31T12:22:33.502898Z",
+  "deployment": {
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+  },
+  "recovery": {
+    "summary": "Recorded execution evidence requires operator recovery.",
+    "explanation": "A persisted result artifact failed integrity verification."
+  }
+}

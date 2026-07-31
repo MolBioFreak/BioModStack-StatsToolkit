@@ -2,8 +2,28 @@ import type { RunDetail } from './durableApi.js'
 
 export function RunProvenanceReceipt({ run }: { run: RunDetail }) {
   const completed = run.status === 'completed' ? run.provenance : null
+  const terminalError = run.status === 'rejected' || run.status === 'failed' ? run.error : null
+  const recovery = run.status === 'recovery_required' ? run.recovery : null
   return (
     <div className="provenance-grid">
+      {terminalError ? (
+        <article>
+          <h5>Persisted terminal error</h5>
+          <dl>
+            <div><dt>Code</dt><dd><code>{terminalError.code}</code></dd></div>
+            <div><dt>Explanation</dt><dd>{terminalError.message}</dd></div>
+          </dl>
+        </article>
+      ) : null}
+      {recovery ? (
+        <article>
+          <h5>Recovery required</h5>
+          <dl>
+            <div><dt>Summary</dt><dd>{recovery.summary}</dd></div>
+            <div><dt>Explanation</dt><dd>{recovery.explanation}</dd></div>
+          </dl>
+        </article>
+      ) : null}
       {completed ? (
         <>
           <article>

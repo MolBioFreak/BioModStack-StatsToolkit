@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run_failed_fixture",
+  "workspace_id": "ws_default",
+  "status": "failed",
+  "deployment": {
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+  },
+  "error": {
+    "code": "execution_error",
+    "message": "The statistical execution could not be completed."
+  },
+  "provenance": {
+    "runtime": {
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+    }
+  },
+  "error_storage_receipt": {
+    "artifact_id": "art_failed_error_fixture",
+    "sha256": "89442bd2936b411eb29de59164c83e12a252347a1284c56cafb392db31b54f31",
+    "size_bytes": 557
+  }
+}

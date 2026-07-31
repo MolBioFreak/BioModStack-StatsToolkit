@@ -291,6 +291,59 @@ def test_idempotency_replays_across_independent_app_instances_and_conflicts(
         assert len(second.get("/api/v1/runs").json()["runs"]) == 1
 
 
+def test_mixed_inline_and_dataset_authority_is_rejected_before_admission(
+    tmp_path: Path,
+) -> None:
+    mixed = {
+        "workspace_id": "ws_default",
+        "dataset_version_id": "dsv_conflicting_authority",
+        "tool_id": "inference.one_sample_t",
+        "inputs": {"values": [9, 10, 11], "population_mean": 10},
+        "variables": {"values": ["col_values"]},
+    }
+    valid_inline = {
+        "workspace_id": "ws_default",
+        "tool_id": "inference.one_sample_t",
+        "inputs": {"values": [9, 10, 11], "population_mean": 10},
+    }
+
+    with client_for(tmp_path) as client:
+        validation = client.post("/api/v1/runs/validate", json=mixed)
+        assert validation.status_code == 422
+        assert validation.json() == {
+            "detail": "inputs and dataset_version_id are mutually exclusive"
+        }
+
+        rejected = client.post(
+            "/api/v1/runs",
+            json=mixed,
+            headers={"Idempotency-Key": "authority-key"},
+        )
+        assert rejected.status_code == 422
+        assert rejected.json() == {
+            "detail": "inputs and dataset_version_id are mutually exclusive"
+        }
+        assert client.get("/api/v1/runs").json()["runs"] == []
+
+        admitted = client.post(
+            "/api/v1/runs",
+            json=valid_inline,
+            headers={"Idempotency-Key": "authority-key"},
+        )
+        assert admitted.status_code == 200, admitted.text
+
+        repeated_mixed = client.post(
+            "/api/v1/runs",
+            json=mixed,
+            headers={"Idempotency-Key": "authority-key"},
+        )
+        assert repeated_mixed.status_code == 422
+        assert repeated_mixed.json() == rejected.json()
+        assert [
+            item["run_id"] for item in client.get("/api/v1/runs").json()["runs"]
+        ] == [admitted.json()["run_id"]]
+
+
 def test_validate_only_does_not_create_a_run_and_rerun_creates_lineage(
     tmp_path: Path,
 ) -> None:

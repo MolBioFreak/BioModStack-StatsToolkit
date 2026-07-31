@@ -173,6 +173,14 @@ def test_reconciliation_marks_corrupt_recorded_evidence_recovery_required(
     with TestClient(create_app(settings=settings)) as reopened:
         detail = reopened.get(f"/api/v1/runs/{created['run_id']}").json()
         assert detail["status"] == "recovery_required"
+        assert detail["deployment"] == {
+            "source_revision": SOURCE_REVISION,
+            "image_digest": IMAGE_DIGEST,
+        }
+        assert detail["recovery"] == {
+            "summary": "Recorded execution evidence requires operator recovery.",
+            "explanation": "A persisted result artifact failed integrity verification.",
+        }
         event = reopened.get(f"/api/v1/runs/{created['run_id']}/events").json()[
             "events"
         ][-1]

@@ -39,7 +39,11 @@ done
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 compose_file="$root/compose.stats-toolkit.yml"
-if [[ -n "$(git -C "$root" status --porcelain --untracked-files=all)" ]]; then
+if ! candidate_status=$(git -C "$root" status --porcelain --untracked-files=all); then
+  echo "unable to establish deployment candidate cleanliness" >&2
+  exit 1
+fi
+if [[ -n "$candidate_status" ]]; then
   echo "refusing a dirty deployment candidate" >&2
   exit 1
 fi

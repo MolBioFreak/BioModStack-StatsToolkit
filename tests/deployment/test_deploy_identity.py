@@ -28,6 +28,7 @@ def _harness(
     running_image: str = IMAGE_ID,
     api_source: str = SOURCE_REVISION,
     api_image: str = IMAGE_ID,
+    git_status_exit: int = 0,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -37,6 +38,8 @@ def _harness(
         f"""import sys
 args = sys.argv[1:]
 if "status" in args:
+    if {git_status_exit!r}:
+        raise SystemExit({git_status_exit!r})
     print("", end="")
 elif "rev-parse" in args:
     print({SOURCE_REVISION!r})
@@ -113,7 +116,11 @@ else:
         stderr=subprocess.STDOUT,
         check=False,
     )
-    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    events = (
+        [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        if log.exists()
+        else []
+    )
     return result, events
 
 
@@ -181,3 +188,13 @@ def test_deployment_tool_rejects_container_or_api_identity_spoof(
 
     assert result.returncode != 0
     assert message in result.stdout
+
+
+def test_deployment_tool_fails_closed_when_cleanliness_cannot_be_established(
+    tmp_path: Path,
+) -> None:
+    result, events = _harness(tmp_path, git_status_exit=3)
+
+    assert result.returncode != 0
+    assert "unable to establish deployment candidate cleanliness" in result.stdout
+    assert events == []

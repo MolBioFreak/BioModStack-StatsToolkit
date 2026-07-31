@@ -370,6 +370,8 @@ test('fresh controllers reload every real terminal outcome with identical deploy
     'run-completed.json',
     'run-runtime-rejected.json',
     'run-admission-rejected.json',
+    'run-failed.json',
+    'run-recovery-required.json',
   ]) {
     const expected = parseRunResponse(fixture(fixtureName))
     const api = baseApi({ getRun: async () => parseRunResponse(fixture(fixtureName)) })
@@ -382,6 +384,8 @@ test('fresh controllers reload every real terminal outcome with identical deploy
     assert.equal(reloaded.snapshot.selectedRun.status, expected.status)
     assert.deepEqual(reloaded.snapshot.selectedRun.deployment, expected.deployment)
     assert.deepEqual(reloaded.snapshot.selectedRun.provenance, expected.provenance)
+    assert.deepEqual(reloaded.snapshot.selectedRun.error, expected.error)
+    assert.deepEqual(reloaded.snapshot.selectedRun.recovery, expected.recovery)
   }
 })
 

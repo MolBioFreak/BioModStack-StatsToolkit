@@ -237,18 +237,26 @@ def _run_schema() -> dict[str, Any]:
                 if value.get("type") != "array"
             }
         )
-        branches.append(
-            _object_schema(
-                {
-                    "schema_version": {"type": "string", "enum": ["1.0"]},
-                    "workspace_id": deepcopy(_STRING_ID),
-                    "dataset_version_id": deepcopy(_STRING_ID),
-                    "tool_id": {"const": tool_id},
-                    "inputs": deepcopy(input_schema),
-                    "variables": variables,
-                    "parameters": parameters,
-                },
-                ("tool_id",),
+        common = {
+            "schema_version": {"type": "string", "enum": ["1.0"]},
+            "workspace_id": deepcopy(_STRING_ID),
+            "tool_id": {"const": tool_id},
+        }
+        branches.extend(
+            (
+                _object_schema(
+                    {**common, "inputs": deepcopy(input_schema)},
+                    ("tool_id", "inputs"),
+                ),
+                _object_schema(
+                    {
+                        **common,
+                        "dataset_version_id": deepcopy(_STRING_ID),
+                        "variables": variables,
+                        "parameters": parameters,
+                    },
+                    ("tool_id", "dataset_version_id", "variables"),
+                ),
             )
         )
     return {"oneOf": branches, "x-tool-input-schemas": input_schemas}

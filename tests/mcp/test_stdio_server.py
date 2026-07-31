@@ -380,17 +380,30 @@ def test_static_tool_list_matches_compact_spec_and_nine_kernel_enum(
         tool["inputSchema"] for tool in tools if tool["name"] == "stats_run_tool"
     )
     branches = run_schema["oneOf"]
-    assert len(branches) == len(EXPECTED_TOOL_IDS)
+    assert len(branches) == 2 * len(EXPECTED_TOOL_IDS)
     assert {
         branch["properties"]["tool_id"]["const"] for branch in branches
     } == EXPECTED_TOOL_IDS
+    authority_shapes: dict[str, set[str]] = {
+        tool_id: set() for tool_id in EXPECTED_TOOL_IDS
+    }
     for branch in branches:
         tool_id = branch["properties"]["tool_id"]["const"]
         assert branch["additionalProperties"] is False
         assert "tool_id" in branch["required"]
-        assert (
-            branch["properties"]["inputs"] == TOOL_CONTRACTS[tool_id]["request_schema"]
-        )
+        if "inputs" in branch["properties"]:
+            authority_shapes[tool_id].add("inline")
+            assert "inputs" in branch["required"]
+            assert "dataset_version_id" not in branch["properties"]
+            assert (
+                branch["properties"]["inputs"]
+                == TOOL_CONTRACTS[tool_id]["request_schema"]
+            )
+        else:
+            authority_shapes[tool_id].add("dataset")
+            assert {"dataset_version_id", "variables"} <= set(branch["required"])
+            assert "inputs" not in branch["properties"]
+    assert all(shapes == {"inline", "dataset"} for shapes in authority_shapes.values())
     history_schema = next(
         tool["inputSchema"] for tool in tools if tool["name"] == "stats_list_runs"
     )
@@ -431,6 +444,25 @@ def test_all_nine_run_branches_validate_and_cross_tool_inputs_fail_closed(
         )
         assert mismatch["error"]["code"] == -32602, tool_id
         assert mismatch["error"]["data"]["code"] == "validation_error"
+
+
+def test_mcp_rejects_mixed_inline_and_dataset_authority_before_rest_admission(
+    mcp: McpProcess,
+) -> None:
+    mixed = {
+        "workspace_id": "ws_default",
+        "dataset_version_id": "dsv_conflicting_authority",
+        "tool_id": "inference.one_sample_t",
+        "inputs": {"values": [9, 10, 11], "population_mean": 10},
+        "variables": {"values": ["col_values"]},
+    }
+
+    for tool_name in ("stats_validate_run", "stats_run_tool"):
+        response = mcp.request("tools/call", {"name": tool_name, "arguments": mixed})
+        assert response["error"]["code"] == -32602
+        assert response["error"]["data"]["code"] == "validation_error"
+
+    assert mcp.call("stats_list_runs", {"offset": 0, "limit": 10})["runs"] == []
 
 
 def test_transform_schema_matches_the_dataset_runtime_contract() -> None:

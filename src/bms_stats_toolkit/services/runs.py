@@ -41,6 +41,10 @@ class IdempotencyConflict(ValueError):
     """A caller reused a key for a different canonical operation."""
 
 
+class RunAuthorityConflict(ValueError):
+    """A request named contradictory input authorities before admission."""
+
+
 _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
     "doe.fit_quadratic_response_surface": (
         "statsmodels",
@@ -67,6 +71,14 @@ _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
 
 PUBLIC_VALIDATION_MESSAGE = "The statistical request was rejected."
 PUBLIC_EXECUTION_MESSAGE = "The statistical execution could not be completed."
+_RECOVERY_EXPLANATIONS = {
+    "incomplete_stage": "Execution stopped before result materialization began.",
+    "result_manifest_incomplete": "Persisted result evidence is incomplete.",
+    "result_manifest_invalid": "Persisted result evidence is not a valid terminal envelope.",
+    "artifact_verification_failed": "A persisted result artifact failed integrity verification.",
+    "relation_verification_failed": "A persisted analytical relation failed integrity verification.",
+    "recorded_evidence_incomplete": "Recorded execution evidence could not be verified as complete.",
+}
 _RUN_REQUEST_FIELDS = frozenset(
     {
         "schema_version",
@@ -303,6 +315,7 @@ class RunService:
         self,
         request: Mapping[str, Any],
     ) -> dict[str, Any]:
+        self._validate_request_envelope(request)
         (
             workspace_id,
             tool_id,
@@ -378,6 +391,13 @@ class RunService:
             raise ValueError("unknown run request field")
         if request.get("schema_version", "1.0") != "1.0":
             raise ValueError("unsupported run request schema version")
+        if (
+            request.get("inputs") is not None
+            and request.get("dataset_version_id") is not None
+        ):
+            raise RunAuthorityConflict(
+                "inputs and dataset_version_id are mutually exclusive"
+            )
 
     def _reject_admission(
         self,
@@ -493,6 +513,8 @@ class RunService:
                 dataset_version_id,
                 dataset_bound,
             ) = self._request_parts(request)
+        except RunAuthorityConflict:
+            raise
         except (KeyError, OverflowError, TypeError, ValueError):
             return self._reject_admission(request, original_bytes=raw, actor=actor)
         canonical_request = {
@@ -1019,9 +1041,8 @@ class RunService:
         }
         return payload
 
-    @staticmethod
-    def _run_summary(run: Mapping[str, Any]) -> dict[str, Any]:
-        return {
+    def _run_summary(self, run: Mapping[str, Any]) -> dict[str, Any]:
+        summary = {
             "schema_version": "1.0",
             "run_id": run["run_id"],
             "workspace_id": run["workspace_id"],
@@ -1039,6 +1060,26 @@ class RunService:
                 "image_digest": run["image_digest"],
             },
         }
+        if run["status"] == "recovery_required":
+            code = "recorded_evidence_incomplete"
+            for event in reversed(self.metadata.list_run_events(str(run["run_id"]))):
+                if event["new_status"] != "recovery_required":
+                    continue
+                try:
+                    detail = json.loads(str(event["detail_json"]))
+                except json.JSONDecodeError:
+                    break
+                if (
+                    isinstance(detail, dict)
+                    and detail.get("code") in _RECOVERY_EXPLANATIONS
+                ):
+                    code = str(detail["code"])
+                break
+            summary["recovery"] = {
+                "summary": "Recorded execution evidence requires operator recovery.",
+                "explanation": _RECOVERY_EXPLANATIONS[code],
+            }
+        return summary
 
     def list(
         self,

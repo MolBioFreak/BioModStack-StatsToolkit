@@ -225,6 +225,8 @@ test('real API terminal outcome fixtures preserve exact deployment authority wit
     ['run_completed_fixture', fixture('run-completed.json')],
     ['run_runtime_rejected_fixture', fixture('run-runtime-rejected.json')],
     ['run_admission_rejected_fixture', fixture('run-admission-rejected.json')],
+    ['run_failed_fixture', fixture('run-failed.json')],
+    ['run_recovery_required_fixture', fixture('run-recovery-required.json')],
   ])
   const api = new DurableApi(async (url) => {
     const runId = url.split('/').at(-1)
@@ -251,6 +253,20 @@ test('real API terminal outcome fixtures preserve exact deployment authority wit
     assert.equal(rejected.tool_id, null)
     assert.equal(rejected.result, undefined)
   }
+
+  const failed = await api.getRun('run_failed_fixture')
+  assert.equal(failed.status, 'failed')
+  assert.deepEqual(failed.deployment, expectedDeployment)
+  assert.deepEqual(failed.provenance, { runtime: expectedDeployment })
+  assert.equal(failed.error.code, 'execution_error')
+  assert.equal(failed.error.message, 'The statistical execution could not be completed.')
+  assert.equal(failed.error_storage_receipt.artifact_id, 'art_failed_error_fixture')
+
+  const recovery = await api.getRun('run_recovery_required_fixture')
+  assert.equal(recovery.status, 'recovery_required')
+  assert.deepEqual(recovery.deployment, expectedDeployment)
+  assert.equal(recovery.recovery.summary, 'Recorded execution evidence requires operator recovery.')
+  assert.equal(recovery.recovery.explanation, 'A persisted result artifact failed integrity verification.')
 })
 
 test('completed terminal outcome without a result cannot become UI authority', () => {
@@ -265,6 +281,52 @@ test('contradictory runtime and deployment identity cannot become UI authority',
   assert.throws(() => parseRunResponse(response), /Malformed run response/)
 })
 
+test('every nonterminal status uses an explicit envelope and rejects terminal evidence', () => {
+  for (const status of ['accepted', 'validating', 'prepared', 'running', 'materializing']) {
+    const response = fixture('run-recovery-required.json')
+    response.status = status
+    delete response.recovery
+    response.failed_at = null
+    const parsed = parseRunResponse(response)
+    assert.equal(parsed.status, status)
+
+    response.result = { fabricated: true }
+    assert.throws(() => parseRunResponse(response), /Malformed run response/)
+  }
+})
+
+test('terminal envelopes reject missing or contradictory durable evidence', () => {
+  const mutations = [
+    ['run-completed.json', (run) => { delete run.storage_receipt }],
+    ['run-completed.json', (run) => { run.error = { code: 'execution_error', message: 'contradiction' } }],
+    ['run-runtime-rejected.json', (run) => { delete run.error_storage_receipt }],
+    ['run-runtime-rejected.json', (run) => { run.result = { fabricated: true } }],
+    ['run-failed.json', (run) => { delete run.error }],
+    ['run-failed.json', (run) => { delete run.error_storage_receipt }],
+    ['run-failed.json', (run) => { run.provenance.kernel = { module: 'x', callable: 'x', version: 'x' } }],
+    ['run-recovery-required.json', (run) => { delete run.recovery }],
+    ['run-recovery-required.json', (run) => { run.error = { code: 'execution_error', message: 'contradiction' } }],
+    ['run-recovery-required.json', (run) => { run.result = { fabricated: true } }],
+  ]
+  for (const [fixtureName, mutate] of mutations) {
+    const response = fixture(fixtureName)
+    mutate(response)
+    assert.throws(() => parseRunResponse(response), /Malformed run response/, fixtureName)
+  }
+})
+
+test('failed terminal errors must be bounded safe persisted strings', () => {
+  for (const mutate of [
+    (run) => { run.error.code = '../private-path' },
+    (run) => { run.error.message = '' },
+    (run) => { run.error.message = 'x'.repeat(1001) },
+  ]) {
+    const response = fixture('run-failed.json')
+    mutate(response)
+    assert.throws(() => parseRunResponse(response), /Malformed run response/)
+  }
+})
+
 test('real API terminal outcomes render exact deployment identity and completed-only execution provenance', () => {
   const completed = renderToStaticMarkup(createElement(RunProvenanceReceipt, {
     run: parseRunResponse(fixture('run-completed.json')),
@@ -275,8 +337,14 @@ test('real API terminal outcomes render exact deployment identity and completed-
   ].map((response) => renderToStaticMarkup(createElement(RunProvenanceReceipt, {
     run: parseRunResponse(response),
   })))
+  const failed = renderToStaticMarkup(createElement(RunProvenanceReceipt, {
+    run: parseRunResponse(fixture('run-failed.json')),
+  }))
+  const recovery = renderToStaticMarkup(createElement(RunProvenanceReceipt, {
+    run: parseRunResponse(fixture('run-recovery-required.json')),
+  }))
 
-  for (const receipt of [completed, ...rejected]) {
+  for (const receipt of [completed, ...rejected, failed, recovery]) {
     assert.match(receipt, /Source revision/)
     assert.match(receipt, /0123456789abcdef0123456789abcdef01234567/)
     assert.match(receipt, /Image digest/)
@@ -292,4 +360,10 @@ test('real API terminal outcomes render exact deployment identity and completed-
     assert.doesNotMatch(receipt, /Kernel implementation|Engine package|Python|NumPy|Application/)
     assert.doesNotMatch(receipt, /unavailable/)
   }
+  assert.match(failed, /Persisted terminal error/)
+  assert.match(failed, /execution_error/)
+  assert.match(failed, /The statistical execution could not be completed\./)
+  assert.match(recovery, /Recovery required/)
+  assert.match(recovery, /Recorded execution evidence requires operator recovery\./)
+  assert.match(recovery, /A persisted result artifact failed integrity verification\./)
 })
