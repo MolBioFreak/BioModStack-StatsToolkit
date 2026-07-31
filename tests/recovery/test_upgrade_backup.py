@@ -14,6 +14,7 @@ import pytest
 from bms_stats_toolkit.config import Settings
 from bms_stats_toolkit.services import container as container_module
 from bms_stats_toolkit.services.container import ServiceContainer
+from bms_stats_toolkit.services.recovery import RecoveryService
 
 
 SOURCE_REVISION = "0123456789abcdef0123456789abcdef01234567"
@@ -94,6 +95,185 @@ def _upgrade_packages(settings: Settings) -> list[Path]:
         for path in settings.backup_root.iterdir()
         if path.name.startswith("upgrade_")
     )
+
+
+def _mutate_receipt(
+    database: Path,
+    *,
+    availability: str,
+    field: str,
+    value: object,
+) -> None:
+    assert field in {"size_bytes", "immutable"}
+    with sqlite3.connect(database) as connection:
+        receipt = connection.execute(
+            "SELECT artifact_id FROM artifacts WHERE availability_state=? "
+            "ORDER BY artifact_id LIMIT 1",
+            (availability,),
+        ).fetchone()
+        assert receipt is not None
+        connection.execute(
+            f"UPDATE artifacts SET {field}=? WHERE artifact_id=?",
+            (value, receipt[0]),
+        )
+        if type(value) is float:
+            stored = connection.execute(
+                f"SELECT typeof({field}),{field} FROM artifacts WHERE artifact_id=?",
+                (receipt[0],),
+            ).fetchone()
+            assert stored == ("real", value)
+
+
+def _reseal_metadata_file(package: Path) -> None:
+    metadata_path = package / "stats-metadata.sqlite3"
+    metadata_payload = metadata_path.read_bytes()
+    manifest_path = package / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    record = next(
+        item for item in manifest["files"] if item["path"] == "stats-metadata.sqlite3"
+    )
+    record["size"] = len(metadata_payload)
+    record["sha256"] = hashlib.sha256(metadata_payload).hexdigest()
+    manifest_bytes = json.dumps(
+        manifest, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+    manifest_path.write_bytes(manifest_bytes)
+    (package / "manifest.sha256").write_text(
+        hashlib.sha256(manifest_bytes).hexdigest() + "\n", encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("availability", ("present", "quarantined"))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        pytest.param("size", 0.5, id="size-float"),
+        pytest.param("size", "1", id="size-numeric-string"),
+        pytest.param("size", True, id="size-bool"),
+        pytest.param("size", None, id="size-null"),
+        pytest.param("size", -1, id="size-negative"),
+        pytest.param("size", 2**63, id="size-oversized"),
+        pytest.param("immutable", 1.5, id="immutable-float"),
+        pytest.param("immutable", "1", id="immutable-string"),
+        pytest.param("immutable", True, id="immutable-bool"),
+        pytest.param("immutable", None, id="immutable-null"),
+        pytest.param("immutable", -1, id="immutable-negative"),
+        pytest.param("immutable", 2**63, id="immutable-oversized"),
+    ),
+)
+def test_retained_receipt_validator_rejects_noncanonical_raw_scalars(
+    availability: str, field: str, value: object
+) -> None:
+    digest = hashlib.sha256(b"").hexdigest()
+    receipt: dict[str, object] = {
+        "relative": f"sha256/{digest[:2]}/{digest}",
+        "digest": digest,
+        "size": 0,
+        "availability": availability,
+        "immutable": 1,
+    }
+    receipt[field] = value
+
+    with pytest.raises(RuntimeError, match="retained artifact receipt is invalid"):
+        RecoveryService._validate_retained_artifact_receipt(**receipt)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        pytest.param("relative", b"sha256/00/bad", id="path-bytes"),
+        pytest.param("relative", None, id="path-null"),
+        pytest.param("digest", b"0" * 64, id="digest-bytes"),
+        pytest.param("digest", None, id="digest-null"),
+        pytest.param("availability", b"present", id="availability-bytes"),
+        pytest.param("availability", None, id="availability-null"),
+        pytest.param("availability", "missing", id="availability-unsupported"),
+    ),
+)
+def test_retained_receipt_validator_requires_exact_supported_strings(
+    field: str, value: object
+) -> None:
+    digest = hashlib.sha256(b"").hexdigest()
+    receipt: dict[str, object] = {
+        "relative": f"sha256/{digest[:2]}/{digest}",
+        "digest": digest,
+        "size": 0,
+        "availability": "present",
+        "immutable": 1,
+    }
+    receipt[field] = value
+
+    with pytest.raises(RuntimeError, match="retained artifact receipt is invalid"):
+        RecoveryService._validate_retained_artifact_receipt(**receipt)
+
+
+@pytest.mark.parametrize("availability", ("present", "quarantined"))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        pytest.param("size_bytes", 0.5, id="real-size"),
+        pytest.param("immutable", 1.5, id="real-immutable"),
+    ),
+)
+def test_real_receipt_scalars_halt_before_migration_and_package_publication(
+    tmp_path: Path, availability: str, field: str, value: float
+) -> None:
+    settings = _settings(tmp_path)
+    _prepare_schema_three_state(
+        settings, quarantine_result=availability == "quarantined"
+    )
+    _mutate_receipt(
+        settings.sqlite_path,
+        availability=availability,
+        field=field,
+        value=value,
+    )
+
+    with pytest.raises(RuntimeError, match="retained artifact receipt is invalid"):
+        ServiceContainer.build(settings)
+
+    assert _upgrade_packages(settings) == []
+    with sqlite3.connect(f"file:{settings.sqlite_path}?mode=ro", uri=True) as metadata:
+        assert metadata.execute("PRAGMA user_version").fetchone() == (3,)
+
+
+@pytest.mark.parametrize("availability", ("present", "quarantined"))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        pytest.param("size_bytes", 0.5, id="real-size"),
+        pytest.param("immutable", 1.5, id="real-immutable"),
+    ),
+)
+def test_tampered_real_receipt_scalars_leave_no_partial_restore_target(
+    tmp_path: Path, availability: str, field: str, value: float
+) -> None:
+    settings = _settings(tmp_path)
+    _prepare_schema_three_state(
+        settings, quarantine_result=availability == "quarantined"
+    )
+    upgraded = ServiceContainer.build(settings)
+    try:
+        assert upgraded.pre_migration_backup is not None
+        backup_id = str(upgraded.pre_migration_backup["backup_id"])
+        package = settings.backup_root / backup_id
+        _mutate_receipt(
+            package / "stats-metadata.sqlite3",
+            availability=availability,
+            field=field,
+            value=value,
+        )
+        _reseal_metadata_file(package)
+        target = tmp_path / "restore-volume" / "must-not-exist"
+        target.parent.mkdir()
+
+        with pytest.raises(RuntimeError, match="retained artifact receipt is invalid"):
+            upgraded.recovery.restore_backup(backup_id, target, pre_migration=True)
+
+        assert not target.exists()
+        assert not any(target.parent.glob(".restore-*"))
+    finally:
+        upgraded.close()
 
 
 def test_upgrade_is_preceded_by_sealed_coherent_pre_migration_backup(

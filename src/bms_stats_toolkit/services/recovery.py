@@ -31,6 +31,7 @@ _BACKUP_ID = re.compile(r"^bkp_[0-9a-f]{32}$")
 _UPGRADE_BACKUP_ID = re.compile(r"^upgrade_[0-9a-f]{32}$")
 _SAFE_PART = re.compile(r"^[A-Za-z0-9._-]+$")
 _RETAINED_ARTIFACT_STATES = frozenset({"present", "quarantined"})
+_SQLITE_INTEGER_MAX = (1 << 63) - 1
 
 
 class RecoveryService:
@@ -224,25 +225,56 @@ class RecoveryService:
         }
 
     @classmethod
+    def _validate_retained_artifact_receipt_types(
+        cls,
+        *,
+        relative: object,
+        digest: object,
+        size: object,
+        availability: object,
+        immutable: object,
+    ) -> tuple[str, str, int, str, int]:
+        if (
+            type(relative) is not str
+            or type(digest) is not str
+            or type(size) is not int
+            or type(availability) is not str
+            or type(immutable) is not int
+        ):
+            raise RuntimeError("pre-migration retained artifact receipt is invalid")
+        return relative, digest, size, availability, immutable
+
+    @classmethod
     def _validate_retained_artifact_receipt(
         cls,
         *,
-        relative: str,
-        digest: str,
-        size: int,
-        availability: str,
-        immutable: int,
-    ) -> None:
-        cls._parts(relative)
+        relative: object,
+        digest: object,
+        size: object,
+        availability: object,
+        immutable: object,
+    ) -> tuple[str, str, int, str, int]:
+        relative, digest, size, availability, immutable = (
+            cls._validate_retained_artifact_receipt_types(
+                relative=relative,
+                digest=digest,
+                size=size,
+                availability=availability,
+                immutable=immutable,
+            )
+        )
         if (
             availability not in _RETAINED_ARTIFACT_STATES
-            or int(immutable) != 1
+            or immutable != 1
             or len(digest) != 64
             or any(character not in "0123456789abcdef" for character in digest)
             or size < 0
+            or size > _SQLITE_INTEGER_MAX
             or relative != f"sha256/{digest[:2]}/{digest}"
         ):
             raise RuntimeError("pre-migration retained artifact receipt is invalid")
+        cls._parts(relative)
+        return relative, digest, size, availability, immutable
 
     def create_backup(self) -> dict[str, Any]:
         backup_id = f"bkp_{uuid.uuid4().hex}"
@@ -669,25 +701,31 @@ class RecoveryService:
 
         unique: dict[str, tuple[str, int]] = {}
         availability_states: dict[str, int] = {}
-        for raw_relative, raw_digest, raw_size, availability, immutable in receipts:
-            relative = str(raw_relative)
-            digest = str(raw_digest)
-            size = int(raw_size)
+        for (
+            raw_relative,
+            raw_digest,
+            raw_size,
+            raw_availability,
+            raw_immutable,
+        ) in receipts:
+            relative, digest, size, availability, _ = (
+                self._validate_retained_artifact_receipt(
+                    relative=raw_relative,
+                    digest=raw_digest,
+                    size=raw_size,
+                    availability=raw_availability,
+                    immutable=raw_immutable,
+                )
+            )
             prior = unique.get(relative)
             if prior is not None and prior != (digest, size):
                 raise RuntimeError(
                     "pre-migration restored artifact receipts contradict"
                 )
-            state = str(availability)
-            self._validate_retained_artifact_receipt(
-                relative=relative,
-                digest=digest,
-                size=size,
-                availability=state,
-                immutable=int(immutable),
-            )
             unique[relative] = (digest, size)
-            availability_states[state] = availability_states.get(state, 0) + 1
+            availability_states[availability] = (
+                availability_states.get(availability, 0) + 1
+            )
         closure = manifest["artifact_closure"]
         if (
             len(receipts) != closure["receipts"]

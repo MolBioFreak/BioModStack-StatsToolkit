@@ -126,20 +126,32 @@ def _copy_regular_file(source: Path, destination: Path) -> None:
 
 
 def _artifact_receipts(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    return [
-        {
-            "artifact_id": str(row[0]),
-            "relative_path": str(row[1]),
-            "sha256": str(row[2]),
-            "size": int(row[3]),
-            "availability_state": str(row[4]),
-            "immutable": int(row[5]),
-        }
-        for row in connection.execute(
-            "SELECT artifact_id,relative_path,sha256,size_bytes,availability_state,immutable "
-            "FROM artifacts ORDER BY relative_path,artifact_id"
-        ).fetchall()
-    ]
+    receipts: list[dict[str, Any]] = []
+    rows = connection.execute(
+        "SELECT artifact_id,relative_path,sha256,size_bytes,availability_state,immutable "
+        "FROM artifacts ORDER BY relative_path,artifact_id"
+    ).fetchall()
+    for row in rows:
+        relative, digest, size, availability, immutable = (
+            RecoveryService._validate_retained_artifact_receipt_types(
+                relative=row[1],
+                digest=row[2],
+                size=row[3],
+                availability=row[4],
+                immutable=row[5],
+            )
+        )
+        receipts.append(
+            {
+                "artifact_id": str(row[0]),
+                "relative_path": relative,
+                "sha256": digest,
+                "size": size,
+                "availability_state": availability,
+                "immutable": immutable,
+            }
+        )
+    return receipts
 
 
 def _sqlite_table_counts(connection: sqlite3.Connection) -> dict[str, int]:
@@ -208,13 +220,19 @@ def _unique_artifact_receipts(
     by_path: dict[str, dict[str, Any]] = {}
     by_digest: dict[str, tuple[str, int]] = {}
     for receipt in receipts:
-        relative = str(receipt["relative_path"])
-        digest = str(receipt["sha256"])
-        size = int(receipt["size"])
+        relative, digest, size, _, _ = (
+            RecoveryService._validate_retained_artifact_receipt_types(
+                relative=receipt["relative_path"],
+                digest=receipt["sha256"],
+                size=receipt["size"],
+                availability=receipt["availability_state"],
+                immutable=receipt["immutable"],
+            )
+        )
         prior_digest = by_digest.get(digest)
         prior_path = by_path.get(relative)
         if prior_path is not None and (
-            str(prior_path["sha256"]) != digest or int(prior_path["size"]) != size
+            prior_path["sha256"] != digest or prior_path["size"] != size
         ):
             raise RuntimeError("pre-migration contradictory artifact receipts")
         identity = (relative, size)
@@ -224,11 +242,11 @@ def _unique_artifact_receipts(
         by_path.setdefault(relative, receipt)
     for receipt in receipts:
         RecoveryService._validate_retained_artifact_receipt(
-            relative=str(receipt["relative_path"]),
-            digest=str(receipt["sha256"]),
-            size=int(receipt["size"]),
-            availability=str(receipt["availability_state"]),
-            immutable=int(receipt["immutable"]),
+            relative=receipt["relative_path"],
+            digest=receipt["sha256"],
+            size=receipt["size"],
+            availability=receipt["availability_state"],
+            immutable=receipt["immutable"],
         )
     return by_path
 
