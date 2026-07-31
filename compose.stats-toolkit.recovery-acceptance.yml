@@ -4,11 +4,17 @@ services:
     user: "0:0"
     read_only: true
     network_mode: none
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - >-
         test -z "$(find /restore -mindepth 1 -maxdepth 1 -print -quit)" &&
-        chown 10001:10001 /restore && chmod 0700 /restore
+        chmod 0700 /restore && chown 10001:10001 /restore
     volumes:
       - recovery_restore_state:/restore:rw
 
@@ -18,6 +24,10 @@ services:
     read_only: true
     network_mode: none
     restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       restore-init:
         condition: service_completed_successfully
@@ -47,6 +57,10 @@ services:
     user: "10001:10001"
     read_only: true
     restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       recovery-restore:
         condition: service_completed_successfully

@@ -19,6 +19,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--backup-id", required=True)
     parser.add_argument("--target-root", type=Path, required=True)
     parser.add_argument("--scratch-root", type=Path, required=True)
+    parser.add_argument(
+        "--pre-migration",
+        action="store_true",
+        help="restore only an upgrade_* pre-migration package",
+    )
     return parser
 
 
@@ -31,7 +36,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     services = ServiceContainer.build(settings)
     try:
         result = services.recovery.restore_backup(
-            arguments.backup_id, arguments.target_root
+            arguments.backup_id,
+            arguments.target_root,
+            pre_migration=arguments.pre_migration,
         )
     finally:
         services.close()

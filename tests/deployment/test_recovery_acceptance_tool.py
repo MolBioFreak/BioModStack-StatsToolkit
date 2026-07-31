@@ -164,6 +164,13 @@ def test_recovery_acceptance_compose_has_isolated_read_only_backup_contract() ->
         }
     ]
     assert services["recovery-restore"]["network_mode"] == "none"
+    for service_name in ("restore-init", "recovery-restore", "recovery-api"):
+        service = services[service_name]
+        assert service["cap_drop"] == ["ALL"]
+        assert service["security_opt"] == ["no-new-privileges:true"]
+    assert services["restore-init"]["cap_add"] == ["CHOWN"]
+    assert "cap_add" not in services["recovery-restore"]
+    assert "cap_add" not in services["recovery-api"]
 
 
 def test_recovery_acceptance_tool_executes_force_replace_restore_and_cleanup(

@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 
 import duckdb
 import pytest
@@ -26,7 +29,9 @@ def _settings(tmp_path: Path) -> Settings:
     )
 
 
-def _prepare_schema_three_state(settings: Settings) -> str:
+def _prepare_schema_three_state(
+    settings: Settings, *, duplicate_artifact_payload: bytes | None = None
+) -> str:
     services = ServiceContainer.build(settings)
     try:
         completed = services.runs.execute(
@@ -37,6 +42,14 @@ def _prepare_schema_three_state(settings: Settings) -> str:
             }
         )
         run_id = str(completed["run_id"])
+        if duplicate_artifact_payload is not None:
+            for _ in range(2):
+                receipt = services.artifacts.put_bytes(
+                    duplicate_artifact_payload,
+                    kind="pre-migration-cas-probe",
+                    media_type="application/octet-stream",
+                )
+                services.metadata.register_artifact(receipt.as_record())
     finally:
         services.close()
 
@@ -82,7 +95,7 @@ def test_upgrade_is_preceded_by_sealed_coherent_pre_migration_backup(
         assert upgraded.metadata.schema_version == 4
         assert upgraded.analytics.integrity_status()["ok"] is True
         assert upgraded.pre_migration_backup is not None
-        package = settings.backup_root / upgraded.pre_migration_backup["backup_id"]
+        package = settings.backup_root / str(upgraded.pre_migration_backup["backup_id"])
     finally:
         upgraded.close()
 
@@ -129,6 +142,224 @@ def test_upgrade_is_preceded_by_sealed_coherent_pre_migration_backup(
         )
     finally:
         analytical.close()
+
+
+def test_pre_migration_duckdb_snapshot_includes_crash_committed_wal_rows(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    _prepare_schema_three_state(settings)
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import duckdb
+import os
+import sys
+
+connection = duckdb.connect(sys.argv[1])
+connection.execute("CREATE TABLE pre_migration_wal_probe(value VARCHAR)")
+connection.execute("CHECKPOINT")
+connection.execute("INSERT INTO pre_migration_wal_probe VALUES ('committed-before-crash')")
+os._exit(0)
+""",
+            str(settings.duckdb_path),
+        ],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    assert child.returncode == 0, child.stdout
+    assert Path(f"{settings.duckdb_path}.wal").is_file()
+
+    upgraded = ServiceContainer.build(settings)
+    try:
+        assert upgraded.pre_migration_backup is not None
+        package = settings.backup_root / str(upgraded.pre_migration_backup["backup_id"])
+        active_rows = upgraded.analytics._connection.execute(
+            "SELECT value FROM pre_migration_wal_probe ORDER BY value"
+        ).fetchall()
+    finally:
+        upgraded.close()
+    snapshot = duckdb.connect(str(package / "stats-analytics.duckdb"), read_only=True)
+    try:
+        backup_rows = snapshot.execute(
+            "SELECT value FROM pre_migration_wal_probe ORDER BY value"
+        ).fetchall()
+    finally:
+        snapshot.close()
+
+    assert active_rows == backup_rows == [("committed-before-crash",)]
+
+
+def test_pre_migration_backup_deduplicates_valid_shared_cas_objects(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    payload = b"one immutable object with two logical receipts\n"
+    _prepare_schema_three_state(settings, duplicate_artifact_payload=payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    relative = f"sha256/{digest[:2]}/{digest}"
+
+    upgraded = ServiceContainer.build(settings)
+    try:
+        assert upgraded.pre_migration_backup is not None
+        package = settings.backup_root / str(upgraded.pre_migration_backup["backup_id"])
+    finally:
+        upgraded.close()
+
+    manifest = json.loads((package / "manifest.json").read_bytes())
+    artifact_file = f"artifacts/{relative}"
+    assert [item["path"] for item in manifest["files"]].count(artifact_file) == 1
+    assert (package / artifact_file).read_bytes() == payload
+    assert (
+        manifest["artifact_closure"]["receipts"]
+        > manifest["artifact_closure"]["objects"]
+    )
+
+
+def test_pre_migration_backup_rejects_contradictory_shared_cas_receipts_before_upgrade(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    payload = b"authoritative CAS bytes\n"
+    _prepare_schema_three_state(settings, duplicate_artifact_payload=payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    relative = f"sha256/{digest[:2]}/{digest}"
+    with sqlite3.connect(settings.sqlite_path) as connection:
+        connection.execute(
+            """INSERT INTO artifacts
+               (artifact_id,workspace_id,run_id,dataset_version_id,kind,media_type,
+                relative_path,sha256,size_bytes,created_at,availability_state,immutable)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "art_contradictory_receipt",
+                None,
+                None,
+                None,
+                "contradiction",
+                "application/octet-stream",
+                relative,
+                "0" * 64,
+                len(payload),
+                "2026-07-31T00:00:00Z",
+                "present",
+                1,
+            ),
+        )
+
+    with pytest.raises(RuntimeError, match="contradictory artifact receipts"):
+        ServiceContainer.build(settings)
+
+    with sqlite3.connect(f"file:{settings.sqlite_path}?mode=ro", uri=True) as metadata:
+        assert metadata.execute("PRAGMA user_version").fetchone()[0] == 3
+    analytical = duckdb.connect(str(settings.duckdb_path), read_only=True)
+    try:
+        assert (
+            analytical.execute(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='bms_run_output_registry' "
+                "AND column_name='content_fingerprint'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        analytical.close()
+
+
+def test_generated_pre_migration_package_restores_only_in_explicit_mode(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    payload = b"restored pre-migration artifact\n"
+    _prepare_schema_three_state(settings, duplicate_artifact_payload=payload)
+    upgraded = ServiceContainer.build(settings)
+    try:
+        assert upgraded.pre_migration_backup is not None
+        backup_id = str(upgraded.pre_migration_backup["backup_id"])
+        package = settings.backup_root / backup_id
+    finally:
+        upgraded.close()
+
+    environment = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
+        "BMS_STATS_SOURCE_REVISION": SOURCE_REVISION,
+        "BMS_STATS_IMAGE_DIGEST": IMAGE_DIGEST,
+    }
+    rejected_target = tmp_path / "restore-volume" / "rejected"
+    rejected_target.parent.mkdir()
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "bms_stats_toolkit.restore_cli",
+            "--backup-root",
+            str(settings.backup_root),
+            "--backup-id",
+            backup_id,
+            "--target-root",
+            str(rejected_target),
+            "--scratch-root",
+            str(tmp_path / "scratch-rejected"),
+        ],
+        env=environment,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    assert rejected.returncode != 0
+    assert not rejected_target.exists()
+
+    target = tmp_path / "restore-volume" / "accepted"
+    restored = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "bms_stats_toolkit.restore_cli",
+            "--pre-migration",
+            "--backup-root",
+            str(settings.backup_root),
+            "--backup-id",
+            backup_id,
+            "--target-root",
+            str(target),
+            "--scratch-root",
+            str(tmp_path / "scratch-accepted"),
+        ],
+        env=environment,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    assert restored.returncode == 0, restored.stdout
+    assert json.loads(restored.stdout)["backup_format"] == "pre-migration"
+    with sqlite3.connect(
+        f"file:{target / 'stats-metadata.sqlite3'}?mode=ro&immutable=1", uri=True
+    ) as metadata:
+        assert metadata.execute("PRAGMA user_version").fetchone()[0] == 3
+        artifact_rows = metadata.execute(
+            "SELECT DISTINCT relative_path FROM artifacts ORDER BY relative_path"
+        ).fetchall()
+    for (relative_path,) in artifact_rows:
+        assert (target / "artifacts" / relative_path).is_file()
+    analytical = duckdb.connect(str(target / "stats-analytics.duckdb"), read_only=True)
+    try:
+        assert (
+            analytical.execute(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='bms_run_output_registry' "
+                "AND column_name='content_fingerprint'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        analytical.close()
+    assert (package / "manifest.json").is_file()
 
 
 def test_fresh_and_already_current_state_do_not_create_upgrade_backup(

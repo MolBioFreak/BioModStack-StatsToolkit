@@ -16,12 +16,19 @@ import uuid
 import duckdb
 
 from bms_stats_toolkit.config import Settings, reject_symlink_components
-from bms_stats_toolkit.persistence.analytics import AnalyticsStore
+from bms_stats_toolkit.persistence.analytics import (
+    SCHEMA_VERSION as ANALYTICS_SCHEMA_VERSION,
+    AnalyticsStore,
+)
 from bms_stats_toolkit.persistence.artifacts import ArtifactStore
-from bms_stats_toolkit.persistence.metadata import MetadataStore
+from bms_stats_toolkit.persistence.metadata import (
+    SCHEMA_VERSION as METADATA_SCHEMA_VERSION,
+    MetadataStore,
+)
 from bms_stats_toolkit.services.coordination import MutationGate
 
 _BACKUP_ID = re.compile(r"^bkp_[0-9a-f]{32}$")
+_UPGRADE_BACKUP_ID = re.compile(r"^upgrade_[0-9a-f]{32}$")
 _SAFE_PART = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -308,8 +315,9 @@ class RecoveryService:
                 os.close(staging_fd)
         return self.verify_backup(backup_id)
 
-    def _open_package(self, backup_id: str) -> int:
-        if not _BACKUP_ID.fullmatch(backup_id):
+    def _open_package(self, backup_id: str, *, pre_migration: bool = False) -> int:
+        pattern = _UPGRADE_BACKUP_ID if pre_migration else _BACKUP_ID
+        if not pattern.fullmatch(backup_id):
             raise ValueError("invalid backup ID")
         self._verify_backup_root()
         try:
@@ -324,7 +332,11 @@ class RecoveryService:
             raise KeyError("backup does not exist") from exc
 
     def _verify_package_fd(
-        self, package_fd: int, *, expected_id: str
+        self,
+        package_fd: int,
+        *,
+        expected_id: str,
+        pre_migration: bool = False,
     ) -> tuple[dict[str, Any], dict[str, bytes]]:
         try:
             manifest_bytes, manifest_mode = self._read_bytes(
@@ -342,9 +354,14 @@ class RecoveryService:
             manifest = json.loads(manifest_bytes)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RuntimeError("backup manifest verification failed") from exc
+        expected_format = (
+            "bms-stats-pre-migration-backup"
+            if pre_migration
+            else "bms-stats-full-backup"
+        )
         if (
             not isinstance(manifest, dict)
-            or manifest.get("format") != "bms-stats-full-backup"
+            or manifest.get("format") != expected_format
             or manifest.get("format_version") != 1
             or manifest.get("backup_id") != expected_id
             or not isinstance(manifest.get("files"), list)
@@ -385,7 +402,44 @@ class RecoveryService:
             "objects"
         ):
             raise RuntimeError("backup artifact closure verification failed")
+        if pre_migration:
+            source_schemas = manifest.get("source_schemas")
+            upgrade_targets = manifest.get("upgrade_targets")
+            sqlite_counts = manifest.get("sqlite_table_counts")
+            analytical_counts = manifest.get("analytical_table_counts")
+            if (
+                not isinstance(source_schemas, dict)
+                or set(source_schemas) != {"sqlite", "duckdb"}
+                or not all(
+                    type(value) is int and value > 0
+                    for value in source_schemas.values()
+                )
+                or not isinstance(upgrade_targets, dict)
+                or not all(type(value) is int for value in upgrade_targets.values())
+                or upgrade_targets
+                != {
+                    "sqlite": METADATA_SCHEMA_VERSION,
+                    "duckdb": ANALYTICS_SCHEMA_VERSION,
+                }
+                or any(
+                    source_schemas[key] > upgrade_targets[key]
+                    for key in ("sqlite", "duckdb")
+                )
+                or source_schemas == upgrade_targets
+                or not self._valid_count_map(sqlite_counts)
+                or not self._valid_count_map(analytical_counts)
+                or type(closure.get("receipts")) is not int
+                or closure["receipts"] < closure["objects"]
+            ):
+                raise RuntimeError("pre-migration backup manifest verification failed")
         return manifest, payloads
+
+    @staticmethod
+    def _valid_count_map(value: object) -> bool:
+        return isinstance(value, dict) and all(
+            isinstance(key, str) and bool(key) and type(count) is int and count >= 0
+            for key, count in value.items()
+        )
 
     def verify_backup(self, backup_id: str) -> dict[str, Any]:
         package_fd = self._open_package(backup_id)
@@ -405,7 +459,13 @@ class RecoveryService:
             },
         }
 
-    def restore_backup(self, backup_id: str, target_root: str | Path) -> dict[str, Any]:
+    def restore_backup(
+        self,
+        backup_id: str,
+        target_root: str | Path,
+        *,
+        pre_migration: bool = False,
+    ) -> dict[str, Any]:
         target = reject_symlink_components(target_root, label="restore target")
         if target.exists() or os.path.lexists(target):
             raise FileExistsError(target)
@@ -423,10 +483,12 @@ class RecoveryService:
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
         )
         self._verify_parent_identity(parent, parent_fd)
-        package_fd = self._open_package(backup_id)
+        package_fd = self._open_package(backup_id, pre_migration=pre_migration)
         try:
             manifest, payloads = self._verify_package_fd(
-                package_fd, expected_id=backup_id
+                package_fd,
+                expected_id=backup_id,
+                pre_migration=pre_migration,
             )
             staging_name = f".restore-{uuid.uuid4().hex}"
             os.mkdir(staging_name, 0o700, dir_fd=parent_fd)
@@ -446,7 +508,11 @@ class RecoveryService:
                         payloads[relative],
                         mode=int(record["mode"]),
                     )
-                acceptance = self._accept_isolated(staging_fd, manifest)
+                acceptance = (
+                    self._accept_pre_migration_isolated(staging_fd, manifest)
+                    if pre_migration
+                    else self._accept_isolated(staging_fd, manifest)
+                )
                 self._verify_parent_identity(parent, parent_fd)
                 if os.path.lexists(target):
                     raise RuntimeError("restore target appeared during validation")
@@ -467,6 +533,7 @@ class RecoveryService:
             os.close(parent_fd)
         return {
             "backup_id": backup_id,
+            "backup_format": "pre-migration" if pre_migration else "full",
             "status": "verified",
             **acceptance,
         }
@@ -505,6 +572,121 @@ class RecoveryService:
             os.fstat(descriptor)
         ):
             raise RuntimeError("restore parent changed during validation")
+
+    @staticmethod
+    def _sqlite_table_counts(connection: sqlite3.Connection) -> dict[str, int]:
+        names = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        return {
+            name: int(
+                connection.execute(
+                    f'SELECT count(*) FROM "{name.replace(chr(34), chr(34) * 2)}"'
+                ).fetchone()[0]
+            )
+            for name in names
+        }
+
+    @staticmethod
+    def _analytical_table_counts(
+        connection: duckdb.DuckDBPyConnection,
+    ) -> dict[str, int]:
+        names = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema='main' AND table_type='BASE TABLE' "
+                "ORDER BY table_name"
+            ).fetchall()
+        ]
+        return {
+            name: int(
+                connection.execute(
+                    f'SELECT count(*) FROM "{name.replace(chr(34), chr(34) * 2)}"'
+                ).fetchone()[0]
+            )
+            for name in names
+        }
+
+    def _accept_pre_migration_isolated(
+        self, staging_fd: int, manifest: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        root = f"/proc/self/fd/{staging_fd}"
+        sqlite_path = f"{root}/stats-metadata.sqlite3"
+        with sqlite3.connect(
+            f"file:{sqlite_path}?mode=ro&immutable=1", uri=True
+        ) as connection:
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
+            schema = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            sqlite_counts = self._sqlite_table_counts(connection)
+            receipts = connection.execute(
+                "SELECT relative_path,sha256,size_bytes,availability_state,immutable "
+                "FROM artifacts ORDER BY relative_path,artifact_id"
+            ).fetchall()
+        if (
+            integrity != "ok"
+            or foreign_keys
+            or schema != manifest["source_schemas"]["sqlite"]
+            or sqlite_counts != manifest["sqlite_table_counts"]
+        ):
+            raise RuntimeError("pre-migration SQLite acceptance failed")
+
+        unique: dict[str, tuple[str, int]] = {}
+        for raw_relative, raw_digest, raw_size, availability, immutable in receipts:
+            relative = str(raw_relative)
+            digest = str(raw_digest)
+            size = int(raw_size)
+            prior = unique.get(relative)
+            if prior is not None and prior != (digest, size):
+                raise RuntimeError(
+                    "pre-migration restored artifact receipts contradict"
+                )
+            if (
+                availability != "present"
+                or int(immutable) != 1
+                or len(digest) != 64
+                or relative != f"sha256/{digest[:2]}/{digest}"
+            ):
+                raise RuntimeError("pre-migration restored artifact receipt is invalid")
+            unique[relative] = (digest, size)
+        closure = manifest["artifact_closure"]
+        if len(receipts) != closure["receipts"] or len(unique) != closure["objects"]:
+            raise RuntimeError("pre-migration restored artifact closure differs")
+        for relative, (digest, size) in unique.items():
+            payload, _ = self._read_bytes(staging_fd, f"artifacts/{relative}")
+            if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+                raise RuntimeError(
+                    "pre-migration restored artifact verification failed"
+                )
+
+        analytical = duckdb.connect(
+            f"{root}/stats-analytics.duckdb",
+            read_only=True,
+            config={"enable_external_access": "false"},
+        )
+        try:
+            version = analytical.execute(
+                "SELECT max(version) FROM bms_schema_version"
+            ).fetchone()[0]
+            analytical_counts = self._analytical_table_counts(analytical)
+        finally:
+            analytical.close()
+        if (
+            int(version) != manifest["source_schemas"]["duckdb"]
+            or analytical_counts != manifest["analytical_table_counts"]
+        ):
+            raise RuntimeError("pre-migration DuckDB acceptance failed")
+        return {
+            "artifact_count": len(unique),
+            "source_schemas": manifest["source_schemas"],
+            "sqlite_table_counts": sqlite_counts,
+            "analytical_table_counts": analytical_counts,
+        }
 
     def _accept_isolated(
         self, staging_fd: int, manifest: Mapping[str, Any]

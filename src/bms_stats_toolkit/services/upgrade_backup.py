@@ -134,14 +134,104 @@ def _artifact_receipts(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     ]
 
 
+def _sqlite_table_counts(connection: sqlite3.Connection) -> dict[str, int]:
+    names = [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+    ]
+    return {
+        name: int(
+            connection.execute(
+                f'SELECT count(*) FROM "{name.replace(chr(34), chr(34) * 2)}"'
+            ).fetchone()[0]
+        )
+        for name in names
+    }
+
+
+def _analytics_table_counts(
+    connection: duckdb.DuckDBPyConnection,
+) -> dict[str, int]:
+    names = [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema='main' AND table_type='BASE TABLE' ORDER BY table_name"
+        ).fetchall()
+    ]
+    return {
+        name: int(
+            connection.execute(
+                f'SELECT count(*) FROM "{name.replace(chr(34), chr(34) * 2)}"'
+            ).fetchone()[0]
+        )
+        for name in names
+    }
+
+
+def _analytics_registry_rows(
+    connection: duckdb.DuckDBPyConnection,
+) -> dict[str, list[tuple[Any, ...]]]:
+    rows: dict[str, list[tuple[Any, ...]]] = {}
+    for name in (
+        "bms_schema_version",
+        "bms_dataset_registry",
+        "bms_run_input_registry",
+        "bms_run_output_registry",
+    ):
+        present = connection.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema='main' AND table_name=? AND table_type='BASE TABLE'",
+            [name],
+        ).fetchone()
+        if present is not None:
+            rows[name] = connection.execute(
+                f'SELECT * FROM "{name}" ORDER BY ALL'
+            ).fetchall()
+    return rows
+
+
+def _unique_artifact_receipts(
+    receipts: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    by_path: dict[str, dict[str, Any]] = {}
+    by_digest: dict[str, tuple[str, int]] = {}
+    for receipt in receipts:
+        relative = str(receipt["relative_path"])
+        digest = str(receipt["sha256"])
+        size = int(receipt["size"])
+        RecoveryService._parts(relative)
+        prior_digest = by_digest.get(digest)
+        prior_path = by_path.get(relative)
+        if prior_path is not None and (
+            str(prior_path["sha256"]) != digest or int(prior_path["size"]) != size
+        ):
+            raise RuntimeError("pre-migration contradictory artifact receipts")
+        if (
+            len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+            or size < 0
+            or relative != f"sha256/{digest[:2]}/{digest}"
+        ):
+            raise RuntimeError("pre-migration artifact receipt is not canonical CAS")
+        identity = (relative, size)
+        if prior_digest is not None and prior_digest != identity:
+            raise RuntimeError("pre-migration contradictory artifact receipts")
+        by_digest[digest] = identity
+        by_path.setdefault(relative, receipt)
+    return by_path
+
+
 def _copy_artifacts(
     settings: Settings,
     staging_path: Path,
     receipts: list[dict[str, Any]],
 ) -> list[str]:
     copied: list[str] = []
-    for receipt in receipts:
-        relative = str(receipt["relative_path"])
+    for relative, receipt in sorted(_unique_artifact_receipts(receipts).items()):
         parts = RecoveryService._parts(relative)
         source = settings.artifact_root.joinpath(*parts)
         destination_relative = f"artifacts/{relative}"
@@ -164,6 +254,9 @@ def _seal_package(
     analytics_version: int,
     analytics_changes: list[str],
     artifact_paths: list[str],
+    artifact_receipts: int,
+    sqlite_table_counts: dict[str, int],
+    analytics_table_counts: dict[str, int],
     settings: Settings,
 ) -> dict[str, Any]:
     relative_paths = [
@@ -191,7 +284,12 @@ def _seal_package(
             "duckdb": ANALYTICS_SCHEMA_VERSION,
         },
         "analytical_changes": analytics_changes,
-        "artifact_closure": {"objects": len(artifact_paths)},
+        "sqlite_table_counts": sqlite_table_counts,
+        "analytical_table_counts": analytics_table_counts,
+        "artifact_closure": {
+            "receipts": artifact_receipts,
+            "objects": len(artifact_paths),
+        },
         "files": files,
     }
     manifest_bytes = json.dumps(
@@ -241,6 +339,10 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
             if metadata_version == METADATA_SCHEMA_VERSION and not analytics_changes:
                 return None
 
+            sqlite_table_counts = _sqlite_table_counts(metadata_source)
+            analytics_table_counts = _analytics_table_counts(analytics_source)
+            analytics_registry_rows = _analytics_registry_rows(analytics_source)
+
             root = reject_symlink_components(settings.backup_root, label="backup root")
             root.mkdir(parents=True, exist_ok=True, mode=0o700)
             reject_symlink_components(root, label="backup root")
@@ -274,6 +376,19 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                     finally:
                         target.close()
                     os.chmod(sqlite_target, 0o600, follow_symlinks=False)
+                    # DuckDB recovered any crash-left WAL when this exclusive startup
+                    # connection opened. CHECKPOINT is the supported boundary that
+                    # folds all committed WAL state into the main file before copying.
+                    analytics_source.execute("CHECKPOINT")
+                    if (
+                        _analytics_table_counts(analytics_source)
+                        != analytics_table_counts
+                        or _analytics_registry_rows(analytics_source)
+                        != analytics_registry_rows
+                    ):
+                        raise RuntimeError(
+                            "pre-migration DuckDB state changed during checkpoint"
+                        )
                     _copy_regular_file(
                         settings.duckdb_path,
                         staging_path / "stats-analytics.duckdb",
@@ -298,6 +413,10 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                             raise RuntimeError(
                                 "pre-migration SQLite snapshot version changed"
                             )
+                        if _sqlite_table_counts(snapshot) != sqlite_table_counts:
+                            raise RuntimeError(
+                                "pre-migration SQLite snapshot contents changed"
+                            )
                     snapshot_analytics = duckdb.connect(
                         str(staging_path / "stats-analytics.duckdb"), read_only=True
                     )
@@ -305,11 +424,19 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                         snapshot_version, snapshot_changes = _analytics_version(
                             snapshot_analytics
                         )
+                        snapshot_table_counts = _analytics_table_counts(
+                            snapshot_analytics
+                        )
+                        snapshot_registry_rows = _analytics_registry_rows(
+                            snapshot_analytics
+                        )
                     finally:
                         snapshot_analytics.close()
                     if (
                         snapshot_version != analytics_version
                         or snapshot_changes != analytics_changes
+                        or snapshot_table_counts != analytics_table_counts
+                        or snapshot_registry_rows != analytics_registry_rows
                     ):
                         raise RuntimeError("pre-migration DuckDB snapshot changed")
 
@@ -322,6 +449,9 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                         analytics_version=analytics_version,
                         analytics_changes=analytics_changes,
                         artifact_paths=artifact_paths,
+                        artifact_receipts=len(receipts),
+                        sqlite_table_counts=sqlite_table_counts,
+                        analytics_table_counts=analytics_table_counts,
                         settings=settings,
                     )
                     os.rename(
