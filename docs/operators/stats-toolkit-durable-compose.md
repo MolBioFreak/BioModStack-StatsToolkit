@@ -14,12 +14,47 @@ This runbook covers the Phase 2 Development Compose contract only. It does not a
 
 ## First boot
 
-From the reviewed checkout, render the complete contract before starting anything:
+From the reviewed checkout, bind the runtime to the exact clean commit and the
+exact API image ID. Build first, inspect the immutable local image ID, then
+start without another build:
 
 ```bash
+test -z "$(git status --porcelain --untracked-files=all)" || {
+  echo "refusing a dirty deployment candidate" >&2
+  exit 1
+}
+export BMS_STATS_SOURCE_REVISION="$(git rev-parse --verify HEAD^{commit})"
+case "$BMS_STATS_SOURCE_REVISION" in
+  (*[!0-9a-f]*|'') echo "source revision is not lowercase 40-hex" >&2; exit 1 ;;
+esac
+test "${#BMS_STATS_SOURCE_REVISION}" -eq 40
+
+docker compose -f compose.stats-toolkit.yml build
+export BMS_STATS_IMAGE_DIGEST="$(
+  docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local
+)"
+case "$BMS_STATS_IMAGE_DIGEST" in
+  (sha256:*) image_hex="${BMS_STATS_IMAGE_DIGEST#sha256:}" ;;
+  (*) echo "API image identity is not an exact sha256 digest" >&2; exit 1 ;;
+esac
+case "$image_hex" in
+  (*[!0-9a-f]*|'') echo "API image identity is not lowercase hex" >&2; exit 1 ;;
+esac
+test "${#image_hex}" -eq 64
+
 docker compose -f compose.stats-toolkit.yml config --quiet
-docker compose -f compose.stats-toolkit.yml up -d --build
+docker compose -f compose.stats-toolkit.yml up -d --no-build
 ```
+
+Keep both exported values unchanged for subsequent Compose operations on this
+candidate. Compose has no `unknown` fallback: missing values stop rendering,
+and the API validates both values before opening durable stores. Values such as
+`not-a-commit`, `latest`, uppercase hex, short values, and whitespace-padded
+values prevent API startup/readiness. `BMS_STATS_SOURCE_REVISION` must be the
+full lowercase 40-hex commit resolved from the clean checkout;
+`BMS_STATS_IMAGE_DIGEST` must be the inspected `sha256:` plus 64-lowercase-hex
+image ID from the completed build. Do not run another build between inspection
+and `up --no-build`.
 
 Compose creates exactly two project-scoped named volumes. The `bms-stats-toolkit-volume-init` service must complete successfully before the API is created, and the web service waits for API readiness.
 
@@ -72,6 +107,10 @@ A process restart must preserve the named volumes:
 ```bash
 docker compose -f compose.stats-toolkit.yml restart bms-stats-toolkit-api
 ```
+
+The operator shell must still carry the same exact
+`BMS_STATS_SOURCE_REVISION` and `BMS_STATS_IMAGE_DIGEST`; missing or changed
+receipts are a hard stop, not a reason to substitute a tag.
 
 A container replacement must also preserve them and rerun the bounded initializer before the API starts:
 

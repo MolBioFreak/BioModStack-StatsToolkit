@@ -53,6 +53,8 @@ class ServiceContainer:
             artifacts,
             analytics,
             application_version=settings.version,
+            source_revision=settings.source_revision,
+            image_digest=settings.image_digest,
             datasets=datasets,
             coordination=coordination,
         )

@@ -24,11 +24,17 @@ EXPECTED_ENVIRONMENT = {
     "BMS_STATS_DUCKDB_PATH": f"{ACTIVE_ROOT}/stats-analytics.duckdb",
     "BMS_STATS_ARTIFACT_ROOT": f"{ACTIVE_ROOT}/artifacts",
     "BMS_STATS_BACKUP_ROOT": BACKUP_ROOT,
+    "BMS_STATS_SOURCE_REVISION": "0123456789abcdef0123456789abcdef01234567",
+    "BMS_STATS_IMAGE_DIGEST": "sha256:" + "89abcdef" * 8,
 }
+SOURCE_REVISION = EXPECTED_ENVIRONMENT["BMS_STATS_SOURCE_REVISION"]
+IMAGE_DIGEST = EXPECTED_ENVIRONMENT["BMS_STATS_IMAGE_DIGEST"]
 
 
 def _render_compose(*, api_port: str | None = None) -> dict[str, object]:
     environment = os.environ.copy()
+    environment["BMS_STATS_SOURCE_REVISION"] = SOURCE_REVISION
+    environment["BMS_STATS_IMAGE_DIGEST"] = IMAGE_DIGEST
     if api_port is None:
         environment.pop("BMS_STATS_API_PORT", None)
     else:
@@ -50,6 +56,22 @@ def _render_compose(*, api_port: str | None = None) -> dict[str, object]:
         capture_output=True,
     )
     return json.loads(completed.stdout)
+
+
+def _compose_config_without_identity(*missing: str) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    environment["BMS_STATS_SOURCE_REVISION"] = SOURCE_REVISION
+    environment["BMS_STATS_IMAGE_DIGEST"] = IMAGE_DIGEST
+    for name in missing:
+        environment.pop(name, None)
+    return subprocess.run(
+        ["docker", "compose", "-f", str(COMPOSE_FILE), "config", "--quiet"],
+        cwd=ROOT,
+        env=environment,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
 
 
 def _volume_map(service: dict[str, object]) -> dict[str, dict[str, object]]:
@@ -116,6 +138,18 @@ def test_api_is_permanently_non_root_read_only_and_explicitly_configured() -> No
         "--port",
         "18181",
     ]
+
+
+@pytest.mark.parametrize(
+    "missing", ["BMS_STATS_SOURCE_REVISION", "BMS_STATS_IMAGE_DIGEST"]
+)
+def test_compose_refuses_to_render_without_required_deployment_identity(
+    missing: str,
+) -> None:
+    completed = _compose_config_without_identity(missing)
+
+    assert completed.returncode != 0
+    assert missing in completed.stderr
 
 
 def test_api_waits_for_bounded_root_init_to_complete_successfully() -> None:
@@ -254,7 +288,11 @@ def test_operator_runbook_covers_durable_first_boot_and_isolated_recovery() -> N
     runbook = runbook_path.read_text(encoding="utf-8")
 
     for required in (
-        "docker compose -f compose.stats-toolkit.yml up -d --build",
+        'BMS_STATS_SOURCE_REVISION="$(git rev-parse --verify HEAD^{commit})"',
+        "BMS_STATS_IMAGE_DIGEST",
+        "docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local",
+        "docker compose -f compose.stats-toolkit.yml build",
+        "docker compose -f compose.stats-toolkit.yml up -d --no-build",
         "10001:10001",
         "mode=700",
         ACTIVE_VOLUME,
@@ -272,3 +310,7 @@ def test_operator_runbook_covers_durable_first_boot_and_isolated_recovery() -> N
     assert "never mount the active state volume into a restore container" in runbook
     assert "never overwrite the active root" in runbook
     assert "does not authorize a production or `main` deployment" in runbook
+    assert "git status --porcelain --untracked-files=all" in runbook
+    assert "not-a-commit" in runbook
+    assert "latest" in runbook
+    assert "up -d --build" not in runbook

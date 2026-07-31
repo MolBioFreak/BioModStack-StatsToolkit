@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from bms_stats_toolkit.config import Settings, get_settings
 from bms_stats_toolkit.execution import (
     MAX_DESIGN_FACTORS,
     MAX_DESIGN_ROWS,
     MAX_VECTOR_ITEMS,
 )
+
+
+SOURCE_REVISION = "0123456789abcdef0123456789abcdef01234567"
+IMAGE_DIGEST = "sha256:" + "89abcdef" * 8
 
 
 def test_settings_derive_dedicated_store_paths_from_state_root(tmp_path: Path) -> None:
@@ -22,7 +28,7 @@ def test_settings_derive_dedicated_store_paths_from_state_root(tmp_path: Path) -
 
 
 def test_environment_settings_preserve_all_existing_limits(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BMS_STATS_STATE_ROOT", str(tmp_path / "state"))
     monkeypatch.setenv("BMS_STATS_BACKUP_ROOT", str(tmp_path / "backups"))
@@ -34,3 +40,71 @@ def test_environment_settings_preserve_all_existing_limits(
     assert settings.max_vector_items == MAX_VECTOR_ITEMS == 10_000
     assert settings.max_response_surface_rows == MAX_DESIGN_ROWS == 5_000
     assert settings.max_response_surface_factors == MAX_DESIGN_FACTORS == 8
+
+
+def test_environment_settings_accept_exact_deployment_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BMS_STATS_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("BMS_STATS_BACKUP_ROOT", str(tmp_path / "backups"))
+    monkeypatch.setenv("BMS_STATS_SOURCE_REVISION", SOURCE_REVISION)
+    monkeypatch.setenv("BMS_STATS_IMAGE_DIGEST", IMAGE_DIGEST)
+
+    settings = get_settings()
+
+    assert settings.source_revision == SOURCE_REVISION
+    assert settings.image_digest == IMAGE_DIGEST
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "unknown",
+        "not-a-commit",
+        "0123456789abcdef0123456789abcdef0123456",
+        "0123456789ABCDEF0123456789ABCDEF01234567",
+        " 0123456789abcdef0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef01234567 ",
+    ],
+)
+def test_environment_settings_reject_missing_or_malformed_source_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    monkeypatch.setenv("BMS_STATS_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("BMS_STATS_BACKUP_ROOT", str(tmp_path / "backups"))
+    monkeypatch.setenv("BMS_STATS_IMAGE_DIGEST", IMAGE_DIGEST)
+    if value is None:
+        monkeypatch.delenv("BMS_STATS_SOURCE_REVISION", raising=False)
+    else:
+        monkeypatch.setenv("BMS_STATS_SOURCE_REVISION", value)
+
+    with pytest.raises(ValueError, match="BMS_STATS_SOURCE_REVISION"):
+        get_settings()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "unknown",
+        "latest",
+        "sha256:" + "89abcdef" * 7,
+        "sha256:" + "89ABCDEF" * 8,
+        " sha256:" + "89abcdef" * 8,
+        "sha256:" + "89abcdef" * 8 + " ",
+    ],
+)
+def test_environment_settings_reject_missing_or_malformed_image_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    monkeypatch.setenv("BMS_STATS_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("BMS_STATS_BACKUP_ROOT", str(tmp_path / "backups"))
+    monkeypatch.setenv("BMS_STATS_SOURCE_REVISION", SOURCE_REVISION)
+    if value is None:
+        monkeypatch.delenv("BMS_STATS_IMAGE_DIGEST", raising=False)
+    else:
+        monkeypatch.setenv("BMS_STATS_IMAGE_DIGEST", value)
+
+    with pytest.raises(ValueError, match="BMS_STATS_IMAGE_DIGEST"):
+        get_settings()

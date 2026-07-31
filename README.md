@@ -93,8 +93,16 @@ docker compose -f compose.stats-toolkit.yml config --quiet
 ## Containers
 
 ```bash
-docker compose -f compose.stats-toolkit.yml up --build
+test -z "$(git status --porcelain --untracked-files=all)"
+export BMS_STATS_SOURCE_REVISION="$(git rev-parse --verify HEAD^{commit})"
+docker compose -f compose.stats-toolkit.yml build
+export BMS_STATS_IMAGE_DIGEST="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local)"
+docker compose -f compose.stats-toolkit.yml config --quiet
+docker compose -f compose.stats-toolkit.yml up --no-build
 ```
+
+The full validated identity and replacement/recovery procedure is documented
+in `docs/operators/stats-toolkit-durable-compose.md`.
 
 The web surface is available at `http://127.0.0.1:18180/stats/`; the API listens on `http://127.0.0.1:18181`. Port `18182` remains closed. The API keeps its root filesystem read-only and runs as `10001:10001`; a bounded one-shot initializer owns the separate active-state and backup named-volume roots before the API starts.
 

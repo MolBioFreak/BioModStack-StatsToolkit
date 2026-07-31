@@ -19,6 +19,10 @@ from bms_stats_toolkit.services.coordination import MutationGate
 from bms_stats_toolkit.services.recovery import RecoveryService
 
 
+SOURCE_REVISION = "0123456789abcdef0123456789abcdef01234567"
+IMAGE_DIGEST = "sha256:" + "89abcdef" * 8
+
+
 def settings_for(tmp_path: Path, **overrides: object) -> Settings:
     return Settings.from_root(
         tmp_path / "state",
@@ -307,6 +311,29 @@ def test_restore_materializes_new_isolated_state_and_runs_read_only_acceptance(
         assert (target / "stats-metadata.sqlite3").is_file()
         assert (target / "stats-analytics.duckdb").is_file()
         assert (target / "artifacts").is_dir()
+        with sqlite3.connect(target / "stats-metadata.sqlite3") as connection:
+            restored_run = connection.execute(
+                "SELECT source_revision,image_digest,result_artifact_id "
+                "FROM runs WHERE run_id=?",
+                (created["run_id"],),
+            ).fetchone()
+            assert restored_run is not None
+            assert restored_run[:2] == (SOURCE_REVISION, IMAGE_DIGEST)
+            artifact = connection.execute(
+                "SELECT relative_path FROM artifacts WHERE artifact_id=?",
+                (restored_run[2],),
+            ).fetchone()
+        assert artifact is not None
+        restored_envelope = json.loads(
+            (target / "artifacts" / artifact[0]).read_bytes()
+        )
+        assert (
+            restored_envelope["provenance"]["runtime"]["source_revision"]
+            == SOURCE_REVISION
+        )
+        assert (
+            restored_envelope["provenance"]["runtime"]["image_digest"] == IMAGE_DIGEST
+        )
         with pytest.raises(FileExistsError):
             services.recovery.restore_backup(backup["backup_id"], target)
     finally:

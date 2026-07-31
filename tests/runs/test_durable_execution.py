@@ -9,6 +9,10 @@ from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
 
 
+SOURCE_REVISION = "0123456789abcdef0123456789abcdef01234567"
+IMAGE_DIGEST = "sha256:" + "89abcdef" * 8
+
+
 def client_for(tmp_path: Path) -> TestClient:
     settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
     return TestClient(create_app(settings=settings))
@@ -33,6 +37,8 @@ def test_legacy_execution_is_durable_attributed_queryable_and_reloadable(
         assert created["status"] == "completed"
         assert created["provenance"]["kernel"]["module"].endswith("tools.models.linear")
         assert created["provenance"]["engine"]["package"] == "statsmodels"
+        assert created["provenance"]["runtime"]["source_revision"] == SOURCE_REVISION
+        assert created["provenance"]["runtime"]["image_digest"] == IMAGE_DIGEST
         assert created["parameters"]["intercept"]["source"] == "method_fixed"
         assert created["parameters"]["missing_policy"]["value"] == "error"
         assert created["storage_receipt"]["artifact_id"].startswith("art_")
@@ -64,6 +70,8 @@ def test_legacy_execution_is_durable_attributed_queryable_and_reloadable(
             "storage_receipt",
         ):
             assert persisted[key] == created[key]
+        assert persisted["provenance"]["runtime"]["source_revision"] == SOURCE_REVISION
+        assert persisted["provenance"]["runtime"]["image_digest"] == IMAGE_DIGEST
         events = reopened.get(f"/api/v1/runs/{created['run_id']}/events").json()
         assert [event["new_status"] for event in events["events"]] == [
             "accepted",
@@ -73,6 +81,29 @@ def test_legacy_execution_is_durable_attributed_queryable_and_reloadable(
             "materializing",
             "completed",
         ]
+
+
+def test_run_provenance_is_bound_to_validated_startup_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = Settings.from_root(
+        tmp_path / "state",
+        backup_root=tmp_path / "backups",
+        source_revision=SOURCE_REVISION,
+        image_digest=IMAGE_DIGEST,
+    )
+    application = create_app(settings=settings)
+    monkeypatch.setenv("BMS_STATS_SOURCE_REVISION", "f" * 40)
+    monkeypatch.setenv("BMS_STATS_IMAGE_DIGEST", "sha256:" + "e" * 64)
+
+    with TestClient(application) as client:
+        created = client.post(
+            "/api/v1/tools/inference.one_sample_t/execute",
+            json={"values": [9, 10, 11, 12], "population_mean": 10},
+        ).json()
+
+    assert created["provenance"]["runtime"]["source_revision"] == SOURCE_REVISION
+    assert created["provenance"]["runtime"]["image_digest"] == IMAGE_DIGEST
 
 
 def test_all_nine_allowlisted_examples_persist_without_changing_kernel_results(

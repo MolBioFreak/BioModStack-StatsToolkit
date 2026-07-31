@@ -43,6 +43,8 @@ services:
       BMS_STATS_DUCKDB_PATH: /var/lib/bms-stats-toolkit/stats-analytics.duckdb
       BMS_STATS_ARTIFACT_ROOT: /var/lib/bms-stats-toolkit/artifacts
       BMS_STATS_BACKUP_ROOT: /var/backups/bms-stats-toolkit
+      BMS_STATS_SOURCE_REVISION: ${BMS_STATS_SOURCE_REVISION:?set exact lowercase 40-hex commit}
+      BMS_STATS_IMAGE_DIGEST: ${BMS_STATS_IMAGE_DIGEST:?set exact sha256 image ID}
     volumes:
       - bms_stats_toolkit_state:/var/lib/bms-stats-toolkit
       - bms_stats_toolkit_backups:/var/backups/bms-stats-toolkit

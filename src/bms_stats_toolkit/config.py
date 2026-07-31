@@ -5,11 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import stat
 
 
 DEFAULT_STATE_ROOT = Path("/var/lib/bms-stats-toolkit")
 DEFAULT_BACKUP_ROOT = Path("/var/backups/bms-stats-toolkit")
+_SOURCE_REVISION = re.compile(r"^[0-9a-f]{40}$")
+_IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _deployment_identity(value: object, *, name: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise ValueError(f"{name} must be an exact lowercase deployment identity")
+    return value
 
 
 def reject_symlink_components(path: str | Path, *, label: str = "state path") -> Path:
@@ -37,6 +46,8 @@ class Settings:
     duckdb_path: Path = DEFAULT_STATE_ROOT / "stats-analytics.duckdb"
     artifact_root: Path = DEFAULT_STATE_ROOT / "artifacts"
     backup_root: Path = DEFAULT_BACKUP_ROOT
+    source_revision: str = ""
+    image_digest: str = ""
     max_execution_body_bytes: int = 1_048_576
     max_upload_bytes: int = 104_857_600
     max_vector_items: int = 10_000
@@ -59,6 +70,18 @@ class Settings:
     recovery_grace_seconds: int = 300
     write_barrier_timeout_seconds: int = 30
 
+    def __post_init__(self) -> None:
+        _deployment_identity(
+            self.source_revision,
+            name="BMS_STATS_SOURCE_REVISION",
+            pattern=_SOURCE_REVISION,
+        )
+        _deployment_identity(
+            self.image_digest,
+            name="BMS_STATS_IMAGE_DIGEST",
+            pattern=_IMAGE_DIGEST,
+        )
+
     @classmethod
     def from_root(
         cls,
@@ -68,6 +91,8 @@ class Settings:
         sqlite_path: str | Path | None = None,
         duckdb_path: str | Path | None = None,
         artifact_root: str | Path | None = None,
+        source_revision: str | None = None,
+        image_digest: str | None = None,
         **overrides: object,
     ) -> "Settings":
         root = reject_symlink_components(state_root, label="state root")
@@ -100,6 +125,20 @@ class Settings:
             duckdb_path=duckdb,
             artifact_root=artifacts,
             backup_root=backup,
+            source_revision=_deployment_identity(
+                source_revision
+                if source_revision is not None
+                else os.environ.get("BMS_STATS_SOURCE_REVISION"),
+                name="BMS_STATS_SOURCE_REVISION",
+                pattern=_SOURCE_REVISION,
+            ),
+            image_digest=_deployment_identity(
+                image_digest
+                if image_digest is not None
+                else os.environ.get("BMS_STATS_IMAGE_DIGEST"),
+                name="BMS_STATS_IMAGE_DIGEST",
+                pattern=_IMAGE_DIGEST,
+            ),
             **overrides,
         )
 

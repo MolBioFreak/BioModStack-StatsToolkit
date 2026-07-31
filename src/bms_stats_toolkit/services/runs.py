@@ -8,7 +8,6 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 import inspect
 
 import json
-import os
 import platform
 import re
 from typing import TYPE_CHECKING, Any, Mapping
@@ -174,6 +173,8 @@ class RunService:
         analytics: AnalyticsStore,
         *,
         application_version: str,
+        source_revision: str,
+        image_digest: str,
         datasets: DatasetService | None = None,
         coordination: MutationGate | None = None,
     ) -> None:
@@ -181,6 +182,8 @@ class RunService:
         self.artifacts = artifacts
         self.analytics = analytics
         self.application_version = application_version
+        self.source_revision = source_revision
+        self.image_digest = image_digest
         self.datasets = datasets
         self.coordination = coordination or MutationGate(timeout_seconds=30)
 
@@ -956,10 +959,8 @@ class RunService:
                 "python": platform.python_version(),
                 "numpy": np.__version__,
                 "application": self.application_version,
-                "source_revision": os.environ.get(
-                    "BMS_STATS_SOURCE_REVISION", "unknown"
-                ),
-                "image_digest": os.environ.get("BMS_STATS_IMAGE_DIGEST", "unknown"),
+                "source_revision": self.source_revision,
+                "image_digest": self.image_digest,
             },
         }
 
