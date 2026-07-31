@@ -22,7 +22,7 @@ import uuid
 
 from bms_stats_toolkit.config import reject_symlink_components
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_WORKSPACE_ID = "ws_default"
 TERMINAL_STATUSES = {"completed", "rejected", "failed", "recovery_required"}
 ALLOWED_TRANSITIONS = {
@@ -103,46 +103,65 @@ class MetadataStore:
             raise RuntimeError(
                 f"metadata database uses newer schema {version}; supported {SCHEMA_VERSION}"
             )
-        if version == SCHEMA_VERSION:
-            self._verify_migration_ledger()
-            return
-        if version != 0:
+        if version not in {0, 1, SCHEMA_VERSION}:
             raise RuntimeError(f"unsupported metadata schema upgrade from {version}")
-        migration = (
-            files("bms_stats_toolkit.persistence.migrations")
-            .joinpath("001_initial.sql")
-            .read_text(encoding="utf-8")
-        )
-        digest = hashlib.sha256(migration.encode()).hexdigest()
-        applied_at = utc_now()
-        connection = self._connect()
-        try:
-            connection.executescript("BEGIN IMMEDIATE;\n" + migration)
-            connection.execute(
-                "INSERT INTO schema_migrations VALUES (?, ?, ?, ?, ?)",
-                (1, "initial", digest, applied_at, self.application_version),
+        for migration_version, name, filename in self._migration_definitions():
+            if migration_version <= version:
+                continue
+            migration = (
+                files("bms_stats_toolkit.persistence.migrations")
+                .joinpath(filename)
+                .read_text(encoding="utf-8")
             )
-            connection.execute("PRAGMA user_version=1")
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+            digest = hashlib.sha256(migration.encode()).hexdigest()
+            connection = self._connect()
+            try:
+                connection.execute("PRAGMA foreign_keys=OFF")
+                connection.executescript("BEGIN IMMEDIATE;\n" + migration)
+                connection.execute(
+                    "INSERT INTO schema_migrations VALUES (?, ?, ?, ?, ?)",
+                    (
+                        migration_version,
+                        name,
+                        digest,
+                        utc_now(),
+                        self.application_version,
+                    ),
+                )
+                connection.execute(f"PRAGMA user_version={migration_version}")
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+            version = migration_version
+        self._verify_migration_ledger()
+
+    @staticmethod
+    def _migration_definitions() -> tuple[tuple[int, str, str], ...]:
+        return (
+            (1, "initial", "001_initial.sql"),
+            (2, "dataset_saga_lineage", "002_dataset_saga_lineage.sql"),
+        )
 
     def _verify_migration_ledger(self) -> None:
-        migration = (
-            files("bms_stats_toolkit.persistence.migrations")
-            .joinpath("001_initial.sql")
-            .read_text(encoding="utf-8")
-        )
-        expected = hashlib.sha256(migration.encode()).hexdigest()
+        expected = []
+        for version, name, filename in self._migration_definitions():
+            migration = (
+                files("bms_stats_toolkit.persistence.migrations")
+                .joinpath(filename)
+                .read_text(encoding="utf-8")
+            )
+            expected.append(
+                (version, name, hashlib.sha256(migration.encode()).hexdigest())
+            )
         with self._connect(readonly=True) as connection:
             rows = connection.execute(
                 "SELECT version,name,sha256 FROM schema_migrations ORDER BY version"
             ).fetchall()
         actual = [(int(row[0]), str(row[1]), str(row[2])) for row in rows]
-        if actual != [(1, "initial", expected)]:
+        if actual != expected:
             raise RuntimeError("metadata migration ledger is inconsistent")
 
     def _ensure_default_workspace(self) -> None:
@@ -705,27 +724,34 @@ class MetadataStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    @staticmethod
+    def _insert_artifact(
+        connection: sqlite3.Connection, artifact: Mapping[str, Any]
+    ) -> None:
+        connection.execute(
+            """INSERT INTO artifacts
+               (artifact_id,workspace_id,run_id,dataset_version_id,kind,media_type,
+                relative_path,sha256,size_bytes,created_at,availability_state,immutable)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                artifact["artifact_id"],
+                artifact.get("workspace_id"),
+                artifact.get("run_id"),
+                artifact.get("dataset_version_id"),
+                artifact["kind"],
+                artifact["media_type"],
+                artifact["relative_path"],
+                artifact["sha256"],
+                artifact["size_bytes"],
+                artifact.get("created_at", utc_now()),
+                artifact.get("availability_state", "present"),
+                int(bool(artifact.get("immutable", True))),
+            ),
+        )
+
     def register_artifact(self, artifact: Mapping[str, Any]) -> dict[str, Any]:
         with self._write() as connection:
-            connection.execute(
-                """INSERT INTO artifacts
-                   (artifact_id,workspace_id,run_id,dataset_version_id,kind,media_type,
-                    relative_path,sha256,size_bytes,created_at,availability_state,immutable)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,1)""",
-                (
-                    artifact["artifact_id"],
-                    artifact.get("workspace_id"),
-                    artifact.get("run_id"),
-                    artifact.get("dataset_version_id"),
-                    artifact["kind"],
-                    artifact["media_type"],
-                    artifact["relative_path"],
-                    artifact["sha256"],
-                    artifact["size_bytes"],
-                    artifact.get("created_at", utc_now()),
-                    artifact.get("availability_state", "present"),
-                ),
-            )
+            self._insert_artifact(connection, artifact)
         result = self.get_artifact(str(artifact["artifact_id"]))
         assert result is not None
         return result
@@ -831,11 +857,230 @@ class MetadataStore:
             assert row is not None
             return "claimed", dict(row)
 
+    def create_import_operation(
+        self,
+        *,
+        workspace_id: str,
+        operation_type: str,
+        dataset_id: str | None = None,
+        expected_dataset_revision: int | None = None,
+        import_operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        if operation_type not in {"import", "transform"}:
+            raise ValueError("invalid dataset operation type")
+        operation_id = import_operation_id or new_id("imp")
+        now = utc_now()
+        with self._write() as connection:
+            workspace = connection.execute(
+                "SELECT revision FROM workspaces WHERE workspace_id=?", (workspace_id,)
+            ).fetchone()
+            if workspace is None:
+                raise KeyError("workspace does not exist")
+            connection.execute(
+                """INSERT INTO import_operations
+                   (import_operation_id,workspace_id,dataset_id,operation_type,status,
+                    expected_dataset_revision,expected_workspace_revision,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    operation_id,
+                    workspace_id,
+                    dataset_id,
+                    operation_type,
+                    "accepted",
+                    expected_dataset_revision,
+                    int(workspace["revision"]),
+                    now,
+                    now,
+                ),
+            )
+            self._insert_audit(
+                connection,
+                f"dataset.{operation_type}",
+                workspace_id,
+                operation_id,
+                "accepted",
+                {},
+                "system",
+            )
+        return self.get_import_operation(operation_id) or {}
+
+    def get_import_operation(self, operation_id: str) -> dict[str, Any] | None:
+        with self._connect(readonly=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM import_operations WHERE import_operation_id=?",
+                (operation_id,),
+            ).fetchone()
+        return self._row(row)
+
+    def list_import_operations(
+        self, *, workspace_id: str | None = None, offset: int = 0, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        self._page(offset, limit)
+        where = "WHERE workspace_id=?" if workspace_id else ""
+        parameters: list[Any] = [workspace_id] if workspace_id else []
+        parameters.extend([limit, offset])
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                f"""SELECT * FROM import_operations {where}
+                    ORDER BY created_at DESC,import_operation_id DESC LIMIT ? OFFSET ?""",
+                parameters,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def transition_import_operation(
+        self,
+        operation_id: str,
+        *,
+        expected_status: str,
+        new_status: str,
+    ) -> dict[str, Any]:
+        transitions = {
+            "accepted": {"validating"},
+            "validating": {"prepared"},
+            "prepared": {"materializing"},
+            "materializing": {"completed"},
+        }
+        if new_status not in transitions.get(expected_status, set()):
+            raise ValueError("illegal dataset import transition")
+        with self._write() as connection:
+            operation = connection.execute(
+                "SELECT * FROM import_operations WHERE import_operation_id=?",
+                (operation_id,),
+            ).fetchone()
+            if operation is None:
+                raise KeyError(operation_id)
+            cursor = connection.execute(
+                """UPDATE import_operations SET status=?,updated_at=?
+                   WHERE import_operation_id=? AND status=?""",
+                (new_status, utc_now(), operation_id, expected_status),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("dataset import state conflict")
+            if operation["source_id"]:
+                connection.execute(
+                    "UPDATE sources SET import_status=? WHERE source_id=?",
+                    (new_status, operation["source_id"]),
+                )
+            self._insert_audit(
+                connection,
+                f"dataset.{operation['operation_type']}",
+                operation["workspace_id"],
+                operation_id,
+                new_status,
+                {},
+                "system",
+            )
+        return self.get_import_operation(operation_id) or {}
+
+    def fail_import_operation(
+        self,
+        operation_id: str,
+        *,
+        error_code: str,
+        detail: Mapping[str, Any],
+        recovery_required: bool = False,
+    ) -> dict[str, Any]:
+        status = "recovery_required" if recovery_required else "failed"
+        with self._write() as connection:
+            operation = connection.execute(
+                "SELECT * FROM import_operations WHERE import_operation_id=?",
+                (operation_id,),
+            ).fetchone()
+            if operation is None:
+                raise KeyError(operation_id)
+            if operation["status"] == "completed":
+                raise ValueError("completed dataset import is immutable")
+            connection.execute(
+                """UPDATE import_operations SET status=?,error_code=?,error_json=?,updated_at=?
+                   WHERE import_operation_id=?""",
+                (status, error_code, canonical_json(detail), utc_now(), operation_id),
+            )
+            if operation["source_id"]:
+                connection.execute(
+                    "UPDATE sources SET import_status=?,import_error_json=? WHERE source_id=?",
+                    (status, canonical_json(detail), operation["source_id"]),
+                )
+            connection.execute(
+                """UPDATE artifacts SET availability_state='quarantined'
+                   WHERE artifact_id IN (
+                       SELECT artifact_id FROM import_artifacts
+                       WHERE import_operation_id=?
+                         AND stage NOT IN ('source','source_manifest'))""",
+                (operation_id,),
+            )
+            self._insert_audit(
+                connection,
+                f"dataset.{operation['operation_type']}",
+                operation["workspace_id"],
+                operation_id,
+                status,
+                {"error_code": error_code},
+                "system",
+            )
+        return self.get_import_operation(operation_id) or {}
+
+    def register_import_artifact(
+        self,
+        operation_id: str,
+        artifact: Mapping[str, Any],
+        *,
+        stage: str,
+    ) -> dict[str, Any]:
+        with self._write() as connection:
+            operation = connection.execute(
+                "SELECT workspace_id,status FROM import_operations WHERE import_operation_id=?",
+                (operation_id,),
+            ).fetchone()
+            if operation is None:
+                raise KeyError(operation_id)
+            if operation["status"] in {"completed", "failed", "recovery_required"}:
+                raise ValueError("dataset import operation is terminal")
+            if artifact.get("workspace_id") != operation["workspace_id"]:
+                raise ValueError("artifact workspace does not own import operation")
+            self._insert_artifact(connection, artifact)
+            connection.execute(
+                "INSERT INTO import_artifacts VALUES (?,?,?)",
+                (operation_id, artifact["artifact_id"], stage),
+            )
+        return self.get_artifact(str(artifact["artifact_id"])) or {}
+
+    def list_import_artifacts(self, operation_id: str) -> list[dict[str, Any]]:
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                """SELECT a.*,ia.stage FROM import_artifacts ia JOIN artifacts a
+                   ON a.artifact_id=ia.artifact_id
+                   WHERE ia.import_operation_id=? ORDER BY a.created_at,a.artifact_id""",
+                (operation_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def register_source(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         source_id = str(payload.get("source_id") or new_id("src"))
         with self._write() as connection:
+            operation_id = payload.get("import_operation_id")
+            if operation_id:
+                receipt = connection.execute(
+                    """SELECT o.workspace_id,o.status,a.kind FROM import_operations o
+                       JOIN import_artifacts ia ON ia.import_operation_id=o.import_operation_id
+                       JOIN artifacts a ON a.artifact_id=ia.artifact_id
+                       WHERE o.import_operation_id=? AND ia.artifact_id=? AND ia.stage='source'""",
+                    (operation_id, payload["artifact_id"]),
+                ).fetchone()
+                if (
+                    receipt is None
+                    or receipt["workspace_id"] != payload["workspace_id"]
+                    or receipt["kind"] != "source"
+                    or receipt["status"] in {"completed", "failed", "recovery_required"}
+                ):
+                    raise ValueError(
+                        "source artifact does not belong to import operation"
+                    )
             connection.execute(
-                """INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO sources
+                   (source_id,workspace_id,kind,original_filename,media_type,
+                    detected_format,size_bytes,sha256,artifact_id,import_status,
+                    import_error_json,created_at,manifest_artifact_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     source_id,
                     payload["workspace_id"],
@@ -846,14 +1091,60 @@ class MetadataStore:
                     payload["size_bytes"],
                     payload["sha256"],
                     payload["artifact_id"],
-                    payload.get("import_status", "completed"),
+                    payload.get("import_status", "accepted"),
                     canonical_json(payload["import_error"])
                     if payload.get("import_error") is not None
                     else None,
                     payload.get("created_at", utc_now()),
+                    payload.get("manifest_artifact_id"),
                 ),
             )
+            if operation_id:
+                cursor = connection.execute(
+                    """UPDATE import_operations SET source_id=?,updated_at=?
+                       WHERE import_operation_id=? AND workspace_id=?""",
+                    (source_id, utc_now(), operation_id, payload["workspace_id"]),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("source does not belong to import operation")
         return self.get_source(source_id) or {}
+
+    def set_source_manifest(self, source_id: str, artifact_id: str) -> None:
+        with self._write() as connection:
+            source = connection.execute(
+                "SELECT workspace_id FROM sources WHERE source_id=?", (source_id,)
+            ).fetchone()
+            artifact = connection.execute(
+                "SELECT workspace_id,kind FROM artifacts WHERE artifact_id=?",
+                (artifact_id,),
+            ).fetchone()
+            if source is None or artifact is None:
+                raise KeyError("source or source manifest missing")
+            if (
+                source["workspace_id"] != artifact["workspace_id"]
+                or artifact["kind"] != "manifest"
+            ):
+                raise ValueError("source manifest ownership mismatch")
+            operation = connection.execute(
+                "SELECT import_operation_id FROM import_operations WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            linked = (
+                connection.execute(
+                    """SELECT 1 FROM import_artifacts
+                       WHERE import_operation_id=? AND artifact_id=?
+                         AND stage='source_manifest'""",
+                    (operation["import_operation_id"], artifact_id),
+                ).fetchone()
+                if operation is not None
+                else None
+            )
+            if linked is None:
+                raise ValueError("source manifest does not belong to import operation")
+            connection.execute(
+                "UPDATE sources SET manifest_artifact_id=? WHERE source_id=?",
+                (artifact_id, source_id),
+            )
 
     def get_source(self, source_id: str) -> dict[str, Any] | None:
         with self._connect(readonly=True) as connection:
@@ -862,32 +1153,135 @@ class MetadataStore:
             ).fetchone()
         return self._row(row)
 
-    def register_dataset_version(
+    def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
+        with self._connect(readonly=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM datasets WHERE dataset_id=?", (dataset_id,)
+            ).fetchone()
+        return self._row(row)
+
+    def publish_dataset_version(
         self,
         *,
         dataset: Mapping[str, Any],
         version: Mapping[str, Any],
         columns: Sequence[Mapping[str, Any]],
+        column_lineage: Sequence[Mapping[str, Any]],
+        row_lineage: Sequence[Mapping[str, Any]],
+        artifacts: Sequence[tuple[Mapping[str, Any], str]],
+        import_operation_id: str,
+        expected_dataset_revision: int,
+        expected_workspace_revision: int,
     ) -> dict[str, Any]:
-        now = utc_now()
-        dataset_id = str(dataset.get("dataset_id") or new_id("ds"))
-        version_id = str(version.get("dataset_version_id") or new_id("dsv"))
+        now = str(version.get("created_at") or utc_now())
+        dataset_id = str(dataset["dataset_id"])
+        version_id = str(version["dataset_version_id"])
+        workspace_id = str(dataset["workspace_id"])
         with self._write() as connection:
+            existing = connection.execute(
+                "SELECT * FROM datasets WHERE dataset_id=?", (dataset_id,)
+            ).fetchone()
+            if existing is None:
+                if expected_dataset_revision != 1:
+                    raise ValueError("dataset revision conflict")
+                connection.execute(
+                    """INSERT INTO datasets
+                       (dataset_id,workspace_id,name,current_version_id,created_at,updated_at,revision)
+                       VALUES (?,?,?,NULL,?,?,1)""",
+                    (dataset_id, workspace_id, dataset["name"], now, now),
+                )
+            elif (
+                existing["workspace_id"] != workspace_id
+                or int(existing["revision"]) != expected_dataset_revision
+            ):
+                raise ValueError("dataset revision conflict")
+            operation = connection.execute(
+                "SELECT * FROM import_operations WHERE import_operation_id=?",
+                (import_operation_id,),
+            ).fetchone()
+            if operation is None or operation["status"] != "materializing":
+                raise ValueError("dataset import is not ready for publication")
+            if operation["workspace_id"] != workspace_id:
+                raise ValueError("dataset import workspace mismatch")
+            if (
+                int(operation["expected_workspace_revision"])
+                != expected_workspace_revision
+            ):
+                raise ValueError("workspace revision conflict")
+            workspace = connection.execute(
+                "SELECT revision FROM workspaces WHERE workspace_id=?", (workspace_id,)
+            ).fetchone()
+            if (
+                workspace is None
+                or int(workspace["revision"]) != expected_workspace_revision
+            ):
+                raise ValueError("workspace revision conflict")
+            parent_id = version.get("parent_version_id")
+            if parent_id:
+                parent = connection.execute(
+                    """SELECT dataset_id,workspace_id FROM dataset_versions
+                       WHERE dataset_version_id=?""",
+                    (parent_id,),
+                ).fetchone()
+                if (
+                    parent is None
+                    or parent["dataset_id"] != dataset_id
+                    or parent["workspace_id"] != workspace_id
+                ):
+                    raise ValueError("parent dataset version ownership mismatch")
+            source_id = version.get("source_id")
+            if source_id:
+                source = connection.execute(
+                    """SELECT s.workspace_id,o.import_operation_id FROM sources s
+                       JOIN import_operations o ON o.source_id=s.source_id
+                       WHERE s.source_id=?""",
+                    (source_id,),
+                ).fetchone()
+                if (
+                    source is None
+                    or source["workspace_id"] != workspace_id
+                    or source["import_operation_id"] != import_operation_id
+                ):
+                    raise ValueError("source does not belong to import operation")
+            required_receipts = {
+                "schema": str(version["schema_artifact_id"]),
+                "normalized": str(version["parquet_artifact_id"]),
+                "dataset_manifest": str(version["manifest_artifact_id"]),
+                "workspace_manifest": str(version["workspace_manifest_artifact_id"]),
+            }
+            for required_stage, required_artifact_id in required_receipts.items():
+                receipt = connection.execute(
+                    """SELECT a.workspace_id FROM import_artifacts ia
+                       JOIN artifacts a ON a.artifact_id=ia.artifact_id
+                       WHERE ia.import_operation_id=? AND ia.artifact_id=? AND ia.stage=?""",
+                    (import_operation_id, required_artifact_id, required_stage),
+                ).fetchone()
+                if receipt is None or receipt["workspace_id"] != workspace_id:
+                    raise ValueError(
+                        f"{required_stage} receipt does not belong to import operation"
+                    )
+            for artifact, stage in artifacts:
+                if artifact.get("workspace_id") != workspace_id:
+                    raise ValueError("artifact workspace ownership mismatch")
+                self._insert_artifact(connection, artifact)
+                connection.execute(
+                    "INSERT INTO import_artifacts VALUES (?,?,?)",
+                    (import_operation_id, artifact["artifact_id"], stage),
+                )
             connection.execute(
-                """INSERT OR IGNORE INTO datasets
-                   (dataset_id,workspace_id,name,current_version_id,created_at,updated_at,revision)
-                   VALUES (?,?,?,NULL,?,?,1)""",
-                (dataset_id, dataset["workspace_id"], dataset["name"], now, now),
-            )
-            connection.execute(
-                """INSERT INTO dataset_versions VALUES
-                   (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO dataset_versions
+                   (dataset_version_id,dataset_id,workspace_id,parent_version_id,source_id,
+                    schema_version,operation_type,operation_json,row_count,column_count,
+                    schema_artifact_id,parquet_artifact_id,parquet_sha256,
+                    duckdb_relation_key,dataset_fingerprint,created_at,immutable_status,
+                    manifest_artifact_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     version_id,
                     dataset_id,
-                    dataset["workspace_id"],
-                    version.get("parent_version_id"),
-                    version.get("source_id"),
+                    workspace_id,
+                    parent_id,
+                    source_id,
                     "1.0",
                     version["operation_type"],
                     canonical_json(version.get("operation", {})),
@@ -900,12 +1294,17 @@ class MetadataStore:
                     version["dataset_fingerprint"],
                     now,
                     "immutable",
+                    version["manifest_artifact_id"],
                 ),
             )
             for column in columns:
+                record_id = hashlib.sha256(
+                    f"{version_id}\x00{column['column_id']}".encode()
+                ).hexdigest()
                 connection.execute(
-                    "INSERT INTO columns VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO columns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
+                        f"clr_{record_id[:32]}",
                         column["column_id"],
                         version_id,
                         column["source_ordinal"],
@@ -920,13 +1319,118 @@ class MetadataStore:
                         column["column_fingerprint"],
                     ),
                 )
+            for edge in column_lineage:
+                lineage_parent = connection.execute(
+                    """SELECT dataset_id,workspace_id FROM dataset_versions
+                       WHERE dataset_version_id=?""",
+                    (edge["parent_dataset_version_id"],),
+                ).fetchone()
+                if (
+                    lineage_parent is None
+                    or lineage_parent["workspace_id"] != workspace_id
+                    or (
+                        lineage_parent["dataset_id"] != dataset_id
+                        and version["operation_type"] not in {"join", "append"}
+                    )
+                ):
+                    raise ValueError("column lineage parent ownership mismatch")
+                connection.execute(
+                    "INSERT INTO column_lineage VALUES (?,?,?,?,?)",
+                    (
+                        version_id,
+                        edge["child_column_id"],
+                        edge["parent_dataset_version_id"],
+                        edge["parent_column_id"],
+                        edge.get("edge_type", "derived_from"),
+                    ),
+                )
+            for edge in row_lineage:
+                lineage_parent = connection.execute(
+                    """SELECT dataset_id,workspace_id FROM dataset_versions
+                       WHERE dataset_version_id=?""",
+                    (edge["parent_dataset_version_id"],),
+                ).fetchone()
+                if (
+                    lineage_parent is None
+                    or lineage_parent["workspace_id"] != workspace_id
+                    or (
+                        lineage_parent["dataset_id"] != dataset_id
+                        and version["operation_type"] not in {"join", "append"}
+                    )
+                ):
+                    raise ValueError("row lineage parent ownership mismatch")
+                connection.execute(
+                    "INSERT INTO row_lineage VALUES (?,?,?,?,?)",
+                    (
+                        version_id,
+                        edge["child_row_locator"],
+                        edge["parent_dataset_version_id"],
+                        edge["parent_row_locator"],
+                        edge.get("edge_type", "derived_from"),
+                    ),
+                )
+            cursor = connection.execute(
+                """UPDATE datasets SET current_version_id=?,updated_at=?,revision=revision+1
+                   WHERE dataset_id=? AND revision=?""",
+                (version_id, now, dataset_id, expected_dataset_revision),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("dataset revision conflict")
+            cursor = connection.execute(
+                """UPDATE workspaces SET manifest_artifact_id=?,updated_at=?,revision=revision+1
+                   WHERE workspace_id=? AND revision=?""",
+                (
+                    version["workspace_manifest_artifact_id"],
+                    now,
+                    workspace_id,
+                    expected_workspace_revision,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("workspace revision conflict")
             connection.execute(
-                "UPDATE datasets SET current_version_id=?,updated_at=?,revision=revision+1 WHERE dataset_id=?",
-                (version_id, now, dataset_id),
+                """UPDATE artifacts SET dataset_version_id=?
+                   WHERE artifact_id IN (?, ?, ?)""",
+                (
+                    version_id,
+                    version["schema_artifact_id"],
+                    version["parquet_artifact_id"],
+                    version["manifest_artifact_id"],
+                ),
+            )
+            connection.execute(
+                """UPDATE import_operations SET dataset_id=?,dataset_version_id=?,status='completed',updated_at=?
+                   WHERE import_operation_id=? AND status='materializing'""",
+                (dataset_id, version_id, now, import_operation_id),
+            )
+            if source_id:
+                connection.execute(
+                    "UPDATE sources SET import_status='completed' WHERE source_id=?",
+                    (source_id,),
+                )
+            self._insert_audit(
+                connection,
+                f"dataset.{operation['operation_type']}",
+                workspace_id,
+                version_id,
+                "completed",
+                {"rows": version["row_count"], "columns": len(columns)},
+                "system",
             )
         result = self.get_dataset_version(version_id)
         assert result is not None
         return result
+
+    def register_dataset_version(
+        self,
+        *,
+        dataset: Mapping[str, Any],
+        version: Mapping[str, Any],
+        columns: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        raise RuntimeError(
+            "dataset versions require saga publication with revision CAS"
+        )
 
     def get_dataset_version(self, version_id: str) -> dict[str, Any] | None:
         with self._connect(readonly=True) as connection:
@@ -946,6 +1450,26 @@ class MetadataStore:
         with self._connect(readonly=True) as connection:
             rows = connection.execute(
                 "SELECT * FROM columns WHERE dataset_version_id=? ORDER BY source_ordinal",
+                (version_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_column_lineage(self, version_id: str) -> list[dict[str, Any]]:
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                """SELECT * FROM column_lineage
+                   WHERE child_dataset_version_id=?
+                   ORDER BY child_column_id,parent_dataset_version_id,parent_column_id""",
+                (version_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_row_lineage(self, version_id: str) -> list[dict[str, Any]]:
+        with self._connect(readonly=True) as connection:
+            rows = connection.execute(
+                """SELECT * FROM row_lineage
+                   WHERE child_dataset_version_id=?
+                   ORDER BY child_row_locator,parent_dataset_version_id,parent_row_locator""",
                 (version_id,),
             ).fetchall()
         return [dict(row) for row in rows]

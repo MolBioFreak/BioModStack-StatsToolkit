@@ -42,6 +42,20 @@ class Settings:
     max_vector_items: int = 10_000
     max_response_surface_rows: int = 5_000
     max_response_surface_factors: int = 8
+    max_import_rows: int = 250_000
+    max_import_columns: int = 1_024
+    max_import_cells: int = 5_000_000
+    max_cell_characters: int = 1_000_000
+    max_json_nesting: int = 20
+    max_decompressed_bytes: int = 536_870_912
+    max_archive_members: int = 10_000
+    max_archive_compression_ratio: int = 100
+    max_parquet_row_groups: int = 10_000
+    max_profile_columns: int = 256
+    max_profile_top_values: int = 20
+    max_profile_output_cells: int = 20_000
+    max_operation_seconds: int = 30
+    max_memory_bytes: int = 536_870_912
 
     @classmethod
     def from_root(
@@ -108,4 +122,24 @@ def get_settings() -> Settings:
         max_response_surface_factors=_integer_env(
             "BMS_STATS_MAX_RESPONSE_SURFACE_FACTORS", 8
         ),
+        max_import_rows=_integer_env("BMS_STATS_MAX_IMPORT_ROWS", 250_000),
+        max_import_columns=_integer_env("BMS_STATS_MAX_IMPORT_COLUMNS", 1_024),
+        max_import_cells=_integer_env("BMS_STATS_MAX_IMPORT_CELLS", 5_000_000),
+        max_cell_characters=_integer_env("BMS_STATS_MAX_CELL_CHARACTERS", 1_000_000),
+        max_json_nesting=_integer_env("BMS_STATS_MAX_JSON_NESTING", 20),
+        max_decompressed_bytes=_integer_env(
+            "BMS_STATS_MAX_DECOMPRESSED_BYTES", 536_870_912
+        ),
+        max_archive_members=_integer_env("BMS_STATS_MAX_ARCHIVE_MEMBERS", 10_000),
+        max_archive_compression_ratio=_integer_env(
+            "BMS_STATS_MAX_ARCHIVE_COMPRESSION_RATIO", 100
+        ),
+        max_parquet_row_groups=_integer_env("BMS_STATS_MAX_PARQUET_ROW_GROUPS", 10_000),
+        max_profile_columns=_integer_env("BMS_STATS_MAX_PROFILE_COLUMNS", 256),
+        max_profile_top_values=_integer_env("BMS_STATS_MAX_PROFILE_TOP_VALUES", 20),
+        max_profile_output_cells=_integer_env(
+            "BMS_STATS_MAX_PROFILE_OUTPUT_CELLS", 20_000
+        ),
+        max_operation_seconds=_integer_env("BMS_STATS_MAX_OPERATION_SECONDS", 30),
+        max_memory_bytes=_integer_env("BMS_STATS_MAX_MEMORY_BYTES", 536_870_912),
     )

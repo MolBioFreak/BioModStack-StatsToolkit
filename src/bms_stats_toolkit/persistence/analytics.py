@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import threading
+import time
 from typing import Any, Mapping
 
 import duckdb
@@ -107,6 +108,15 @@ class AnalyticsStore:
         if not identifier.replace("_", "").isalnum() or not identifier.isascii():
             raise ValueError("invalid internal relation key")
         return f'"{identifier}"'
+
+    @staticmethod
+    def _quoted_approved_column(identifier: str, approved: frozenset[str]) -> str:
+        # Column names originate in imported data, but may enter SQL only after
+        # exact catalog approval. SQL-standard quote doubling then makes the
+        # approved value an identifier rather than executable text.
+        if identifier not in approved or "\x00" in identifier:
+            raise ValueError("unapproved analytical column identifier")
+        return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
 
     def _materialize_arrow(self, relation: str, table: pa.Table) -> None:
         temporary = "bms_arrow_input"
@@ -314,6 +324,162 @@ class AnalyticsStore:
             )
             names = [item[0] for item in cursor.description]
             return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+
+    def profile_relation(
+        self,
+        relation: str,
+        *,
+        columns: list[Mapping[str, Any]],
+        max_rows: int,
+        max_columns: int,
+        max_top_values: int,
+        max_output_cells: int,
+        timeout_seconds: int,
+        memory_bytes: int,
+    ) -> dict[str, Any]:
+        """Return bounded aggregate-only profile data for a registered relation."""
+        if (
+            min(
+                max_rows,
+                max_columns,
+                max_top_values,
+                max_output_cells,
+                timeout_seconds,
+                memory_bytes,
+            )
+            <= 0
+        ):
+            raise ValueError("profile limits must be positive")
+        if len(columns) > max_columns:
+            raise ValueError("profile exceeds configured column limit")
+        with self._lock:
+            if not self._known_relation(relation):
+                raise KeyError("unknown analytical relation")
+            described = {
+                str(row[0]): str(row[1]).upper()
+                for row in self._connection.sql(
+                    f"DESCRIBE {self._quoted(relation)}"
+                ).fetchall()
+            }
+            requested = [str(column["source_name"]) for column in columns]
+            if len(set(requested)) != len(requested) or any(
+                name not in described for name in requested
+            ):
+                raise ValueError(
+                    "profile columns do not match registered relation schema"
+                )
+            approved_columns = frozenset(described)
+            estimated_output_cells = len(columns) * (7 + 2 * max_top_values)
+            if estimated_output_cells > max_output_cells:
+                raise ValueError("profile exceeds configured output limit")
+
+            self._connection.execute(f"SET memory_limit='{int(memory_bytes)}B'")
+            deadline = time.monotonic() + timeout_seconds
+
+            def execute(sql: str, parameters: list[Any] | None = None) -> Any:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("profile exceeded configured time limit")
+                timer = threading.Timer(remaining, self._connection.interrupt)
+                timer.daemon = True
+                timer.start()
+                try:
+                    return self._connection.execute(sql, parameters or []).fetchall()
+                except duckdb.InterruptException as exc:
+                    raise TimeoutError(
+                        "profile exceeded configured time limit"
+                    ) from exc
+                finally:
+                    timer.cancel()
+
+            row_count = int(
+                execute(f"SELECT count(*) FROM {self._quoted(relation)}")[0][0]
+            )
+            if row_count > max_rows:
+                raise ValueError("profile exceeds configured row limit")
+            profile_columns: list[dict[str, Any]] = []
+            numeric_prefixes = (
+                "TINYINT",
+                "SMALLINT",
+                "INTEGER",
+                "BIGINT",
+                "HUGEINT",
+                "UTINYINT",
+                "USMALLINT",
+                "UINTEGER",
+                "UBIGINT",
+                "FLOAT",
+                "DOUBLE",
+                "DECIMAL",
+            )
+            for column in columns:
+                name = str(column["source_name"])
+                quoted = self._quoted_approved_column(name, approved_columns)
+                missing, distinct = execute(
+                    f"SELECT count(*) FILTER (WHERE {quoted} IS NULL), "
+                    f"count(DISTINCT {quoted}) FROM {self._quoted(relation)}"
+                )[0]
+                item: dict[str, Any] = {
+                    "column_id": str(column["column_id"]),
+                    "name": name,
+                    "physical_type": str(column["physical_type"]),
+                    "missing_count": int(missing),
+                    "distinct_count": int(distinct),
+                }
+                if described[name].startswith(numeric_prefixes):
+                    minimum, maximum, mean, stddev = execute(
+                        f"SELECT min({quoted}),max({quoted}),avg({quoted}),"
+                        f"stddev_samp({quoted}) FROM {self._quoted(relation)}"
+                    )[0]
+                    item["summary"] = (
+                        {}
+                        if minimum is None
+                        else {
+                            "min": float(minimum),
+                            "max": float(maximum),
+                            "mean": float(mean),
+                            "stddev": float(stddev) if stddev is not None else None,
+                        }
+                    )
+                else:
+                    top = execute(
+                        f"SELECT CAST({quoted} AS VARCHAR),count(*) AS frequency "
+                        f"FROM {self._quoted(relation)} WHERE {quoted} IS NOT NULL "
+                        f"GROUP BY {quoted} ORDER BY frequency DESC,1 ASC LIMIT ?",
+                        [max_top_values],
+                    )
+                    item["top_values"] = [
+                        {"value": value, "count": int(count)} for value, count in top
+                    ]
+                profile_columns.append(item)
+            return {"row_count": row_count, "columns": profile_columns}
+
+    def quarantine_dataset(
+        self, dataset_version_id: str, *, relation: str | None = None
+    ) -> bool:
+        """Remove an unpublished dataset relation and its registry receipt atomically."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT relation_name FROM bms_dataset_registry WHERE dataset_version_id=?",
+                [dataset_version_id],
+            ).fetchone()
+            if row is None:
+                return False
+            registered_relation = str(row[0])
+            if relation is not None and relation != registered_relation:
+                raise ValueError("dataset quarantine relation identity mismatch")
+            self._connection.sql("BEGIN TRANSACTION")
+            try:
+                self._connection.sql(f"DROP TABLE {self._quoted(registered_relation)}")
+                self._connection.execute(
+                    "DELETE FROM bms_dataset_registry WHERE dataset_version_id=?",
+                    [dataset_version_id],
+                )
+                self._connection.sql("COMMIT")
+            except Exception:
+                self._connection.sql("ROLLBACK")
+                raise
+            return True
 
     def verify_relation(self, relation: str, *, expected_rows: int) -> dict[str, Any]:
         with self._lock:

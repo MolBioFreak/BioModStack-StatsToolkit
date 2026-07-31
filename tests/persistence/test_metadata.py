@@ -17,13 +17,13 @@ def test_fresh_store_applies_schema_pragmas_and_default_workspace(
 ) -> None:
     store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
 
-    assert store.schema_version == 1
+    assert store.schema_version == 2
     assert store.integrity_status()["ok"] is True
     default = store.get_default_workspace()
     assert default["workspace_id"] == "ws_default"
     assert default["name"] == "Default workspace"
     with sqlite3.connect(store.path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
         tables = {
             row[0]
             for row in connection.execute(
