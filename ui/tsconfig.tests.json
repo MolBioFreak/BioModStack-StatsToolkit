@@ -16,6 +16,7 @@
     "src/createRunRequest.type-test.ts",
     "src/durableApi.ts",
     "src/durableWorkbench.ts",
+    "src/themeBridge.ts",
     "src/RunProvenanceReceipt.tsx"
   ]
 }

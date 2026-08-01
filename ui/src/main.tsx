@@ -13,6 +13,7 @@ import { DurableWorkbenchController } from './durableWorkbench'
 import { nextPlatformStateAfterFailure } from './platformState'
 import { RunProvenanceReceipt } from './RunProvenanceReceipt'
 import { ScientificVisualization } from './ScientificVisualization'
+import { installBmsThemeBridge } from './themeBridge'
 import { formatJson, parseToolInput, toolApiUrl } from './toolExecution'
 
 type Dependency = { id: string; ready: boolean; detail: string }
@@ -187,6 +188,8 @@ function App() {
   const [workspaceDescription, setWorkspaceDescription] = useState('')
   const [datasetName, setDatasetName] = useState('')
   const [datasetFile, setDatasetFile] = useState<File | null>(null)
+
+  useEffect(() => installBmsThemeBridge(), [])
 
   useEffect(() => {
     const unsubscribe = durableController.subscribe(setDurable)
