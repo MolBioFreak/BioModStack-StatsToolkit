@@ -69,7 +69,7 @@ def test_default_readiness_truthfully_reports_required_durable_stores(
             {
                 "id": "registry",
                 "ready": True,
-                "detail": "nine allowlisted tools loaded",
+                "detail": "21 allowlisted tools loaded",
             },
         ],
     }

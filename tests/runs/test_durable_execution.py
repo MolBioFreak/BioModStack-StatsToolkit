@@ -166,12 +166,12 @@ def test_run_provenance_is_bound_to_validated_startup_settings(
     assert created["provenance"]["runtime"]["image_digest"] == IMAGE_DIGEST
 
 
-def test_all_nine_allowlisted_examples_persist_without_changing_kernel_results(
+def test_all_allowlisted_examples_persist_without_changing_kernel_results(
     tmp_path: Path,
 ) -> None:
     with client_for(tmp_path) as client:
         tools = client.get("/api/v1/tools").json()["tools"]
-        assert len(tools) == 9
+        assert len(tools) == 21
         run_ids: set[str] = set()
         for tool in tools:
             detail = client.get(tool["contract_url"]).json()
@@ -182,7 +182,7 @@ def test_all_nine_allowlisted_examples_persist_without_changing_kernel_results(
             assert payload["status"] == "completed"
             assert payload["run_id"] not in run_ids
             run_ids.add(payload["run_id"])
-        history = client.get("/api/v1/runs?limit=20")
+        history = client.get("/api/v1/runs?limit=50")
         assert history.status_code == 200
         assert {item["run_id"] for item in history.json()["runs"]} == run_ids
 

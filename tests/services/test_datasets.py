@@ -122,6 +122,51 @@ def test_preview_profile_and_transform_create_immutable_child_version(
     assert datasets.preview(child["dataset_version_id"], limit=10)["total"] == 1
 
 
+def test_multi_column_roles_are_keyed_by_immutable_column_ids(
+    tmp_path: Path,
+) -> None:
+    _, datasets, _ = services(tmp_path)
+    version = datasets.import_inline(
+        workspace_id="ws_default",
+        name="Predictors",
+        records=[
+            {"input dose": 1.0, "batch": "A", "response": 2.2},
+            {"input dose": 2.0, "batch": "B", "response": 4.1},
+            {"input dose": 3.0, "batch": "A", "response": 6.3},
+        ],
+    )
+    columns = {item["display_name"]: item["column_id"] for item in version["columns"]}
+
+    resolved = datasets.resolve_variables(
+        version["dataset_version_id"],
+        {
+            "response": [columns["response"]],
+            "predictors": [columns["input dose"], columns["batch"]],
+        },
+    )
+
+    assert resolved["response"] == [2.2, 4.1, 6.3]
+    assert resolved["predictors"] == [
+        {columns["input dose"]: 1.0, columns["batch"]: "A"},
+        {columns["input dose"]: 2.0, columns["batch"]: "B"},
+        {columns["input dose"]: 3.0, columns["batch"]: "A"},
+    ]
+    single_predictor = datasets.resolve_variables(
+        version["dataset_version_id"],
+        {"numeric_predictors": [columns["input dose"]]},
+    )
+    assert single_predictor["numeric_predictors"] == [
+        {columns["input dose"]: 1.0},
+        {columns["input dose"]: 2.0},
+        {columns["input dose"]: 3.0},
+    ]
+    with pytest.raises(ValueError, match="unique"):
+        datasets.resolve_variables(
+            version["dataset_version_id"],
+            {"predictors": [columns["input dose"], columns["input dose"]]},
+        )
+
+
 def test_import_rejects_traversal_and_oversized_payload(tmp_path: Path) -> None:
     _, datasets, _ = services(tmp_path)
 

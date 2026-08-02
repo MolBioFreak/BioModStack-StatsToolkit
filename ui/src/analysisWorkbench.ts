@@ -10,6 +10,7 @@ type SchemaProperty = {
   exclusiveMaximum?: number
   minItems?: number
   maxItems?: number
+  additionalProperties?: SchemaProperty | boolean
 }
 
 type RequestSchema = {
@@ -20,13 +21,14 @@ type RequestSchema = {
 export type GuidedField = {
   key: string
   label: string
-  kind: 'select' | 'number' | 'numeric-series' | 'design-table' | 'text'
+  kind: 'select' | 'boolean' | 'number' | 'numeric-series' | 'string-series' | 'design-table' | 'record-table' | 'json' | 'text'
   required: boolean
   value: string | number
   options: string[]
   minimum?: number
   maximum?: number
   help: string
+  recordValueType?: 'number' | 'string'
 }
 
 export type VisualizationMetric = {
@@ -71,6 +73,20 @@ const FIELD_LABELS: Record<string, string> = {
   center_points: 'Center points',
   design_rows: 'Design matrix',
   response: 'Observed response',
+  groups: 'Group labels',
+  subject_ids: 'Subject IDs',
+  within_levels: 'Within-subject levels',
+  factor_a: 'Factor A levels',
+  factor_b: 'Factor B levels',
+  p_values: 'P-values',
+  labels: 'Comparison labels',
+  sample1: 'Sample 1',
+  sample2: 'Sample 2',
+  group_ids: 'Grouping IDs',
+  numeric_predictors: 'Numeric predictor table',
+  categorical_predictors: 'Categorical predictor table',
+  random_slope_predictors: 'Random-slope predictor table',
+  interactions: 'Interactions',
 }
 
 const FIELD_HELP: Record<string, string> = {
@@ -85,7 +101,21 @@ const FIELD_HELP: Record<string, string> = {
   design_rows: 'CSV-style table with factor names in the first row.',
   response: 'Observed response in the same run order as the design matrix.',
   subgroup_size: 'Consecutive observations per subgroup.',
+  groups: 'One group label per measurement, in matching row order.',
+  subject_ids: 'One immutable subject identifier per measurement.',
+  within_levels: 'One within-subject condition label per measurement.',
+  numeric_predictors: 'CSV table with immutable predictor IDs in the header and numeric rows below.',
+  categorical_predictors: 'CSV table with immutable predictor IDs in the header and categorical rows below.',
+  random_slope_predictors: 'CSV table with up to four numeric random-slope predictors.',
+  interactions: 'JSON array of two-item predictor ID arrays, for example [["dose","batch"]].',
 }
+
+const EXPANDED_TOOL_IDS = new Set([
+  'inference.one_way_anova', 'inference.factorial_anova', 'inference.repeated_measures_anova',
+  'inference.adjust_p_values', 'models.multiple_ols', 'models.linear_mixed_effects',
+  'inference.mann_whitney_u', 'inference.wilcoxon_signed_rank', 'inference.kruskal_wallis',
+  'inference.permutation_test', 'inference.bootstrap_interval', 'models.robust_linear',
+])
 
 function titleCase(value: string): string {
   return value
@@ -120,6 +150,7 @@ function displayNumber(value: unknown, digits = 4): string {
 }
 
 export function initialRequestForTool(toolId: string, example: JsonObject): JsonObject {
+  if (EXPANDED_TOOL_IDS.has(toolId)) return JSON.parse(JSON.stringify(example)) as JsonObject
   if (toolId === 'doe.generate_design') return JSON.parse(JSON.stringify(example)) as JsonObject
   if (toolId === 'inference.one_sample_t') return { values: [], ...(finiteNumber(example.alpha) !== null ? { alpha: example.alpha } : {}) }
   if (toolId === 'inference.paired_t') return { before: [], after: [], ...(finiteNumber(example.alpha) !== null ? { alpha: example.alpha } : {}) }
@@ -238,6 +269,14 @@ function formatDesignRows(value: unknown): string {
   )
 }
 
+function formatJson(value: unknown): string {
+  return value === undefined ? '' : JSON.stringify(value, null, 2)
+}
+
+function formatStringSeries(value: unknown): string {
+  return Array.isArray(value) ? value.map(String).join('\n') : ''
+}
+
 export function buildGuidedFields(
   _toolId: string,
   schema: RequestSchema,
@@ -253,12 +292,21 @@ export function buildGuidedFields(
       value = typeof request[key] === 'string' ? request[key] : (options[0] ?? '')
     } else if (property.type === 'number' || property.type === 'integer') {
       kind = 'number'
+    } else if (property.type === 'boolean') {
+      kind = 'boolean'
+      value = typeof request[key] === 'boolean' ? String(request[key]) : 'false'
     } else if (property.type === 'array' && property.items?.type === 'number') {
       kind = 'numeric-series'
       value = numberArray(request[key]).join('\n')
+    } else if (property.type === 'array' && property.items?.type === 'string') {
+      kind = 'string-series'
+      value = formatStringSeries(request[key])
     } else if (property.type === 'array' && property.items?.type === 'object') {
-      kind = 'design-table'
+      kind = key === 'design_rows' ? 'design-table' : 'record-table'
       value = formatDesignRows(request[key])
+    } else if (property.type === 'array' || property.type === 'object') {
+      kind = 'json'
+      value = formatJson(request[key])
     }
     return {
       key,
@@ -270,6 +318,10 @@ export function buildGuidedFields(
       minimum: property.minimum ?? property.exclusiveMinimum,
       maximum: property.maximum ?? property.exclusiveMaximum,
       help: FIELD_HELP[key] ?? '',
+      recordValueType:
+        property.items?.additionalProperties && typeof property.items.additionalProperties === 'object'
+          ? property.items.additionalProperties.type === 'string' ? 'string' : 'number'
+          : undefined,
     }
   })
 }
@@ -294,7 +346,34 @@ export function updateGuidedRequest(
     next[field.key] = parseNumericSeries(source)
     return next
   }
-  if (field.kind === 'design-table') {
+  if (field.kind === 'string-series') {
+    const values = source.split(/[\n,;\t]+/).map((item) => item.trim()).filter(Boolean)
+    if (values.length === 0) throw new Error(`${field.label} requires at least one value`)
+    next[field.key] = values
+    return next
+  }
+  if (field.kind === 'boolean') {
+    next[field.key] = source === 'true'
+    return next
+  }
+  if (field.kind === 'design-table' || field.kind === 'record-table') {
+    if (field.kind === 'record-table' && field.recordValueType === 'string') {
+      const lines = source.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+      if (lines.length < 2) throw new Error(`${field.label} needs a header and at least one row`)
+      const delimiter = lines[0].includes('\t') ? '\t' : ','
+      const headers = lines[0].split(delimiter).map((item) => item.trim())
+      if (headers.some((item) => !item) || new Set(headers).size !== headers.length) {
+        throw new Error('Predictor column names must be non-empty and unique')
+      }
+      next[field.key] = lines.slice(1).map((line, index) => {
+        const cells = line.split(delimiter).map((item) => item.trim())
+        if (cells.length !== headers.length || cells.some((item) => !item)) {
+          throw new Error(`Row ${index + 1} must provide every predictor value`)
+        }
+        return Object.fromEntries(headers.map((header, cell) => [header, cells[cell]]))
+      })
+      return next
+    }
     const { headers, rows } = parseRows(source)
     const factorNames = headers ?? rows[0].map((_, index) => `X${index + 1}`)
     if (new Set(factorNames).size !== factorNames.length) {
@@ -303,6 +382,14 @@ export function updateGuidedRequest(
     next[field.key] = rows.map((row) =>
       Object.fromEntries(factorNames.map((factor, index) => [factor, row[index]])),
     )
+    return next
+  }
+  if (field.kind === 'json') {
+    try {
+      next[field.key] = JSON.parse(source) as unknown
+    } catch {
+      throw new Error(`${field.label} must be valid JSON`)
+    }
     return next
   }
   next[field.key] = source
@@ -764,6 +851,118 @@ export function buildAnalysisCsv(
   return csvTable(['key', 'value'], Object.entries(result))
 }
 
+const LEGACY_INFERENCE_IDS = new Set([
+  'inference.one_sample_t', 'inference.paired_t', 'inference.welch_t',
+])
+
+function expandedInferenceVisualization(
+  toolId: string,
+  request: JsonObject,
+  result: JsonObject,
+): VisualizationModel {
+  const significant = result.significant === true
+  const pValue = finiteNumber(result.corrected_p_value) ?? finiteNumber(result.p_value)
+  const statistic = finiteNumber(result.observed_statistic) ?? finiteNumber(result.statistic)
+  const effect = finiteNumber(result.eta_squared)
+    ?? finiteNumber(result.partial_eta_squared)
+    ?? finiteNumber(result.epsilon_squared)
+    ?? finiteNumber(result.cliffs_delta)
+    ?? finiteNumber(result.rank_biserial_correlation)
+    ?? finiteNumber(result.point_estimate)
+  const panels: VisualizationPanel[] = []
+  const values = numberArray(request.values)
+  const labels = Array.isArray(request.groups) ? request.groups.map(String) : []
+  if (values.length > 0 && labels.length === values.length) {
+    const levels = [...new Set(labels)]
+    panels.push({
+      kind: 'distribution',
+      title: 'Observed measurements by declared group',
+      purpose: 'Shows every submitted row in its immutable group assignment so overlap, spread, and isolated observations remain visible.',
+      xLabel: 'Observed measurement',
+      groups: levels.map((level) => ({
+        label: level,
+        values: values.filter((_, index) => labels[index] === level),
+      })),
+    })
+  } else {
+    const sample1 = numberArray(request.sample1).length > 0 ? numberArray(request.sample1) : numberArray(request.group1)
+    const sample2 = numberArray(request.sample2).length > 0 ? numberArray(request.sample2) : numberArray(request.group2)
+    if (sample1.length > 0) panels.push({
+      kind: 'distribution', title: 'Submitted sample distributions',
+      purpose: 'Shows the observations used by the rank or resampling method; no synthetic density or omitted rows are introduced.',
+      xLabel: 'Observed measurement',
+      groups: [{ label: 'Sample 1', values: sample1 }, ...(sample2.length ? [{ label: 'Sample 2', values: sample2 }] : [])],
+    })
+  }
+  const originalP = numberArray(result.original_p_values)
+  const adjustedP = numberArray(result.adjusted_p_values)
+  if (originalP.length && originalP.length === adjustedP.length) panels.push({
+    kind: 'comparison', title: 'Original and adjusted p-values',
+    purpose: 'Displays the family-wise or false-discovery adjustment returned by the kernel; values are not recomputed in the browser.',
+    yLabel: 'p-value',
+    bars: adjustedP.map((value, index) => ({ label: String((result.labels as unknown[] | undefined)?.[index] ?? index + 1), value })),
+  })
+  return {
+    family: 'statistical inference',
+    title: significant ? 'Statistical evidence detected' : 'Analysis completed',
+    subtitle: `${String(result.method ?? toolId)} · ${String(result.n_analyzed ?? result.family_size ?? 'bounded')} observations/comparisons`,
+    metrics: [
+      ...(pValue !== null ? [metric('p-value', pValue)] : []),
+      ...(statistic !== null ? [metric('Statistic', statistic)] : []),
+      ...(effect !== null ? [metric('Effect / estimate', effect)] : []),
+      ...(finiteNumber(result.resample_count) !== null ? [metric('Resamples', result.resample_count)] : []),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function expandedModelVisualization(request: JsonObject, result: JsonObject): VisualizationModel {
+  const fitted = numberArray(result.fitted)
+  const residuals = numberArray(result.residuals).length
+    ? numberArray(result.residuals)
+    : numberArray(result.conditional_residuals)
+  const response = numberArray(request.response)
+  const coefficientRows = Array.isArray(result.coefficients)
+    ? result.coefficients.map(objectValue)
+    : Array.isArray(result.fixed_effects) ? result.fixed_effects.map(objectValue) : []
+  const panels: VisualizationPanel[] = []
+  if (coefficientRows.length) panels.push({
+    kind: 'coefficient-bars', title: 'Model coefficient estimates',
+    purpose: 'Shows signed estimates returned by the governed model fit; significance styling uses only reported p-values.',
+    bars: coefficientRows.map((row, index) => ({
+      label: String(row.term ?? row.name ?? `term ${index + 1}`),
+      value: row.estimate ?? row.coefficient,
+      significant: finiteNumber(row.p_value) !== null && (row.p_value as number) < Number(result.alpha ?? 0.05),
+    })),
+  })
+  if (response.length && fitted.length === response.length) panels.push({
+    kind: 'observed-fitted', title: 'Observed versus fitted',
+    purpose: 'Compares every observed response with its fitted value; the identity line marks exact agreement.',
+    xLabel: 'Observed', yLabel: 'Fitted',
+    points: response.map((observed, index) => ({ observed, fitted: fitted[index] })),
+  })
+  if (residuals.length) panels.push({
+    kind: 'residuals', title: 'Residual sequence',
+    purpose: 'Preserves row-order residual structure so drift, clusters, and isolated lack of fit are visible.',
+    xLabel: 'Observation', yLabel: 'Residual',
+    points: residuals.map((value, index) => ({ x: index + 1, y: value })),
+    referenceLines: [{ axis: 'y', value: 0, label: 'Zero residual' }],
+  })
+  return {
+    family: 'regression', title: 'Governed model fit',
+    subtitle: `${String(result.method ?? 'model')} · ${String(result.n_analyzed ?? result.n ?? 'bounded')} observations`,
+    metrics: [
+      ...(finiteNumber(result.r_squared) !== null ? [metric('R²', result.r_squared)] : []),
+      ...(finiteNumber(result.adjusted_r_squared) !== null ? [metric('Adjusted R²', result.adjusted_r_squared)] : []),
+      ...(finiteNumber(result.marginal_r_squared) !== null ? [metric('Marginal R²', result.marginal_r_squared)] : []),
+      ...(finiteNumber(result.conditional_r_squared) !== null ? [metric('Conditional R²', result.conditional_r_squared)] : []),
+      ...(finiteNumber(result.rmse) !== null ? [metric('RMSE', result.rmse)] : []),
+      ...(typeof result.converged === 'boolean' ? [metric('Converged', result.converged ? 'Yes' : 'No', result.converged ? 'positive' : 'warning')] : []),
+    ], panels, notes: warningsFrom(result),
+  }
+}
+
 export function buildVisualization(
   toolId: string,
   request: JsonObject,
@@ -771,7 +970,13 @@ export function buildVisualization(
 ): VisualizationModel {
   const response = objectValue(executionResponse)
   const result = objectValue(response.result)
+  if (toolId.startsWith('inference.') && !LEGACY_INFERENCE_IDS.has(toolId)) {
+    return expandedInferenceVisualization(toolId, request, result)
+  }
   if (toolId.startsWith('inference.')) return inferenceVisualization(toolId, request, result)
+  if (toolId === 'models.multiple_ols' || toolId === 'models.linear_mixed_effects' || toolId === 'models.robust_linear') {
+    return expandedModelVisualization(request, result)
+  }
   if (toolId === 'models.simple_ols') return regressionVisualization(request, result)
   if (toolId === 'quality.individuals_limits') return controlVisualization(request, result)
   if (toolId.endsWith('_capability')) return capabilityVisualization(request, result)

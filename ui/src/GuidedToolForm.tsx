@@ -52,19 +52,19 @@ function FieldEditor({
         <strong>{field.label}</strong>
         {field.required ? <i>Required</i> : <i>Optional</i>}
       </span>
-      {field.kind === 'select' ? (
+      {field.kind === 'select' || field.kind === 'boolean' ? (
         <select id={inputId} value={draft} onChange={(event) => onChange(event.target.value)}>
-          {field.options.map((option) => (
+          {(field.kind === 'boolean' ? ['false', 'true'] : field.options).map((option) => (
             <option key={option} value={option}>{option.replaceAll('_', ' ')}</option>
           ))}
         </select>
-      ) : field.kind === 'numeric-series' || field.kind === 'design-table' ? (
+      ) : ['numeric-series', 'string-series', 'design-table', 'record-table', 'json'].includes(field.kind) ? (
         <textarea
           id={inputId}
           className="guided-series"
           spellCheck={false}
           value={draft}
-          rows={field.kind === 'design-table' ? 8 : 6}
+          rows={field.kind === 'design-table' || field.kind === 'record-table' || field.kind === 'json' ? 8 : 6}
           onChange={(event) => onChange(event.target.value)}
           aria-invalid={Boolean(error)}
         />

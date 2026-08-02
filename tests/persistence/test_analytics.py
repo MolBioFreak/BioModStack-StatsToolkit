@@ -108,6 +108,81 @@ def test_ordered_inputs_and_outputs_are_materialized_with_registry_rows(
     }
 
 
+def test_nullable_mixed_output_fingerprint_is_stable_after_commit(
+    tmp_path: Path,
+) -> None:
+    store = analytics_class()(tmp_path / "analytics.duckdb")
+    # Prime the connection with another nullable statistical output. The old raw
+    # Arrow IPC hash could then change solely because validity-buffer padding was
+    # re-emitted differently after the next relation committed.
+    store.materialize_run_output(
+        run_id="run_prior",
+        name="pairwise",
+        output_type="table",
+        frame=pd.DataFrame.from_records(
+            [
+                {"ordinal": 0, "estimate": 1.0, "reject": True},
+                {"ordinal": 1, "estimate": None, "reject": None},
+            ]
+        ),
+    )
+    frame = pd.DataFrame.from_records(
+        [
+            {
+                "ordinal": 0,
+                "term": "factor_a",
+                "degrees_of_freedom": 1.0,
+                "sum_of_squares": 6.7,
+                "mean_square": 6.7,
+                "f_statistic": 5.05,
+                "p_value": 0.044,
+                "partial_eta_squared": 0.297,
+                "reject": True,
+            },
+            {
+                "ordinal": 1,
+                "term": "factor_b",
+                "degrees_of_freedom": 2.0,
+                "sum_of_squares": 25.23,
+                "mean_square": 12.615,
+                "f_statistic": 9.53,
+                "p_value": 0.0033,
+                "partial_eta_squared": 0.614,
+                "reject": True,
+            },
+            {
+                "ordinal": 2,
+                "term": "factor_a:factor_b",
+                "degrees_of_freedom": 2.0,
+                "sum_of_squares": 0.0,
+                "mean_square": 0.0,
+                "f_statistic": 0.0,
+                "p_value": 1.0,
+                "partial_eta_squared": 0.0,
+                "reject": False,
+            },
+            {
+                "ordinal": 3,
+                "term": "residual",
+                "degrees_of_freedom": 12.0,
+                "sum_of_squares": 15.89,
+                "mean_square": 1.324,
+                "f_statistic": None,
+                "p_value": None,
+                "partial_eta_squared": None,
+                "reject": None,
+            },
+        ]
+    )
+    relation = store.materialize_run_output(
+        run_id="run_factorial", name="anova_table", output_type="table", frame=frame
+    )
+
+    receipts = [store.verify_relation(relation, expected_rows=4) for _ in range(5)]
+    assert all(receipt["ok"] is True for receipt in receipts)
+    assert len({receipt["content_fingerprint"] for receipt in receipts}) == 1
+
+
 def test_query_surface_rejects_unknown_identifiers_and_has_no_sql_argument(
     tmp_path: Path,
 ) -> None:

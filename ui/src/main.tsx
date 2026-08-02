@@ -78,10 +78,58 @@ const TOOL_PRESENTATION: Record<string, { label: string; family: string; short: 
     family: 'Statistical inference',
     short: 'Compare two independent groups without assuming equal variance.',
   },
+  'inference.one_way_anova': {
+    label: 'One-way ANOVA', family: 'Statistical inference',
+    short: 'Compare three or more groups with Welch or classical ANOVA and declared post-hoc tests.',
+  },
+  'inference.factorial_anova': {
+    label: 'Two-factor ANOVA', family: 'Statistical inference',
+    short: 'Estimate two fixed effects and their bounded interaction.',
+  },
+  'inference.repeated_measures_anova': {
+    label: 'Repeated-measures ANOVA', family: 'Statistical inference',
+    short: 'Analyze one balanced within-subject factor with sphericity diagnostics.',
+  },
+  'inference.adjust_p_values': {
+    label: 'Multiple-testing adjustment', family: 'Statistical inference',
+    short: 'Apply Holm or Benjamini–Hochberg correction to declared comparisons.',
+  },
+  'inference.mann_whitney_u': {
+    label: 'Mann–Whitney comparison', family: 'Statistical inference',
+    short: 'Compare two independent samples by ranks.',
+  },
+  'inference.wilcoxon_signed_rank': {
+    label: 'Wilcoxon paired comparison', family: 'Statistical inference',
+    short: 'Compare paired measurements by signed ranks.',
+  },
+  'inference.kruskal_wallis': {
+    label: 'Kruskal–Wallis comparison', family: 'Statistical inference',
+    short: 'Compare several groups by ranks with optional Dunn–Holm follow-up.',
+  },
+  'inference.permutation_test': {
+    label: 'Permutation test', family: 'Statistical inference',
+    short: 'Run deterministic bounded randomization inference.',
+  },
+  'inference.bootstrap_interval': {
+    label: 'Bootstrap interval', family: 'Statistical inference',
+    short: 'Estimate a deterministic bounded confidence interval.',
+  },
   'models.simple_ols': {
     label: 'Linear regression',
     family: 'Regression',
     short: 'Fit and diagnose a simple X-to-Y linear model.',
+  },
+  'models.multiple_ols': {
+    label: 'Multiple regression', family: 'Regression',
+    short: 'Fit typed numeric and categorical predictors with bounded interactions and HC3 inference.',
+  },
+  'models.linear_mixed_effects': {
+    label: 'Mixed-effects regression', family: 'Regression',
+    short: 'Fit a Gaussian grouped model with random intercepts and bounded random slopes.',
+  },
+  'models.robust_linear': {
+    label: 'Robust regression', family: 'Regression',
+    short: 'Fit an M-estimator while preserving full residual and influence diagnostics.',
   },
   'quality.individuals_limits': {
     label: 'Individuals control chart',

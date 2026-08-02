@@ -367,7 +367,7 @@ def test_loopback_client_ignores_proxy_environment_and_rejects_redirects(
         sink.server_close()
 
 
-def test_static_tool_list_matches_compact_spec_and_nine_kernel_enum(
+def test_static_tool_list_matches_compact_spec_and_executable_registry(
     mcp: McpProcess,
 ) -> None:
     project = tomllib.loads(
@@ -420,7 +420,7 @@ def test_static_tool_list_matches_compact_spec_and_nine_kernel_enum(
         }
 
 
-def test_all_nine_run_branches_validate_and_cross_tool_inputs_fail_closed(
+def test_all_run_branches_validate_and_cross_tool_inputs_fail_closed(
     mcp: McpProcess,
 ) -> None:
     tool_ids = tuple(TOOL_HANDLERS)
@@ -449,6 +449,28 @@ def test_all_nine_run_branches_validate_and_cross_tool_inputs_fail_closed(
         )
         assert mismatch["error"]["code"] == -32602, tool_id
         assert mismatch["error"]["data"]["code"] == "validation_error"
+
+
+def test_mcp_executes_and_reruns_expanded_deterministic_bootstrap(
+    mcp: McpProcess,
+) -> None:
+    request = TOOL_CONTRACTS["inference.bootstrap_interval"]["example_request"]
+    completed = mcp.call(
+        "stats_run_tool",
+        {
+            "schema_version": "1.0",
+            "workspace_id": "ws_default",
+            "tool_id": "inference.bootstrap_interval",
+            "inputs": request,
+        },
+    )
+    assert completed["status"] == "completed"
+    assert completed["result"]["method"] == "scipy_bootstrap_interval"
+    assert completed["result"]["seed"] == request["seed"]
+    rerun = mcp.call("stats_rerun", {"run_id": completed["run_id"]})
+    assert rerun["status"] == "completed"
+    assert rerun["result"] == completed["result"]
+    assert rerun["rerun_of_run_id"] == completed["run_id"]
 
 
 def test_mcp_rejects_mixed_inline_and_dataset_authority_before_rest_admission(

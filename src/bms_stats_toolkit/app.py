@@ -11,8 +11,12 @@ from fastapi.responses import JSONResponse, Response
 from starlette.types import Message
 
 from bms_stats_toolkit.config import Settings, get_settings
-from bms_stats_toolkit.execution import TOOL_HANDLERS, tool_contract
-from bms_stats_toolkit.registry import CAPABILITY_REGISTRY, REGISTRY_VERSION
+from bms_stats_toolkit.execution import TOOL_CONTRACTS, TOOL_HANDLERS, tool_contract
+from bms_stats_toolkit.registry import (
+    CAPABILITY_REGISTRY,
+    EXPECTED_TOOL_IDS,
+    REGISTRY_VERSION,
+)
 from bms_stats_toolkit.routers.health import ReadinessCheck, build_health_router
 from bms_stats_toolkit.persistence.metadata import SCHEMA_VERSION
 from bms_stats_toolkit.services.container import ServiceContainer
@@ -80,6 +84,23 @@ def create_app(
     services: ServiceContainer | None = None,
 ) -> FastAPI:
     configured = settings or get_settings()
+    registered_tool_ids = frozenset(
+        str(item["id"]) for item in capability_registry if item.get("kind") == "tool"
+    )
+    registry_ready = (
+        registered_tool_ids
+        == EXPECTED_TOOL_IDS
+        == frozenset(TOOL_HANDLERS)
+        == frozenset(TOOL_CONTRACTS)
+    )
+    registry_detail = (
+        f"{len(registered_tool_ids)} allowlisted tools loaded"
+        if registry_ready
+        else (
+            f"registry mismatch: {len(registered_tool_ids)} registered, "
+            f"{len(TOOL_HANDLERS)} handlers, {len(TOOL_CONTRACTS)} contracts"
+        )
+    )
     service_error: str | None = None
     if services is None:
         try:
@@ -109,8 +130,8 @@ def create_app(
                 "startup reconciliation complete",
             ),
             "registry": lambda: (
-                len(TOOL_HANDLERS) == 9,
-                "nine allowlisted tools loaded",
+                registry_ready,
+                registry_detail,
             ),
         }
     elif services is None:

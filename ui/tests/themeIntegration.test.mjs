@@ -6,6 +6,7 @@ import test from 'node:test'
 const bridgeSource = readFileSync(resolve('src/themeBridge.ts'), 'utf8')
 const cssSource = readFileSync(resolve('src/index.css'), 'utf8')
 const mainSource = readFileSync(resolve('src/main.tsx'), 'utf8')
+const visualizationSource = readFileSync(resolve('src/ScientificVisualization.tsx'), 'utf8')
 
 test('embedded toolkit validates a parent-owned semantic theme payload', () => {
   assert.match(bridgeSource, /event\.source !== targetWindow\.parent/)
@@ -38,4 +39,10 @@ test('toolkit visual system is driven by BMS semantic variables', () => {
 test('validated tool count remains server-authoritative rather than hard-coded', () => {
   assert.match(mainSource, /state\?\.catalog\.tools\.length/)
   assert.doesNotMatch(mainSource, />\s*9 validated tools\s*</)
+})
+
+test('scientific renderers use semantic theme tokens instead of literal colors', () => {
+  assert.doesNotMatch(visualizationSource, /#[0-9a-f]{3,8}|rgba?\(|hsla?\(/i)
+  assert.match(visualizationSource, /var\(--accent-primary\)/)
+  assert.match(visualizationSource, /var\(--error\)/)
 })

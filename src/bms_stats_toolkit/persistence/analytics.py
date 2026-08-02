@@ -264,10 +264,24 @@ class AnalyticsStore:
         schema_fingerprint = hashlib.sha256(
             json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        table = self._live_relation_table(relation)
+        table = self._live_relation_table(relation).combine_chunks()
+        if any(column.null_count for column in table.columns):
+            # Arrow validity buffers may contain unspecified padding bits. DuckDB can
+            # emit different physical padding bytes for repeated reads of the same
+            # nullable logical table, so hashing raw IPC bytes produces false
+            # integrity failures. Rebuild nullable arrays from logical values to
+            # canonicalize those buffers. Keep the historical non-null algorithm so
+            # existing deployed receipts remain valid.
+            table = pa.Table.from_arrays(
+                [
+                    pa.array(column.to_pylist(), type=column.type)
+                    for column in table.columns
+                ],
+                schema=table.schema,
+            )
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, table.schema) as writer:
-            writer.write_table(table.combine_chunks())
+            writer.write_table(table)
         content_fingerprint = hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
         return {
             "row_count": table.num_rows,

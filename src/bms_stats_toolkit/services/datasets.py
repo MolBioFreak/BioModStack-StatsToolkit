@@ -29,6 +29,7 @@ from bms_stats_toolkit.services.coordination import MutationGate
 MAX_IMPORT_ROWS = 250_000
 MAX_IMPORT_COLUMNS = 1_024
 MAX_CELL_CHARACTERS = 1_000_000
+RECORD_VARIABLE_ROLES = frozenset({"numeric_predictors", "categorical_predictors"})
 
 
 class DatasetService:
@@ -655,18 +656,23 @@ class DatasetService:
                 raise ValueError("variable role names must be non-empty strings")
             if not isinstance(raw_ids, list) or not raw_ids:
                 raise ValueError("each variable binding must contain column IDs")
-            names = [self._column_name(version, str(item)) for item in raw_ids]
+            column_ids = [str(item) for item in raw_ids]
+            if any(not item for item in column_ids) or len(set(column_ids)) != len(
+                column_ids
+            ):
+                raise ValueError("column IDs in each variable binding must be unique")
+            names = [self._column_name(version, item) for item in column_ids]
             if "row_locator" in names:
                 raise ValueError("row locator cannot be used as an analysis variable")
-            if len(names) == 1:
+            if len(names) == 1 and role not in RECORD_VARIABLE_ROLES:
                 resolved[role] = [
                     self._json_row({"v": value})["v"]
                     for value in frame[names[0]].tolist()
                 ]
             else:
                 resolved[role] = [
-                    self._json_row(row)
-                    for row in frame[names].to_dict(orient="records")
+                    self._json_row(dict(zip(column_ids, row, strict=True)))
+                    for row in frame[names].itertuples(index=False, name=None)
                 ]
         return resolved
 

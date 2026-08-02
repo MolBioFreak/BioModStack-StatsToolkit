@@ -152,6 +152,62 @@ test('guided field edits produce the exact executable request object', () => {
   )
 })
 
+test('expanded methods have typed guided controls for booleans labels predictors and bounded JSON', () => {
+  const schema = {
+    required: ['response', 'group_ids'],
+    properties: {
+      response: { type: 'array', items: { type: 'number' } },
+      group_ids: { type: 'array', items: { type: 'string' } },
+      numeric_predictors: { type: 'array', items: { type: 'object', additionalProperties: { type: 'number' } } },
+      categorical_predictors: { type: 'array', items: { type: 'object', additionalProperties: { type: 'string' } } },
+      interactions: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
+      paired: { type: 'boolean' },
+    },
+  }
+  const request = {
+    response: [1, 2], group_ids: ['g1', 'g2'],
+    numeric_predictors: [{ dose: 1 }, { dose: 2 }],
+    categorical_predictors: [{ batch: 'A' }, { batch: 'B' }],
+    interactions: [['dose', 'batch']], paired: false,
+  }
+  const fields = buildGuidedFields('models.linear_mixed_effects', schema, request)
+  assert.deepEqual(Object.fromEntries(fields.map((field) => [field.key, field.kind])), {
+    response: 'numeric-series', group_ids: 'string-series', numeric_predictors: 'record-table',
+    categorical_predictors: 'record-table', interactions: 'json', paired: 'boolean',
+  })
+  const byKey = Object.fromEntries(fields.map((field) => [field.key, field]))
+  assert.deepEqual(updateGuidedRequest(request, byKey.group_ids, 'subject 1\nsubject 2'), {
+    ...request, group_ids: ['subject 1', 'subject 2'],
+  })
+  assert.deepEqual(
+    updateGuidedRequest(request, byKey.categorical_predictors, 'batch\ncontrol\ntreated').categorical_predictors,
+    [{ batch: 'control' }, { batch: 'treated' }],
+  )
+  assert.equal(updateGuidedRequest(request, byKey.paired, 'true').paired, true)
+  assert.deepEqual(updateGuidedRequest(request, byKey.interactions, '[["dose","batch"]]').interactions, [['dose', 'batch']])
+  assert.deepEqual(
+    initialRequestForTool('inference.one_way_anova', { values: [1, 2], groups: ['a', 'b'] }),
+    { values: [1, 2], groups: ['a', 'b'] },
+  )
+})
+
+test('expanded inference and model results use truthful non-t-test visualizations', () => {
+  const anova = buildVisualization(
+    'inference.one_way_anova',
+    { values: [1, 2, 4, 5], groups: ['a', 'a', 'b', 'b'] },
+    { result: { method: 'welch_anova', statistic: 8.2, p_value: 0.02, eta_squared: 0.4, significant: true, n_analyzed: 4, warnings: [] } },
+  )
+  assert.equal(anova.family, 'statistical inference')
+  assert.ok(anova.panels.some((panel) => panel.kind === 'distribution'))
+  const model = buildVisualization(
+    'models.multiple_ols', { response: [2, 4, 6] },
+    { result: { method: 'multiple_ols', r_squared: 0.99, fitted: [2.1, 3.9, 6], residuals: [-0.1, 0.1, 0], coefficients: [{ term: 'dose', estimate: 2, p_value: 0.01 }], alpha: 0.05, n_analyzed: 3, warnings: [] } },
+  )
+  assert.ok(model.panels.some((panel) => panel.kind === 'coefficient-bars'))
+  assert.ok(model.panels.some((panel) => panel.kind === 'observed-fitted'))
+  assert.ok(model.panels.some((panel) => panel.kind === 'residuals'))
+})
+
 test('builds inference visualizations with sample distributions and decision metrics', () => {
   const model = buildVisualization(
     'inference.welch_t',

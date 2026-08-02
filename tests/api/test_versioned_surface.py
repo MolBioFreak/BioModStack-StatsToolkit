@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
+from bms_stats_toolkit.registry import CAPABILITY_REGISTRY, REGISTRY_VERSION
 
 
 _TEST_ROOT = TemporaryDirectory(prefix="bms-stats-versioned-api-")
@@ -189,7 +190,7 @@ def test_capabilities_are_derived_from_the_explicit_registry() -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["api_version"] == "v1"
-    assert body["registry_version"] == "1.0.0"
+    assert body["registry_version"] == REGISTRY_VERSION
     assert body["capabilities"] == list(registry)
     assert body["persistence"]["required"] is True
     assert body["execution"] == {
@@ -221,7 +222,7 @@ def test_tools_are_deterministically_filtered_from_the_explicit_registry() -> No
 
     expected = {
         "api_version": "v1",
-        "registry_version": "1.0.0",
+        "registry_version": REGISTRY_VERSION,
         "tools": [registry[1]],
     }
     assert first.status_code == 200
@@ -234,17 +235,9 @@ def test_default_tool_catalog_advertises_only_retained_python_callables() -> Non
 
     assert response.status_code == 200
     tools = response.json()["tools"]
-    assert [tool["id"] for tool in tools] == [
-        "doe.fit_quadratic_response_surface",
-        "doe.generate_design",
-        "inference.one_sample_t",
-        "inference.paired_t",
-        "inference.welch_t",
-        "models.simple_ols",
-        "quality.individuals_capability",
-        "quality.individuals_limits",
-        "quality.process_capability",
-    ]
+    assert [tool["id"] for tool in tools] == sorted(
+        item["id"] for item in CAPABILITY_REGISTRY if item["kind"] == "tool"
+    )
     assert next(
         tool for tool in tools if tool["id"] == "quality.individuals_capability"
     ) == {

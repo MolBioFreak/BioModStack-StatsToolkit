@@ -51,9 +51,27 @@ _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
         "statsmodels.api.OLS.fit",
     ),
     "doe.generate_design": ("pydoe3", "pyDOE3 allowlisted design generator"),
+    "inference.adjust_p_values": ("numpy", "bounded Holm/BH adjustment equations"),
+    "inference.bootstrap_interval": ("numpy", "bounded deterministic bootstrap engine"),
+    "inference.factorial_anova": ("statsmodels", "bounded OLS ANOVA decomposition"),
+    "inference.kruskal_wallis": ("scipy", "scipy.stats.kruskal and Dunn-Holm"),
+    "inference.mann_whitney_u": ("scipy", "scipy.stats.mannwhitneyu"),
     "inference.one_sample_t": ("scipy", "scipy.stats.ttest_1samp"),
+    "inference.one_way_anova": ("scipy", "classical/Welch ANOVA and declared post-hoc"),
     "inference.paired_t": ("scipy", "scipy.stats.ttest_rel"),
+    "inference.permutation_test": ("numpy", "bounded deterministic permutation engine"),
+    "inference.repeated_measures_anova": (
+        "statsmodels",
+        "balanced repeated-measures decomposition",
+    ),
     "inference.welch_t": ("scipy", "scipy.stats.ttest_ind(equal_var=False)"),
+    "inference.wilcoxon_signed_rank": ("scipy", "scipy.stats.wilcoxon"),
+    "models.linear_mixed_effects": (
+        "statsmodels",
+        "statsmodels.regression.MixedLM.fit",
+    ),
+    "models.multiple_ols": ("statsmodels", "statsmodels.api.OLS.fit"),
+    "models.robust_linear": ("statsmodels", "statsmodels.api.RLM.fit"),
     "models.simple_ols": ("statsmodels", "statsmodels.api.OLS.fit"),
     "quality.individuals_capability": (
         "numpy",
@@ -121,20 +139,32 @@ def _public_validation_detail(exc: BaseException) -> str:
 
 
 _FIXED_CHOICES: dict[str, dict[str, Any]] = {
+    "inference.adjust_p_values": {"missing_policy": "error"},
+    "inference.bootstrap_interval": {"missing_policy": "error"},
+    "inference.factorial_anova": {"missing_policy": "error"},
+    "inference.kruskal_wallis": {"missing_policy": "error"},
+    "inference.mann_whitney_u": {"missing_policy": "error"},
     "inference.one_sample_t": {
         "alternative": "two-sided",
         "missing_policy": "error",
     },
+    "inference.one_way_anova": {"missing_policy": "error"},
     "inference.paired_t": {
         "alternative": "two-sided",
         "pairing": "ordinal",
         "missing_policy": "error",
     },
+    "inference.permutation_test": {"missing_policy": "error"},
+    "inference.repeated_measures_anova": {"missing_policy": "error"},
     "inference.welch_t": {
         "alternative": "two-sided",
         "equal_var": False,
         "missing_policy": "error",
     },
+    "inference.wilcoxon_signed_rank": {"missing_policy": "error"},
+    "models.linear_mixed_effects": {"missing_policy": "error"},
+    "models.multiple_ols": {"missing_policy": "error"},
+    "models.robust_linear": {"missing_policy": "error"},
     "models.simple_ols": {"intercept": True, "missing_policy": "error"},
     "quality.individuals_capability": {
         "subgroup_size": 1,
@@ -220,6 +250,7 @@ class RunService:
             if (
                 name not in effective
                 and parameter.default is not inspect.Parameter.empty
+                and parameter.default is not None
             ):
                 effective[name] = parameter.default
         origins = set(dataset_bound or ())
@@ -910,7 +941,16 @@ class RunService:
             frame.insert(0, "ordinal", range(len(frame)))
             return frame
         if value and isinstance(value[0], Mapping):
-            frame = pd.DataFrame.from_records(value)
+            records = [
+                {
+                    key: canonical_json(item)
+                    if isinstance(item, (Mapping, list, tuple))
+                    else _json_safe_value(item)
+                    for key, item in record.items()
+                }
+                for record in value
+            ]
+            frame = pd.DataFrame.from_records(records)
             frame.insert(0, "ordinal", range(len(frame)))
             return frame
         if value and isinstance(value[0], (list, tuple)):

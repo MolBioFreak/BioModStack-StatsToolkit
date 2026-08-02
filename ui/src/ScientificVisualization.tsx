@@ -3,7 +3,7 @@ import type { VisualizationMetric, VisualizationModel, VisualizationPanel } from
 type Point = { x: number; y: number; flagged?: boolean; run?: number; index?: number }
 type ReferenceLine = { axis?: string; value: number; label: string }
 
-const COLORS = ['#65e2b4', '#75a7ff', '#f6c85f', '#ed7d9a', '#b58cff', '#7bdff2']
+const COLORS = ['var(--accent-primary)', 'var(--link)', 'var(--warning)', 'var(--error)', 'var(--accent-secondary)', 'var(--success)']
 const WIDTH = 720
 const HEIGHT = 320
 const MARGIN = { left: 54, right: 22, top: 24, bottom: 42 }
@@ -143,7 +143,7 @@ function XYChart({
               {item.points.map((point, pointIndex) => (
                 <circle
                   className={point.flagged ? 'chart-point flagged' : 'chart-point'}
-                  style={{ fill: point.flagged ? '#ff7f70' : color }}
+                  style={{ fill: point.flagged ? 'var(--error)' : color }}
                   key={`${point.x}-${point.y}-${pointIndex}`}
                   cx={x(point.x)} cy={y(point.y)} r={point.flagged ? 6 : 4.5}
                 ><title>{`${item.label}: (${labelNumber(point.x)}, ${labelNumber(point.y)})${point.flagged ? ' — flagged' : ''}`}</title></circle>
@@ -253,7 +253,7 @@ function MatrixPanel({ panel }: { panel: VisualizationPanel }) {
   const domain = extent(all, 0)
   return <div className="matrix-wrap"><table className="design-table"><thead><tr><th>Run</th>{factorNames.map((name) => <th key={name}>{name}</th>)}</tr></thead><tbody>{matrix.map((row, rowIndex) => <tr key={rowIndex}><th>{rowIndex + 1}</th>{row.map((value, columnIndex) => {
     const normalized = value === null ? 0.5 : (value - domain[0]) / (domain[1] - domain[0])
-    return <td key={columnIndex} style={{ background: `color-mix(in srgb, #65e2b4 ${15 + normalized * 55}%, #10231d)` }}>{value === null ? '—' : labelNumber(value)}</td>
+    return <td key={columnIndex} style={{ background: `color-mix(in srgb, var(--accent-primary) ${15 + normalized * 55}%, var(--bg-secondary))` }}>{value === null ? '—' : labelNumber(value)}</td>
   })}</tr>)}</tbody></table></div>
 }
 
@@ -290,8 +290,7 @@ function SurfacePanel({ panel }: { panel: VisualizationPanel }) {
       const cellX = numeric(cell.x); const cellY = numeric(cell.y); const value = numeric(cell.value)
       if (cellX === null || cellY === null || value === null) return null
       const ratio = (value - valueDomain[0]) / (valueDomain[1] - valueDomain[0])
-      const hue = 210 - ratio * 150
-      return <rect key={index} x={x(cellX) - cellWidth / 2} y={y(cellY) - cellHeight / 2} width={cellWidth} height={cellHeight} style={{ fill: `hsl(${hue} 70% ${28 + ratio * 25}%)` }}><title>{`${labelNumber(cellX)}, ${labelNumber(cellY)} → ${labelNumber(value)}`}</title></rect>
+      return <rect key={index} x={x(cellX) - cellWidth / 2} y={y(cellY) - cellHeight / 2} width={cellWidth} height={cellHeight} style={{ fill: `color-mix(in srgb, var(--link) ${Math.round(ratio * 100)}%, var(--accent-primary))` }}><title>{`${labelNumber(cellX)}, ${labelNumber(cellY)} → ${labelNumber(value)}`}</title></rect>
     })}
     {observed.map((point, index) => {
       const pointX = numeric(point.x); const pointY = numeric(point.y)
