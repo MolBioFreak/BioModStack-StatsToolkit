@@ -11,6 +11,7 @@ from .mixed_linear import (
     linear_mixed_effects,
 )
 from .multiple_linear import MultipleOLSResult, multiple_ols
+from .robust_linear import RobustCoefficient, RobustLinearResult, robust_linear
 
 __all__ = [
     "CategoricalEncoding",
@@ -19,9 +20,12 @@ __all__ = [
     "LinearMixedEffectsResult",
     "MixedModelFitError",
     "MultipleOLSResult",
+    "RobustCoefficient",
+    "RobustLinearResult",
     "SimpleOLSResult",
     "build_design_matrix",
     "linear_mixed_effects",
     "multiple_ols",
+    "robust_linear",
     "simple_ols",
 ]
