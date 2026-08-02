@@ -1,4 +1,5 @@
 export const BMS_THEME_MESSAGE_TYPE = 'bms-theme-v1' as const
+export const BMS_THEME_READY_MESSAGE_TYPE = 'bms-theme-ready-v1' as const
 
 export const BMS_THEME_TOKEN_NAMES = [
   '--bg-primary',
@@ -84,5 +85,8 @@ export function installBmsThemeBridge(targetWindow: Window = window): () => void
     if (payload) applyBmsThemePayload(targetWindow.document.documentElement, payload)
   }
   targetWindow.addEventListener('message', listener)
+  if (parentOrigin) {
+    targetWindow.parent.postMessage({ type: BMS_THEME_READY_MESSAGE_TYPE }, parentOrigin)
+  }
   return () => targetWindow.removeEventListener('message', listener)
 }
