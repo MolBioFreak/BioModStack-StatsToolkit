@@ -33,7 +33,7 @@ export type BmsThemePayload = {
   tokens: Record<BmsThemeTokenName, string>
 }
 
-const THEME_ID = /^[a-z][a-z0-9_]{0,31}$/
+const THEME_ID = /^[a-z][a-z0-9_-]{0,31}$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
