@@ -7,10 +7,29 @@ from dataclasses import asdict, is_dataclass
 import math
 from typing import Any, Final
 
+from bms_stats_toolkit.expanded_contracts import EXPANDED_TOOL_CONTRACTS
 from bms_stats_toolkit.tools.doe.designs import generate_design
 from bms_stats_toolkit.tools.doe.response_surface import fit_quadratic_response_surface
+from bms_stats_toolkit.tools.inference.anova import (
+    factorial_anova,
+    one_way_anova,
+    repeated_measures_anova,
+)
+from bms_stats_toolkit.tools.inference.multiplicity import adjust_p_values
+from bms_stats_toolkit.tools.inference.nonparametric import (
+    kruskal_wallis,
+    mann_whitney_u,
+    wilcoxon_signed_rank,
+)
+from bms_stats_toolkit.tools.inference.resampling import (
+    bootstrap_interval,
+    permutation_test,
+)
 from bms_stats_toolkit.tools.inference.t_tests import one_sample_t, paired_t, welch_t
 from bms_stats_toolkit.tools.models.linear import simple_ols
+from bms_stats_toolkit.tools.models.mixed_linear import linear_mixed_effects
+from bms_stats_toolkit.tools.models.multiple_linear import multiple_ols
+from bms_stats_toolkit.tools.models.robust_linear import robust_linear
 from bms_stats_toolkit.tools.quality.capability import (
     individuals_capability,
     process_capability,
@@ -50,9 +69,21 @@ def _object_schema(
 TOOL_HANDLERS: Final[Mapping[str, Callable[..., Any]]] = {
     "doe.fit_quadratic_response_surface": fit_quadratic_response_surface,
     "doe.generate_design": generate_design,
+    "inference.adjust_p_values": adjust_p_values,
+    "inference.bootstrap_interval": bootstrap_interval,
+    "inference.factorial_anova": factorial_anova,
+    "inference.kruskal_wallis": kruskal_wallis,
+    "inference.mann_whitney_u": mann_whitney_u,
     "inference.one_sample_t": one_sample_t,
+    "inference.one_way_anova": one_way_anova,
     "inference.paired_t": paired_t,
+    "inference.permutation_test": permutation_test,
+    "inference.repeated_measures_anova": repeated_measures_anova,
     "inference.welch_t": welch_t,
+    "inference.wilcoxon_signed_rank": wilcoxon_signed_rank,
+    "models.linear_mixed_effects": linear_mixed_effects,
+    "models.multiple_ols": multiple_ols,
+    "models.robust_linear": robust_linear,
     "models.simple_ols": simple_ols,
     "quality.individuals_capability": individuals_capability,
     "quality.individuals_limits": individuals_limits,
@@ -228,6 +259,7 @@ TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
             "subgroup_size": 2,
         },
     },
+    **EXPANDED_TOOL_CONTRACTS,
 }
 
 
@@ -289,8 +321,17 @@ def _validate_json_value(schema: Mapping[str, Any], value: Any, *, path: str) ->
     elif expected_type == "integer":
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(f"{path} must be an integer")
-    elif expected_type == "string" and not isinstance(value, str):
-        raise ValueError(f"{path} must be a string")
+    elif expected_type == "string":
+        if not isinstance(value, str):
+            raise ValueError(f"{path} must be a string")
+        minimum_length = schema.get("minLength")
+        maximum_length = schema.get("maxLength")
+        if minimum_length is not None and len(value) < minimum_length:
+            raise ValueError(f"{path} is too short")
+        if maximum_length is not None and len(value) > maximum_length:
+            raise ValueError(f"{path} is too long")
+    elif expected_type == "boolean" and not isinstance(value, bool):
+        raise ValueError(f"{path} must be a boolean")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"{path} must be one of {schema['enum']}")
     minimum = schema.get("minimum")
@@ -320,9 +361,14 @@ def _validate_finite_output(value: Any, *, path: str) -> None:
             _validate_finite_output(item, path=f"{path}[{index}]")
 
 
-def execute_tool(tool_id: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
+def validate_tool_request(tool_id: str, inputs: Mapping[str, Any]) -> None:
+    """Validate one allowlisted request without executing its numerical kernel."""
     contract = TOOL_CONTRACTS[tool_id]
     _validate_json_value(contract["request_schema"], inputs, path="input")
+
+
+def execute_tool(tool_id: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    validate_tool_request(tool_id, inputs)
     handler = TOOL_HANDLERS[tool_id]
     result = handler(**dict(inputs))
     if not is_dataclass(result) or isinstance(result, type):

@@ -1,7 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "lib": ["ES2022"],
+    "lib": ["DOM", "DOM.Iterable", "ES2022"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "outDir": "./node_modules/.tmp/status-tests",
@@ -9,5 +9,14 @@
     "noEmit": false,
     "types": []
   },
-  "include": ["src/platformState.ts"]
+  "include": [
+    "src/platformState.ts",
+    "src/toolExecution.ts",
+    "src/analysisWorkbench.ts",
+    "src/createRunRequest.type-test.ts",
+    "src/durableApi.ts",
+    "src/durableWorkbench.ts",
+    "src/themeBridge.ts",
+    "src/RunProvenanceReceipt.tsx"
+  ]
 }

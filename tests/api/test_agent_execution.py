@@ -1,22 +1,26 @@
 from __future__ import annotations
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from fastapi.testclient import TestClient
 import pytest
 
-from bms_stats_toolkit.app import app
+from bms_stats_toolkit.app import create_app
+from bms_stats_toolkit.config import Settings
+from bms_stats_toolkit.registry import CAPABILITY_REGISTRY
 
 
+_TEST_ROOT = TemporaryDirectory(prefix="bms-stats-agent-api-")
+_test_path = Path(_TEST_ROOT.name)
+app = create_app(
+    settings=Settings.from_root(
+        _test_path / "state", backup_root=_test_path / "backups"
+    )
+)
 client = TestClient(app)
-EXPECTED_TOOL_IDS = (
-    "doe.fit_quadratic_response_surface",
-    "doe.generate_design",
-    "inference.one_sample_t",
-    "inference.paired_t",
-    "inference.welch_t",
-    "models.simple_ols",
-    "quality.individuals_capability",
-    "quality.individuals_limits",
-    "quality.process_capability",
+EXPECTED_TOOL_IDS = tuple(
+    sorted(item["id"] for item in CAPABILITY_REGISTRY if item["kind"] == "tool")
 )
 
 

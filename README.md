@@ -40,6 +40,45 @@ curl -sS \
 
 The default deployment declares no external runtime dependencies. Readiness therefore returns an empty `dependencies` list. A deployment that supplies checks reports each check's actual result and returns HTTP 503 whenever one is not ready.
 
+### Stdio MCP
+
+Start the canonical API owner on its fixed loopback origin before launching MCP:
+
+```bash
+BMS_STATS_STATE_ROOT=/var/lib/bms-stats-toolkit \
+BMS_STATS_BACKUP_ROOT=/var/backups/bms-stats-toolkit \
+.venv/bin/uvicorn --app-dir src bms_stats_toolkit.app:app \
+  --host 127.0.0.1 --port 18181
+```
+
+Then launch the bounded stdio adapter against that exact origin:
+
+```bash
+BMS_STATS_API_BASE_URL=http://127.0.0.1:18181 \
+PYTHONPATH=src python -m bms_stats_toolkit.mcp
+```
+
+Installed packages also provide `bms-stats-mcp`. The adapter is a bounded client of the canonical API: it forwards only fixed `/api/v1/` operations and does not open the durable stores itself. It communicates only through newline-delimited UTF-8 JSON-RPC on stdin/stdout, starts no listener, and requires no additional Compose port. The configured API origin must be plain HTTP on literal loopback (`127.0.0.1` or `::1`); callers cannot supply an origin or arbitrary route. The client disables environment proxies and rejects redirects so the effective destination remains the configured loopback owner.
+
+### Portable workspaces
+
+Export creates a deterministic immutable bundle artifact and returns its durable receipt. Download the receipt's `artifact_id` through `GET /api/v1/artifacts/{artifact_id}`. The equivalent MCP operation is `stats_export_workspace`.
+
+```bash
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' \
+  http://127.0.0.1:18181/api/v1/workspaces/ws_default/export
+```
+
+Import accepts bundle bytes only—never a caller-controlled host path—and requires an idempotency key. The service validates archive structure, member bounds, canonical manifest, hashes, immutable artifacts, relation receipts, and collisions before publication. Reusing a key is safe only for the exact same verified bundle.
+
+```bash
+curl -sS -X POST \
+  -H 'Content-Type: application/vnd.bms-stats-workspace' \
+  -H 'Idempotency-Key: operator-selected-stable-key' \
+  --data-binary @workspace.bmsstats \
+  http://127.0.0.1:18181/api/v1/workspaces/import
+```
+
 ## Local development
 
 ### API
@@ -60,7 +99,11 @@ npm ci
 npm run dev
 ```
 
-The browser uses relative, same-origin URLs. The Vite development server and production web container proxy `/health/*` and `/api/*` to the API; no cross-origin browser API override is supported.
+The browser workbench discovers the executable tool catalog, per-tool request schemas, examples, and execution URLs at runtime. Each of the nine tools opens as a guided workflow with labeled numeric controls and paste-ready measurement fields. CSV/TSV import is available for inference, regression, quality, and response-surface data; the imported values are converted into the same validated JSON request used by programmatic clients.
+
+Completed analyses render tool-specific scientific views rather than a generic response card: sample distributions and paired changes, regression fit and residual diagnostics, individuals/control and capability views, DOE run matrices and factor space, and two-factor response-surface maps with fit, residual, and coefficient diagnostics. Users can download the plotted analysis table as CSV plus the exact request and result as JSON. Advanced JSON and the exact request schema remain available as explicit disclosure panels. Validation and scientific errors are displayed from the API's structured `detail`; the browser invokes the registered API kernels and does not implement a second set of statistical algorithms.
+
+The browser uses document-relative, same-origin URLs so the same bundle works at `/stats/` locally and through a namespaced Tailnet mount. The Vite development server and production web container expose exact health aliases plus the complete bounded, non-administrative `/api/v1/` namespace needed by durable workspaces, datasets, runs, artifacts, portable bundles, and tools. Nginx returns `404` for `/api/v1/admin` and its children across the direct and both namespaced web paths; backup and reconciliation administration remains loopback-only. The web container does not support a cross-origin browser API override, an arbitrary `/api/` proxy, or a caller-selected upstream.
 
 ## Validation
 
@@ -77,10 +120,20 @@ docker compose -f compose.stats-toolkit.yml config --quiet
 ## Containers
 
 ```bash
-docker compose -f compose.stats-toolkit.yml up --build
+scripts/deploy-stats-toolkit.sh --execute
 ```
 
-The web surface is available at `http://127.0.0.1:18180/stats/`; the API listens on `http://127.0.0.1:18181`.
+The tool refuses dirty source, embeds the exact commit in immutable image
+metadata, starts the exact inspected lowercase `sha256:` image ID without a
+second build, and compares the running container and API-reported deployment
+identity. The API receives no container-engine control endpoint.
+
+The full validated identity and replacement/recovery procedure is documented
+in `docs/operators/stats-toolkit-durable-compose.md`.
+
+The web surface is available at `http://127.0.0.1:18180/stats/`; the API listens on `http://127.0.0.1:18181`. Port `18182` remains closed. For the private origin-only Tailnet mount, Tailscale strips its configured prefix before proxying; exact origin `/` therefore serves `/stats/index.html` directly without redirecting outside that mount, while all non-root static and privileged API boundaries remain explicit. The API keeps its root filesystem read-only and runs as `10001:10001`; a bounded one-shot initializer owns the separate active-state and backup named-volume roots before the API starts.
+
+See [the durable Compose operator runbook](docs/operators/stats-toolkit-durable-compose.md) for first boot, ownership and mount inspection, backup separation, restart/container-replacement checks, and isolated recovery rules. This Phase 2 deployment contract is Development-only and does not authorize a production or `main` deployment.
 
 ## Extracted generic numerical kernels
 

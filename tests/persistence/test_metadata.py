@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import importlib
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+
+def metadata_class():
+    module = importlib.import_module("bms_stats_toolkit.persistence.metadata")
+    return module.MetadataStore
+
+
+def test_fresh_store_applies_schema_pragmas_and_default_workspace(
+    tmp_path: Path,
+) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+
+    assert store.schema_version == 4
+    assert store.integrity_status()["ok"] is True
+    default = store.get_default_workspace()
+    assert default["workspace_id"] == "ws_default"
+    assert default["name"] == "Default workspace"
+    with sqlite3.connect(store.path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    assert {
+        "schema_migrations",
+        "workspaces",
+        "sources",
+        "datasets",
+        "dataset_versions",
+        "columns",
+        "runs",
+        "run_parameters",
+        "run_inputs",
+        "run_outputs",
+        "artifacts",
+        "run_events",
+        "idempotency_claims",
+        "audit_records",
+    } <= tables
+
+
+def test_every_store_connection_enforces_fk_wal_full_and_busy_timeout(
+    tmp_path: Path,
+) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+
+    pragmas = store.connection_policy()
+
+    assert pragmas == {
+        "foreign_keys": 1,
+        "journal_mode": "wal",
+        "synchronous": 2,
+        "busy_timeout": 5000,
+    }
+
+
+def test_workspace_survives_reopen_and_lists_in_creation_order(tmp_path: Path) -> None:
+    path = tmp_path / "metadata.sqlite3"
+    first = metadata_class()(path, application_version="test")
+    created = first.create_workspace("Analysis", "durable")
+
+    second = metadata_class()(path, application_version="test")
+
+    assert second.get_workspace(created["workspace_id"]) == created
+    assert [item["name"] for item in second.list_workspaces()] == [
+        "Default workspace",
+        "Analysis",
+    ]
+
+
+def test_run_lifecycle_is_conditional_and_terminal_state_is_immutable(
+    tmp_path: Path,
+) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+    run = store.create_run(
+        workspace_id="ws_default",
+        tool_id="inference.welch_t",
+        tool_version="1.0.0",
+        request_hash="a" * 64,
+        actor="rest",
+    )
+
+    for previous, current in (
+        ("accepted", "validating"),
+        ("validating", "prepared"),
+        ("prepared", "running"),
+        ("running", "materializing"),
+        ("materializing", "failed"),
+    ):
+        run = store.transition_run(run["run_id"], previous, current, actor="system")
+        assert run["status"] == current
+
+    with pytest.raises(ValueError, match="terminal"):
+        store.transition_run(run["run_id"], "failed", "completed")
+    with pytest.raises(ValueError, match="terminal"):
+        store.transition_run(run["run_id"], "failed", "running")
+    assert [event["new_status"] for event in store.list_run_events(run["run_id"])] == [
+        "accepted",
+        "validating",
+        "prepared",
+        "running",
+        "materializing",
+        "failed",
+    ]
+
+
+def test_run_history_uses_inclusive_utc_bounds_before_pagination(
+    tmp_path: Path,
+) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+    created = [
+        store.create_run(
+            workspace_id="ws_default",
+            tool_id="inference.welch_t",
+            tool_version="1.0.0",
+            request_hash=str(index) * 64,
+            actor="rest",
+        )
+        for index in range(1, 5)
+    ]
+    timestamps = (
+        "2026-07-31T09:00:00.000000Z",
+        "2026-07-31T10:00:00.000000Z",
+        "2026-07-31T11:00:00.000000Z",
+        "2026-07-31T12:00:00.000000Z",
+    )
+    with sqlite3.connect(store.path) as connection:
+        connection.executemany(
+            "UPDATE runs SET created_at=? WHERE run_id=?",
+            zip(timestamps, (run["run_id"] for run in created), strict=True),
+        )
+
+    page = store.list_runs(
+        created_from="2026-07-31T09:00:00Z",
+        created_to="2026-07-31T11:00:00Z",
+        offset=1,
+        limit=1,
+    )
+
+    assert [run["run_id"] for run in page] == [created[1]["run_id"]]
+    assert [
+        run["run_id"]
+        for run in store.list_runs(
+            created_from="2026-07-31T09:00:00Z",
+            created_to="2026-07-31T11:00:00Z",
+            limit=10,
+        )
+    ] == [created[2]["run_id"], created[1]["run_id"], created[0]["run_id"]]
+
+
+@pytest.mark.parametrize(
+    ("created_from", "created_to"),
+    (
+        ("2026-07-31T10:00:00+00:00", None),
+        ("2026-07-31T10:00:00", None),
+        ("2026-07-31", None),
+        ("2026-02-30T10:00:00Z", None),
+        ("2026-07-31T11:00:00Z", "2026-07-31T10:00:00Z"),
+    ),
+)
+def test_run_history_rejects_non_utc_or_inverted_bounds(
+    tmp_path: Path, created_from: str | None, created_to: str | None
+) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+
+    with pytest.raises(ValueError, match="created_(from|to)|range"):
+        store.list_runs(created_from=created_from, created_to=created_to)
+
+
+def test_unknown_newer_schema_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "metadata.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA user_version=99")
+
+    with pytest.raises(RuntimeError, match="newer schema"):
+        metadata_class()(path, application_version="test")

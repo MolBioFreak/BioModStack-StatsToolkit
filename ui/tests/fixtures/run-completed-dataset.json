@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run_completed_dataset_fixture",
+  "workspace_id": "ws_default",
+  "dataset_version_id": "dsv_regression_fixture",
+  "rerun_of_run_id": null,
+  "status": "completed",
+  "deployment": {
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+  },
+  "tool": { "id": "models.simple_ols", "version": "1.0.0" },
+  "tool_id": "models.simple_ols",
+  "tool_version": "1.0.0",
+  "dataset": { "dataset_version_id": "dsv_regression_fixture" },
+  "request": {
+    "schema_version": "1.0",
+    "workspace_id": "ws_default",
+    "dataset_version_id": "dsv_regression_fixture",
+    "tool_id": "models.simple_ols",
+    "tool_version": "1.0.0",
+    "variables": {
+      "x_values": ["col_x_fixture"],
+      "y_values": ["col_y_fixture"]
+    },
+    "parameters": { "missing_policy": "error" }
+  },
+  "parameters": {
+    "x_values": {
+      "value": { "dataset_version_id": "dsv_regression_fixture", "item_count": 4 },
+      "source": "dataset_bound"
+    },
+    "y_values": {
+      "value": { "dataset_version_id": "dsv_regression_fixture", "item_count": 4 },
+      "source": "dataset_bound"
+    },
+    "intercept": { "value": true, "source": "method_fixed" },
+    "missing_policy": { "value": "error", "source": "method_fixed" }
+  },
+  "population": {
+    "rows_total": 4,
+    "rows_used": 4,
+    "rows_excluded": 0,
+    "exclusion_reasons": {}
+  },
+  "result": {
+    "method": "statsmodels_ols",
+    "slope": 2.01,
+    "intercept": 0.97,
+    "method_version": "1.0.0"
+  },
+  "diagnostics": [],
+  "warnings": [],
+  "provenance": {
+    "kernel": {
+      "module": "bms_stats_toolkit.tools.models.linear",
+      "callable": "simple_ols",
+      "version": "1.0.0"
+    },
+    "engine": {
+      "package": "statsmodels",
+      "method": "statsmodels.api.OLS",
+      "version": "0.14.6"
+    },
+    "runtime": {
+      "python": "3.12.13",
+      "numpy": "2.5.1",
+      "application": "1.0.0",
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "image_digest": "sha256:89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef"
+    }
+  },
+  "outputs": [],
+  "artifacts": [],
+  "created_at": "2026-07-31T11:12:19.380000Z",
+  "started_at": "2026-07-31T11:12:19.385449Z",
+  "completed_at": "2026-07-31T11:12:19.398075Z",
+  "failed_at": null,
+  "storage_receipt": {
+    "artifact_id": "art_result_dataset_fixture",
+    "sha256": "43511d48a9c02e5f56dc8ee5cbab7ed8f46c2c31e0f94005cea45aae89b0e818",
+    "size_bytes": 4585
+  },
+  "api_version": "v1"
+}

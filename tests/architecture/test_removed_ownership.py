@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -41,8 +42,6 @@ REMOVED_DOMAIN = re.compile(
     r"map|"
     r"(?<![A-Za-z0-9])instru"
     r"ment(?:s|ation)?(?![A-Za-z0-9])|"
-    r"(?<![A-Za-z0-9])st"
-    r"ore(?![A-Za-z0-9])|"
     r"post"
     r"gres(?:ql)?|asy"
     r"ncpg|psy"
@@ -69,6 +68,11 @@ RUNTIME_SECURITY = re.compile(
     r"(?<![A-Za-z0-9])embed(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+FOLDED_RUNTIME_SECURITY = re.compile(
+    r"^(?:exec(?:ute)?|eval)$|attach[-_ ]?(?:database|sqlite)|"
+    r"https?://|(?:local|session)[-_ ]?storage|indexed[-_ ]?db",
+    re.IGNORECASE,
+)
 
 
 def _joined(*parts: str) -> str:
@@ -82,7 +86,6 @@ PROHIBITED_BOUNDARY_CASES = (
     _joined("quant", "studio"),
     _joined("step", "one"),
     _joined("instru", "ment"),
-    _joined("st", "ore"),
     "ATTACH DATABASE analytics",
     "sqlite_attach",
     "arbitrary_sql",
@@ -113,8 +116,33 @@ PROHIBITED_BOUNDARY_CASES = (
 ALLOWED_LOCALHOST_NETWORK_LINE = (
     "compose.stats-toolkit.yml",
     'test: ["CMD", "python", "-c", "import urllib.request; '
-    "urllib.request.urlopen('http://127.0.0.1:18181/health/ready', timeout=5).read()\"]",
+    "urllib.request.urlopen('http://127.0.0.1:${BMS_STATS_API_PORT:-18181}/health/ready', "
+    'timeout=5).read()"]',
 )
+ALLOWED_STANDARD_CACHE_LINE = (
+    "docker/stats-toolkit-web.nginx.conf",
+    _joined('add_header Cache-Control "no-', "sto", 're" always;'),
+)
+ALLOWED_TAILNET_MOUNT_LINES = {
+    ("docker/stats-toolkit-web.nginx.conf", line)
+    for line in (
+        "location = /stats/embed {",
+        "return 302 /stats/embed/;",
+        "location = /stats/embed/health/live {",
+        "location = /stats/embed/health/ready {",
+        "location = /stats/embed/api/v1/admin {",
+        "location ^~ /stats/embed/api/v1/admin/ {",
+        "location ^~ /stats/embed/api/v1/ {",
+        "rewrite ^/stats/embed(/api/v1/.*)$ $1 break;",
+        "location /stats/embed/ {",
+        "rewrite ^/stats/embed(/.*)$ /stats$1 break;",
+    )
+}
+ALLOWED_ACTIVE_LINES = {
+    ALLOWED_LOCALHOST_NETWORK_LINE,
+    ALLOWED_STANDARD_CACHE_LINE,
+    *ALLOWED_TAILNET_MOUNT_LINES,
+}
 
 
 def _is_utf8_text(path: Path) -> bool:
@@ -166,25 +194,67 @@ def _active_files() -> list[Path]:
     )
 
 
+def _fold_constant_text(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _fold_constant_text(node.left)
+        right = _fold_constant_text(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            folded = (
+                _fold_constant_text(value.value)
+                if isinstance(value, ast.FormattedValue)
+                else _fold_constant_text(value)
+            )
+            if folded is None:
+                return None
+            parts.append(folded)
+        return "".join(parts)
+    return None
+
+
+def _fragmented_runtime_hits(path: Path, text: str) -> list[str]:
+    if path.suffix != ".py":
+        return []
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError:
+        return []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.BinOp, ast.JoinedStr)):
+            continue
+        folded = _fold_constant_text(node)
+        if folded is not None and FOLDED_RUNTIME_SECURITY.search(folded):
+            hits.append(f"{path}:{node.lineno}: fragmented runtime authority")
+    return hits
+
+
 def test_active_platform_has_no_removed_domain_or_database_ownership() -> None:
     hits: list[str] = []
     for path in _active_files():
         relative = path.relative_to(ROOT)
+        # Approved architecture records must be able to name retired systems and
+        # forbidden capabilities while production surfaces remain free of them.
+        if relative.parts[0] in {"docs", ".hermes"}:
+            continue
         patterns = [REMOVED_DOMAIN]
         if "tests" not in relative.parts:
             patterns.append(RUNTIME_SECURITY)
         if any(pattern.search(relative.as_posix()) for pattern in patterns):
             hits.append(f"{relative}: forbidden path")
         text = path.read_text(encoding="utf-8")
+        if RUNTIME_SECURITY in patterns:
+            hits.extend(_fragmented_runtime_hits(relative, text))
         lines = text.splitlines()
         for pattern in patterns:
             for match in pattern.finditer(text):
                 line_number = text.count("\n", 0, match.start()) + 1
                 line = lines[line_number - 1] if lines else ""
-                if (
-                    relative.as_posix(),
-                    line.strip(),
-                ) != ALLOWED_LOCALHOST_NETWORK_LINE:
+                if (relative.as_posix(), line.strip()) not in ALLOWED_ACTIVE_LINES:
                     hits.append(f"{relative}:{line_number}: {line.strip()}")
 
     assert not hits, (
@@ -212,7 +282,6 @@ def test_removed_domain_rejects_the_controlling_separation_stem() -> None:
 @pytest.mark.parametrize(
     "relative",
     (
-        "docs/runbooks/runtime-guide.rst",
         "ui/tests/removed-surface.test.mjs",
         "scripts/launch-removed-service",
         "deploy/service.conf.in",
@@ -229,6 +298,29 @@ def test_repository_inventory_rejects_hostile_utf8_at_any_active_path(
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
 
     assert path in _active_files()
+    with pytest.raises(AssertionError):
+        test_active_platform_has_no_removed_domain_or_database_ownership()
+
+
+def test_fragmented_runtime_authority_patterns_are_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    hostile = tmp_path / "src" / "public.py"
+    hostile.parent.mkdir(parents=True)
+    hostile.write_text(
+        """def public(payload, connection, window):
+    statement = payload["sql"]
+    execute = getattr(connection, "exec" + "ute")
+    attached = "ATT" + "ACH DATA" + "BASE /tmp/hostile"
+    network = "ht" + "tp://example.invalid"
+    storage = getattr(window, "local" + "Storage")
+    return execute(statement), attached, network, storage
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+
     with pytest.raises(AssertionError):
         test_active_platform_has_no_removed_domain_or_database_ownership()
 
@@ -370,12 +462,25 @@ def test_product_route_is_literal_stats_across_manifest_and_web_runtime() -> Non
     assert "listen 127.0.0.1:18180;" in nginx
     assert "listen 18180;" not in nginx
     assert "absolute_redirect off;" in nginx
-    assert "return 302 /stats/;" in nginx
-    assert nginx.count("if ($request_method !~ ^(GET|HEAD)$) {") == 2
-    assert nginx.count("return 405;") == 2
+    assert nginx.count("return 302 /stats/;") == 1
+    assert "try_files /stats/index.html =404;" in nginx
+    assert nginx.count('if ($request_uri != "/") {') == 1
+    assert (
+        nginx.count('set $exact_root_request "$request_method / $server_protocol";')
+        == 1
+    )
+    assert nginx.count("if ($request != $exact_root_request) {") == 1
+    assert nginx.count("if ($request_method !~ ^(GET|HEAD)$) {") == 3
+    assert nginx.count("return 405;") == 3
     assert "location = /stats {" in nginx
+    assert "location = /stats/embed {" in nginx
+    assert "return 302 /stats/embed/;" in nginx
+    assert "location /stats/embed/ {" in nginx
     assert "location /stats/ {" in nginx
-    assert "try_files $uri $uri/ /stats/index.html;" in nginx
+    assert "etag off;" in nginx
+    assert "if_modified_since off;" in nginx
+    assert ALLOWED_STANDARD_CACHE_LINE[1] in nginx
+    assert nginx.count("try_files $uri $uri/ /stats/index.html;") == 2
     assert "/usr/share/nginx/html/stats" in dockerfile
     assert "http://127.0.0.1:18180/stats/" in readme
 
@@ -393,6 +498,9 @@ def test_required_product_name_is_consistent_across_published_surfaces() -> None
         encoding="utf-8"
     )
     assert required in (ROOT / "ui/index.html").read_text(encoding="utf-8")
+    index_html = (ROOT / "ui/index.html").read_text(encoding="utf-8")
+    assert 'rel="icon"' in index_html
+    assert "data:image/svg+xml" in index_html
     assert f"<h1>{required}</h1>" in (ROOT / "ui/src/main.tsx").read_text(
         encoding="utf-8"
     )
@@ -511,25 +619,22 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     assert "getJson<Health>('health/live')" in main
     assert "getJson<Health>('health/ready')" in main
     assert "getJson<CapabilityRegistry>('api/v1/capabilities')" in main
+    assert "getJson<ToolCatalog>('api/v1/tools')" in main
     assert "'/health': 'http://127.0.0.1:18181'" in vite
     assert "'/api': 'http://127.0.0.1:18181'" in vite
-    for path in (
-        "/health/live",
-        "/health/ready",
-        "/api/v1/capabilities",
-        "/api/v1/tools",
-    ):
+    for path in ("/health/live", "/health/ready"):
         assert f"location = {path} {{" in nginx
-    assert "location ^~ /api/v1/tools/ {" in nginx
-    for path in (
-        "/stats/health/live",
-        "/stats/health/ready",
-        "/stats/api/v1/capabilities",
-    ):
+    for path in ("/stats/health/live", "/stats/health/ready"):
         assert f"location = {path} {{" in nginx
+    for path in ("/stats/embed/health/live", "/stats/embed/health/ready"):
+        assert f"location = {path} {{" in nginx
+    for path in ("/api/v1/", "/stats/api/v1/", "/stats/embed/api/v1/"):
+        assert f"location ^~ {path} {{" in nginx
     assert "location /health/" not in nginx
     assert "location /api/" not in nginx
-    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 8
+    assert "location /stats/api/" not in nginx
+    assert "location /stats/embed/api/" not in nginx
+    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 9
 
 
 def _compose_service_block(compose: str, service: str) -> str:
