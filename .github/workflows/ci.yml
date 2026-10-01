@@ -44,6 +44,13 @@ jobs:
         working-directory: ui
       - run: npm test
         working-directory: ui
+      - name: Install isolated browser regression tooling
+        run: |
+          npm install --prefix "$RUNNER_TEMP/stats-browser" --no-save --package-lock=false playwright@1.58.2
+          "$RUNNER_TEMP/stats-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Verify native drafts across metadata refresh
+        working-directory: ui
+        run: STATS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/stats-browser/node_modules/playwright/index.mjs" npm run test:browser
       - run: npm run build
         working-directory: ui
       - run: docker build -f docker/stats-toolkit-web.Dockerfile -t bms-stats-toolkit-web:test .

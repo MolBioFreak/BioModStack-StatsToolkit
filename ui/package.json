@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 18180",
     "test": "tsc -p tsconfig.tests.json && node --test tests/*.test.mjs",
+    "test:browser": "node --test tests/*.browser.mjs",
     "build": "tsc -b && vite build --base /stats/",
     "preview": "vite preview --host 127.0.0.1 --port 18180"
   },
