@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import {
@@ -14,7 +14,7 @@ import { nextPlatformStateAfterFailure } from './platformState'
 import { RunProvenanceReceipt } from './RunProvenanceReceipt'
 import { ScientificVisualization } from './ScientificVisualization'
 import { installBmsThemeBridge } from './themeBridge'
-import { formatJson, parseToolInput, toolApiUrl } from './toolExecution'
+import { createLatestRequestGuard, formatJson, parseToolInput, toolApiUrl } from './toolExecution'
 
 type Dependency = { id: string; ready: boolean; detail: string }
 type Health = {
@@ -232,6 +232,8 @@ function App() {
   const [formRevision, setFormRevision] = useState(0)
   const [toolError, setToolError] = useState<string | null>(null)
   const [loadingTool, setLoadingTool] = useState(false)
+  const failedContract = useRef(false)
+  const [contractRetry, setContractRetry] = useState(0)
   const [workspaceName, setWorkspaceName] = useState('')
   const [workspaceDescription, setWorkspaceDescription] = useState('')
   const [datasetName, setDatasetName] = useState('')
@@ -248,7 +250,9 @@ function App() {
     }
   }, [durableController])
 
+  const platformRequestGuard = useMemo(() => createLatestRequestGuard(), [])
   const refresh = useCallback(async () => {
+    const isCurrent = platformRequestGuard.begin()
     setLoading(true)
     try {
       const [live, ready, registry, catalog] = await Promise.all([
@@ -257,7 +261,10 @@ function App() {
         getJson<CapabilityRegistry>('api/v1/capabilities'),
         getJson<ToolCatalog>('api/v1/tools'),
       ])
+      if (!isCurrent()) return
       setState({ live, ready, registry, catalog })
+      // Refresh remains an explicit retry for a failed contract, never for a stable form.
+      if (failedContract.current) setContractRetry((revision) => revision + 1)
       setSelectedToolId((current) =>
         current && catalog.tools.some((tool) => tool.id === current)
           ? current
@@ -265,34 +272,44 @@ function App() {
       )
       setPlatformError(null)
     } catch (requestError) {
+      if (!isCurrent()) return
       setState((previousState) => nextPlatformStateAfterFailure(previousState))
       setSelectedToolId(null)
       setToolDetail(null)
       setPlatformError(requestError instanceof Error ? requestError.message : 'Unable to reach platform')
     } finally {
-      setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
-  }, [])
-
-  useEffect(() => { void refresh() }, [refresh])
+  }, [platformRequestGuard])
 
   useEffect(() => {
-    if (!selectedToolId || !state) {
+    void refresh()
+    return () => platformRequestGuard.invalidate()
+  }, [refresh, platformRequestGuard])
+
+  const selectedTool = state?.catalog.tools.find((tool) => tool.id === selectedToolId)
+  const contractToolId = selectedTool?.id
+  const contractVersion = selectedTool?.version
+  const contractUrl = selectedTool?.contract_url
+
+  useEffect(() => {
+    failedContract.current = false
+    if (!contractToolId || contractUrl === undefined) {
       setToolDetail(null)
+      setLoadingTool(false)
       return
     }
-    const selectedTool = state.catalog.tools.find((tool) => tool.id === selectedToolId)
-    if (!selectedTool) return
     let active = true
     setLoadingTool(true)
     setToolError(null)
-    void getJson<ToolDetail>(toolApiUrl(selectedTool.id, selectedTool.contract_url, 'contract'))
+    void Promise.resolve()
+      .then(() => getJson<ToolDetail>(toolApiUrl(contractToolId, contractUrl, 'contract')))
       .then((detail) => {
         if (!active) return
-        if (detail.tool.id !== selectedTool.id) {
-          throw new Error(`tool contract identity mismatch for ${selectedTool.id}`)
+        if (detail.tool.id !== contractToolId) {
+          throw new Error(`tool contract identity mismatch for ${contractToolId}`)
         }
-        toolApiUrl(selectedTool.id, detail.execute_url, 'execute')
+        toolApiUrl(contractToolId, detail.execute_url, 'execute')
         const initialRequest = initialRequestForTool(detail.tool.id, detail.example_request)
         setToolDetail(detail)
         setToolRequest(initialRequest)
@@ -301,12 +318,15 @@ function App() {
       })
       .catch((requestError: unknown) => {
         if (!active) return
+        failedContract.current = true
         setToolDetail(null)
         setToolError(requestError instanceof Error ? requestError.message : 'Unable to load tool contract')
       })
       .finally(() => { if (active) setLoadingTool(false) })
+    // Stable metadata is not a draft reset. Hydrate only on contract identity
+    // changes or an explicit retry of a failed load, retaining the existing defaults.
     return () => { active = false }
-  }, [selectedToolId, state])
+  }, [contractToolId, contractVersion, contractUrl, contractRetry])
 
   const groupedTools = useMemo(() => {
     const groups = new Map<string, ToolSummary[]>()
