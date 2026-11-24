@@ -212,7 +212,13 @@ class RecoveryService:
                 else:
                     raise RuntimeError("backup contains an unsafe object")
 
-        walk(root_fd, ())
+        # Open a new directory stream on the pinned inode, not a dup of the
+        # staging handle. Btrfs may retain the listing from before population.
+        scan_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root_fd)
+        try:
+            walk(scan_fd, ())
+        finally:
+            os.close(scan_fd)
         return files, directories
 
     @staticmethod

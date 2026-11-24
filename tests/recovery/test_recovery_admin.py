@@ -80,6 +80,21 @@ def test_recovery_service_does_not_mutate_already_restrictive_backup_root(
     service.close()
 
 
+def test_package_inventory_sees_new_entries_on_held_directory(tmp_path: Path) -> None:
+    package = tmp_path / "package"
+    package.mkdir()
+    held = os.open(package, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert os.listdir(held) == []
+        (package / "manifest.json").write_text("{}")
+        # A directory stream may still have its previous end-of-directory view.
+        os.lseek(held, 2**31 - 1, os.SEEK_SET)
+        files, _ = RecoveryService._inventory(held)
+        assert files == {"manifest.json"}
+    finally:
+        os.close(held)
+
+
 def test_mutation_gate_waits_for_active_mutation_and_times_out_safely() -> None:
     gate = MutationGate(timeout_seconds=1)
     entered = threading.Event()

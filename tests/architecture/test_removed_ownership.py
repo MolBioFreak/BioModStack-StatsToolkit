@@ -134,6 +134,8 @@ ALLOWED_TAILNET_MOUNT_LINES = {
         "location ^~ /stats/embed/api/v1/admin/ {",
         "location ^~ /stats/embed/api/v1/ {",
         "rewrite ^/stats/embed(/api/v1/.*)$ $1 break;",
+        "location ^~ /stats/embed/assets/ {",
+        "rewrite ^/stats/embed(/assets/.*)$ /stats$1 break;",
         "location /stats/embed/ {",
         "rewrite ^/stats/embed(/.*)$ /stats$1 break;",
     )
@@ -462,7 +464,7 @@ def test_product_route_is_literal_stats_across_manifest_and_web_runtime() -> Non
     assert "listen 127.0.0.1:18180;" in nginx
     assert "listen 18180;" not in nginx
     assert "absolute_redirect off;" in nginx
-    assert nginx.count("return 302 /stats/;") == 1
+    assert "return 302 /stats/;" not in nginx
     assert "try_files /stats/index.html =404;" in nginx
     assert nginx.count('if ($request_uri != "/") {') == 1
     assert (

@@ -185,6 +185,8 @@ def _running_disposable_nginx(
         static_root = root / "stats"
         static_root.mkdir(mode=0o755)
         (static_root / "index.html").write_text("STATIC_OK\n", encoding="utf-8")
+        (static_root / "assets").mkdir()
+        (static_root / "assets/index-a1b2c3d4.js").write_bytes(b"export {};")
         containers = DisposableNginx(api_container, web_container)
         try:
             _run_container(
@@ -278,6 +280,26 @@ def test_ordinary_durable_health_and_static_routes_remain_available(
         assert disposable_nginx.request("GET", target) == 418
     assert disposable_nginx.upstream_requests() >= before + 9
     assert disposable_nginx.request("GET", "/stats/") == 200
+    assert disposable_nginx.request("GET", "/stats/embed/") == 200
+
+
+@pytest.mark.parametrize("path", ["/stats/assets", "/stats/embed/assets"])
+def test_bundle_paths_never_return_the_spa(
+    disposable_nginx: DisposableNginx, path: str
+) -> None:
+    assert disposable_nginx.request("GET", path + "/missing.js") == 404
+    result = disposable_nginx.response("GET", path + "/index-a1b2c3d4.js")
+    assert result.status == 200 and result.body == b"export {};"
+    assert "javascript" in result.headers["content-type"]
+    assert "immutable" in result.headers["cache-control"]
+
+
+def test_bare_ingress_upstream_stays_inside_embed(
+    disposable_nginx: DisposableNginx,
+) -> None:
+    response = disposable_nginx.response("GET", "/stats")
+    assert response.status == 302
+    assert response.headers["location"] == "/stats/embed/"
     assert disposable_nginx.request("GET", "/stats/embed/") == 200
 
 

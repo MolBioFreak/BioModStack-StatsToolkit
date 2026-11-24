@@ -12,6 +12,12 @@ This runbook covers the Phase 2 Development Compose contract only. It does not a
 - Development web is `http://127.0.0.1:18180/stats/`; Development API is `http://127.0.0.1:18181`. Port 18182 remains closed, and no SQLite or DuckDB listener exists.
 - The canonical namespaced route remains `https://stats.example.ts.net/stats`. This runbook does not deploy it.
 
+## Existing recovered installation
+
+On an existing host deployment use project `bms-stats-toolkit` and the installed `volumes-override.yml` and `deploy.env` alongside the release checkout. The override names the external state and backup volumes. From the clean candidate use `scripts/deploy-stats-toolkit.sh --execute --project bms-stats-toolkit --compose-override ../volumes-override.yml`; retain the inspected image and source in `deploy.env` after verification. Never start a new project or remove either volume to repair a backup. For existing installations, pass the same `-p`, `--env-file` and both `-f` files to all Compose commands below. First back up the databases; keep the previous release and image IDs for rollback.
+
+Create a sealed backup with `POST /api/v1/admin/backups` on the loopback API. Then GET `/api/v1/admin/backups/{backup_id}` and require `status: verified` before archiving acceptance workspaces. Archive only the named fixtures using `PATCH /api/v1/workspaces/{workspace_id}` with status `archived` and their current `expected_revision`. The list still contains archived items; leave `ws_default` active.
+
 ## Private Tailnet mount
 
 After the loopback web service has passed its local health checks, a separately
@@ -21,6 +27,8 @@ authorized ingress owner may map the browser mount to the web **origin only**:
 tailscale serve --set-path /stats/embed http://127.0.0.1:18180
 ```
 
+A reverse proxy forwarding `/stats/embed` to `http://127.0.0.1:18180/stats` and `/stats/assets` to `http://127.0.0.1:18180/stats/assets`. The bare upstream `/stats` redirects to `/stats/embed/`, not back into the BMS shell. Bare `/stats` on the external host belongs to BMS, not this container. Preserve the separate assets handler for the absolute Vite bundle URLs. When switching to the origin-only handler, test both the bare and slash entry and the document-relative API paths before removing redundant aliases.
+
 The intended mapping is `/stats/embed -> http://127.0.0.1:18180`. Do not append
 `/stats/`, `/api/v1/`, a collection name, or a resource path to the proxy target.
 Tailscale Serve strips the configured `/stats/embed` prefix before forwarding:
@@ -29,8 +37,7 @@ while `/stats/embed/api/v1/workspaces` reaches it as `/api/v1/workspaces`. The
 exact stripped root directly serves the immutable `/stats/index.html` entry with
 `Cache-Control: no-store`, ETags disabled, and no redirect or `Location` header,
 so the browser remains inside the external mount. POST at exact `/` is denied,
-and no other root-relative static path is exposed; local `/stats` and `/stats/`
-behavior is unchanged.
+and no other root-relative static path is exposed; local `/stats/` still serves the standalone workbench.
 
 Origin-only routing preserves dynamic collection and resource-ID suffixes such
 as `/api/v1/workspaces`, `/api/v1/runs/{run_id}`, and

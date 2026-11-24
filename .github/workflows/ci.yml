@@ -18,8 +18,14 @@ jobs:
       - run: .venv/bin/ruff check .
       - run: .venv/bin/ruff format --check .
       - run: .venv/bin/pip-audit --strict
-      - run: docker compose -f compose.stats-toolkit.yml config --quiet
-      - run: docker build -f docker/stats-toolkit-api.Dockerfile -t bms-stats-toolkit-api:test .
+      - name: Build exact source and validate deployment config
+        env:
+          BMS_STATS_SOURCE_REVISION: ${{ github.sha }}
+        run: |
+          docker build --build-arg BMS_STATS_SOURCE_REVISION -f docker/stats-toolkit-api.Dockerfile -t bms-stats-toolkit-api:test .
+          export BMS_STATS_IMAGE_REFERENCE="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:test)"
+          export BMS_STATS_IMAGE_DIGEST="$BMS_STATS_IMAGE_REFERENCE"
+          docker compose -f compose.stats-toolkit.yml config --quiet
       - name: Generate and verify API SPDX SBOM
         run: |
           mkdir -p sbom
@@ -37,7 +43,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: "20.19.5"
+          node-version: "24"
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - run: npm ci
