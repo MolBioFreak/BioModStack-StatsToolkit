@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { before, after, test } from 'node:test'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
+import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 let browser, server, origin
@@ -69,10 +70,12 @@ async function fixture(options = {}) {
       const response = await (f.contractHook ?? options.contractHook)?.(tool, f.counts[path])
       return route.fulfill(response ?? { json: detail(tool) })
     }
+    const durable = options.durableResponse?.(path)
+    if (durable) return route.fulfill(durable)
     // Unrelated durable reads remain read-only and empty, not mocked components.
     return route.fulfill({ json: { items: [], total: 0, offset: 0, limit: 100 } })
   })
-  await page.goto(origin)
+  await page.goto(origin + (options.search ?? ''))
   return f
 }
 async function ready(f, selector = '#guided-values') { await f.page.locator(selector).waitFor(); await f.page.getByRole('button', { name: 'Refresh', exact: true }).waitFor(); await f.page.waitForFunction(() => !document.querySelector('.runtime-summary button').disabled) }
@@ -272,5 +275,34 @@ test('metadata failure cancels a delayed contract; recovery edits survive its ev
   await refresh(f); await sameForm(f)
   assert.deepEqual(await json(f), { values: [22, 44], alpha: 0.05 })
   assert.equal(f.counts[`/api/v1/tools/${one}`], 2)
+  await finish(f)
+})
+
+test('linked run reopens the saved result and its workspace beyond the first list page without executing', async () => {
+  const run = JSON.parse(readFileSync(new URL('./fixtures/run-completed.json', import.meta.url), 'utf8'))
+  run.workspace_id = run.request.workspace_id = 'ws_project'
+  const workspace = { workspace_id: run.workspace_id, name: 'Linked workspace', status: 'archived', revision: 1, created_at: '2025-01-01', updated_at: '2025-01-02' }
+  const body = {
+    '/api/v1/workspaces': { workspaces: [{ ...workspace, workspace_id: 'ws_default', name: 'Default' }], offset: 0, limit: 100 },
+    [`/api/v1/workspaces/${workspace.workspace_id}`]: workspace,
+    [`/api/v1/runs/${run.run_id}`]: run,
+    [`/api/v1/runs/${run.run_id}/artifacts`]: { run_id: run.run_id, artifacts: run.artifacts },
+    '/api/v1/runs': { runs: [], offset: 0, limit: 10 },
+    '/api/v1/datasets': { datasets: [], offset: 0, limit: 100 },
+  }
+  const f = await fixture({ search: `?run_id=${run.run_id}`, durableResponse: path => body[path] && { json: body[path] } })
+  await f.page.locator('.run-receipt').waitFor({ timeout: 4000 })
+  assert.match(await f.page.locator('.run-receipt').innerText(), /run_completed_fixture/)
+  assert.equal(await f.page.locator('#workspace-select').inputValue(), workspace.workspace_id)
+  assert.match(await f.page.locator('.saved-artifacts a').first().getAttribute('href'), /art_request_fixture/)
+  await finish(f)
+})
+
+test('missing saved run is reported without opening or executing another run', async () => {
+  const f = await fixture({ search: '?run_id=run_missing', durableResponse: path => path === '/api/v1/workspaces'
+    ? { json: { workspaces: [], offset: 0, limit: 100 } }
+    : path.startsWith('/api/v1/runs/run_missing') && { status: 404, json: { detail: 'run not found' } } })
+  await f.page.getByRole('alert').filter({ hasText: /run not found/i }).waitFor({ timeout: 4000 })
+  assert.equal(await f.page.locator('.run-receipt').count(), 0)
   await finish(f)
 })

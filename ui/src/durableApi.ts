@@ -769,6 +769,10 @@ export class DurableApi {
     return this.get(`api/v1/workspaces?offset=${offset}&limit=${limit}`, parseWorkspaceList, options.signal)
   }
 
+  getWorkspace(workspaceId: string, signal?: AbortSignal): Promise<Workspace> {
+    return this.get(`api/v1/workspaces/${encodeURIComponent(boundedId(workspaceId, 'workspace'))}`, parseWorkspace, signal)
+  }
+
   createWorkspace(input: { name: string; description?: string }, signal?: AbortSignal): Promise<Workspace> {
     const name = input.name.trim()
     if (!name || name.length > 200) throw new Error('workspace name must be between 1 and 200 characters')

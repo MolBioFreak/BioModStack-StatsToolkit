@@ -24,7 +24,7 @@ test('workflow selection and real-data actions are visually explicit', () => {
 
 test('application layout compacts the oversized standalone hero without route sniffing', () => {
   assert.match(mainSource, /className="shell compact"/)
-  assert.doesNotMatch(mainSource, /window\.location/)
+  assert.doesNotMatch(mainSource, /window\.location\.(pathname|hostname)/)
   assert.match(cssSource, /\.shell\.compact \.hero/)
   assert.match(cssSource, /\.shell\.compact h1/)
 })

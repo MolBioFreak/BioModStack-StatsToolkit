@@ -48,6 +48,7 @@ export type DurableWorkbenchState = {
 
 type ApiPort = Pick<DurableApi,
   | 'listWorkspaces'
+  | 'getWorkspace'
   | 'createWorkspace'
   | 'listDatasets'
   | 'importDataset'
@@ -180,22 +181,36 @@ export class DurableWorkbenchController {
     this.publish({ ...this.state, ...patch })
   }
 
-  async initialize(): Promise<void> {
-    await this.refreshWorkspaces()
+  async initialize(linkedRunId?: string | null): Promise<void> {
+    await this.refreshWorkspaces(undefined, linkedRunId)
   }
 
-  async refreshWorkspaces(preferredWorkspaceId?: string): Promise<void> {
+  async refreshWorkspaces(preferredWorkspaceId?: string, linkedRunId?: string | null): Promise<void> {
     const request = this.workspacesLane.begin()
     this.update({
       workspaces: { ...this.state.workspaces, status: 'loading', error: null },
       workspaceActionError: null,
     })
     try {
-      const response = await this.api.listWorkspaces({ signal: request.signal })
+      const { workspaces } = await this.api.listWorkspaces({ signal: request.signal })
       if (!request.isCurrent()) return
-      const workspaces = response.workspaces
+      let linked: Awaited<ReturnType<typeof this.fetchRun>> | undefined
+      let linkError: string | null = null
+      if (linkedRunId) {
+        try {
+          const result = await this.fetchRun(linkedRunId, request.signal)
+          const workspaceId = result[0].workspace_id
+          if (!workspaces.some(item => item.workspace_id === workspaceId)) {
+            workspaces.push(await this.api.getWorkspace(workspaceId, request.signal))
+          }
+          linked = result
+        } catch (error) {
+          linkError = errorMessage(error)
+        }
+        if (!request.isCurrent()) return
+      }
       this.update({ workspaces: { status: 'ready', items: workspaces, error: null } })
-      const current = preferredWorkspaceId ?? this.state.activeWorkspaceId
+      const current = linked?.[0].workspace_id ?? preferredWorkspaceId ?? this.state.activeWorkspaceId
       const selected = (current && workspaces.find((item) => item.workspace_id === current))
         ?? workspaces.find((item) => item.workspace_id === 'ws_default')
         ?? workspaces.find((item) => item.status === 'active')
@@ -203,14 +218,19 @@ export class DurableWorkbenchController {
         ?? null
       if (!selected) {
         this.clearWorkspaceScope()
+        if (linkError) this.update({ runError: linkError, runStatus: 'error' })
         return
       }
+      let refresh
       if (selected.workspace_id !== this.state.activeWorkspaceId) {
-        await this.activateWorkspace(selected)
+        refresh = this.activateWorkspace(selected)
       } else {
         this.update({ activeWorkspace: selected })
-        await Promise.all([this.refreshDatasets(), this.refreshHistory()])
+        refresh = Promise.all([this.refreshDatasets(), this.refreshHistory()])
       }
+      if (linked) this.update({ selectedRun: linked[0], runArtifacts: linked[1].artifacts, runStatus: 'ready' })
+      else if (linkError) this.update({ runError: linkError, runStatus: 'error' })
+      await refresh
     } catch (error) {
       if (!request.isCurrent() || isAbort(error)) return
       const message = errorMessage(error)
@@ -535,14 +555,15 @@ export class DurableWorkbenchController {
     return this.loadRunWithinExecution(runId)
   }
 
+  private fetchRun(runId: string, signal: AbortSignal) {
+    return Promise.all([this.api.getRun(runId, signal), this.api.listRunArtifacts(runId, signal)])
+  }
+
   private async loadRunWithinExecution(runId: string): Promise<RunDetail | null> {
     const request = this.runLane.begin()
     this.update({ runStatus: 'loading', runError: null, selectedRun: null, runArtifacts: [], executionFailure: null })
     try {
-      const [run, artifactResponse] = await Promise.all([
-        this.api.getRun(runId, request.signal),
-        this.api.listRunArtifacts(runId, request.signal),
-      ])
+      const [run, artifactResponse] = await this.fetchRun(runId, request.signal)
       if (!request.isCurrent()) return null
       const artifacts = (artifactResponse as RunArtifacts).artifacts
       this.update({ selectedRun: run, runArtifacts: artifacts, runStatus: 'ready', runError: null })

@@ -243,12 +243,17 @@ function App() {
 
   useEffect(() => {
     const unsubscribe = durableController.subscribe(setDurable)
-    void durableController.initialize()
+    void durableController.initialize(new URLSearchParams(window.location.search).get('run_id'))
     return () => {
       unsubscribe()
       durableController.dispose()
     }
   }, [durableController])
+
+  const savedToolId = state?.catalog.tools.find(tool => tool.id === durable.selectedRun?.tool_id)?.id
+  useEffect(() => {
+    if (savedToolId) setSelectedToolId(savedToolId)
+  }, [durable.selectedRun?.run_id, savedToolId])
 
   const platformRequestGuard = useMemo(() => createLatestRequestGuard(), [])
   const refresh = useCallback(async () => {
@@ -395,18 +400,12 @@ function App() {
 
   const selectSavedRun = async (runId: string) => {
     setToolError(null)
-    const run = await durableController.loadRun(runId)
-    if (run?.tool_id && state?.catalog.tools.some((tool) => tool.id === run.tool_id)) {
-      setSelectedToolId(run.tool_id)
-    }
+    await durableController.loadRun(runId)
   }
 
   const rerunSelected = async () => {
     try {
-      const run = await durableController.rerunSelected()
-      if (run?.tool_id && state?.catalog.tools.some((tool) => tool.id === run.tool_id)) {
-        setSelectedToolId(run.tool_id)
-      }
+      await durableController.rerunSelected()
     } catch {
       // Controller publishes the safe server error.
     }
@@ -451,6 +450,7 @@ function App() {
         </div>
       </header>
 
+      {durable.runError && !durable.executionFailure ? <p className="alert" role="alert">Saved run unavailable: {durable.runError}</p> : null}
       {platformError ? <p className="alert">Platform unavailable: {platformError}</p> : null}
 
       <section className="durable-strip" aria-labelledby="workspace-heading">
