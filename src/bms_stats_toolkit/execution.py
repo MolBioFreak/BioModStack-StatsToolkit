@@ -8,6 +8,7 @@ import math
 from typing import Any, Final
 
 from bms_stats_toolkit.expanded_contracts import EXPANDED_TOOL_CONTRACTS
+from bms_stats_toolkit.scientific_contracts import SCIENTIFIC_TOOL_CONTRACTS
 from bms_stats_toolkit.tools.doe.designs import generate_design
 from bms_stats_toolkit.tools.doe.response_surface import fit_quadratic_response_surface
 from bms_stats_toolkit.tools.inference.anova import (
@@ -15,6 +16,13 @@ from bms_stats_toolkit.tools.inference.anova import (
     one_way_anova,
     repeated_measures_anova,
 )
+from bms_stats_toolkit.tools.inference.categorical import (
+    binomial_exact,
+    hypergeometric_enrichment,
+    two_proportion_test,
+)
+from bms_stats_toolkit.tools.inference.correlation import correlation_matrix
+from bms_stats_toolkit.tools.inference.distributions import distribution_comparison
 from bms_stats_toolkit.tools.inference.multiplicity import adjust_p_values
 from bms_stats_toolkit.tools.inference.nonparametric import (
     kruskal_wallis,
@@ -27,6 +35,7 @@ from bms_stats_toolkit.tools.inference.resampling import (
 )
 from bms_stats_toolkit.tools.inference.t_tests import one_sample_t, paired_t, welch_t
 from bms_stats_toolkit.tools.models.linear import simple_ols
+from bms_stats_toolkit.tools.models.logistic import logistic_regression
 from bms_stats_toolkit.tools.models.mixed_linear import linear_mixed_effects
 from bms_stats_toolkit.tools.models.multiple_linear import multiple_ols
 from bms_stats_toolkit.tools.models.robust_linear import robust_linear
@@ -34,7 +43,10 @@ from bms_stats_toolkit.tools.quality.capability import (
     individuals_capability,
     process_capability,
 )
+from bms_stats_toolkit.tools.multivariate.ordination import distance_clustering, pca
 from bms_stats_toolkit.tools.quality.individuals_limits import individuals_limits
+from bms_stats_toolkit.tools.ranking.screening import classification_metrics, pareto_front
+from bms_stats_toolkit.tools.timeseries.convergence import convergence_diagnostics
 
 
 MAX_VECTOR_ITEMS: Final = 10_000
@@ -70,8 +82,12 @@ TOOL_HANDLERS: Final[Mapping[str, Callable[..., Any]]] = {
     "doe.fit_quadratic_response_surface": fit_quadratic_response_surface,
     "doe.generate_design": generate_design,
     "inference.adjust_p_values": adjust_p_values,
+    "inference.binomial_exact": binomial_exact,
     "inference.bootstrap_interval": bootstrap_interval,
+    "inference.correlation_matrix": correlation_matrix,
+    "inference.distribution_comparison": distribution_comparison,
     "inference.factorial_anova": factorial_anova,
+    "inference.hypergeometric_enrichment": hypergeometric_enrichment,
     "inference.kruskal_wallis": kruskal_wallis,
     "inference.mann_whitney_u": mann_whitney_u,
     "inference.one_sample_t": one_sample_t,
@@ -79,15 +95,22 @@ TOOL_HANDLERS: Final[Mapping[str, Callable[..., Any]]] = {
     "inference.paired_t": paired_t,
     "inference.permutation_test": permutation_test,
     "inference.repeated_measures_anova": repeated_measures_anova,
+    "inference.two_proportion_test": two_proportion_test,
     "inference.welch_t": welch_t,
     "inference.wilcoxon_signed_rank": wilcoxon_signed_rank,
     "models.linear_mixed_effects": linear_mixed_effects,
+    "models.logistic_regression": logistic_regression,
     "models.multiple_ols": multiple_ols,
     "models.robust_linear": robust_linear,
     "models.simple_ols": simple_ols,
+    "multivariate.distance_clustering": distance_clustering,
+    "multivariate.pca": pca,
     "quality.individuals_capability": individuals_capability,
     "quality.individuals_limits": individuals_limits,
     "quality.process_capability": process_capability,
+    "ranking.classification_metrics": classification_metrics,
+    "ranking.pareto_front": pareto_front,
+    "timeseries.convergence_diagnostics": convergence_diagnostics,
 }
 
 TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
@@ -260,6 +283,7 @@ TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
         },
     },
     **EXPANDED_TOOL_CONTRACTS,
+    **SCIENTIFIC_TOOL_CONTRACTS,
 }
 
 

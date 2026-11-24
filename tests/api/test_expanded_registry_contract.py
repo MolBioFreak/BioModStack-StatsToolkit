@@ -40,6 +40,17 @@ EXPECTED_TOOL_IDS = {
     "quality.individuals_capability",
     "quality.process_capability",
     *NEW_TOOL_IDS,
+    "inference.binomial_exact",
+    "inference.correlation_matrix",
+    "inference.distribution_comparison",
+    "inference.hypergeometric_enrichment",
+    "inference.two_proportion_test",
+    "models.logistic_regression",
+    "multivariate.distance_clustering",
+    "multivariate.pca",
+    "ranking.classification_metrics",
+    "ranking.pareto_front",
+    "timeseries.convergence_diagnostics",
 }
 
 
@@ -58,11 +69,11 @@ def test_expanded_registry_handler_contract_sets_are_exact_and_executable() -> N
     registry_tools = {
         str(item["id"]) for item in CAPABILITY_REGISTRY if item.get("kind") == "tool"
     }
-    assert REGISTRY_VERSION == "1.1.0"
+    assert REGISTRY_VERSION == "1.2.0"
     assert registry_tools == EXPECTED_TOOL_IDS
     assert set(TOOL_HANDLERS) == EXPECTED_TOOL_IDS
     assert set(TOOL_CONTRACTS) == EXPECTED_TOOL_IDS
-    assert len(EXPECTED_TOOL_IDS) == 21
+    assert len(EXPECTED_TOOL_IDS) == 32
 
     for tool_id in sorted(EXPECTED_TOOL_IDS):
         signature = inspect.signature(TOOL_HANDLERS[tool_id])

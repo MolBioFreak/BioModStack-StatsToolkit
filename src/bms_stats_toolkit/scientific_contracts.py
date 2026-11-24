@@ -1,0 +1,298 @@
+"""Strict request schemas and executable examples for Phase 3a scientific tools."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, Final
+
+_NUMBER = {"type": "number"}
+_ALPHA = {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0}
+_BINARY_INT = {"type": "integer", "minimum": 0, "maximum": 1}
+
+
+def _obj(properties: Mapping[str, Mapping[str, Any]], required: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": dict(properties),
+        "required": list(required),
+    }
+
+
+def _num_arr(*, minimum: int = 2, maximum: int = 10_000) -> dict[str, Any]:
+    return {"type": "array", "items": _NUMBER, "minItems": minimum, "maxItems": maximum}
+
+
+SCIENTIFIC_TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
+    "inference.binomial_exact": {
+        "request_schema": _obj(
+            {
+                "successes": {"type": "integer", "minimum": 0},
+                "trials": {"type": "integer", "minimum": 1},
+                "null_probability": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0},
+                "alternative": {"type": "string", "enum": ["two-sided", "greater", "less"]},
+                "alpha": _ALPHA,
+            },
+            ("successes", "trials", "null_probability"),
+        ),
+        "example_request": {
+            "successes": 18,
+            "trials": 25,
+            "null_probability": 0.5,
+            "alternative": "greater",
+            "alpha": 0.05,
+        },
+    },
+    "inference.hypergeometric_enrichment": {
+        "request_schema": _obj(
+            {
+                "population_size": {"type": "integer", "minimum": 1},
+                "population_successes": {"type": "integer", "minimum": 0},
+                "sample_size": {"type": "integer", "minimum": 1},
+                "observed_successes": {"type": "integer", "minimum": 0},
+                "alternative": {"type": "string", "enum": ["greater", "less", "two-sided"]},
+                "alpha": _ALPHA,
+            },
+            ("population_size", "population_successes", "sample_size", "observed_successes"),
+        ),
+        "example_request": {
+            "population_size": 200,
+            "population_successes": 20,
+            "sample_size": 30,
+            "observed_successes": 8,
+            "alternative": "greater",
+            "alpha": 0.05,
+        },
+    },
+    "inference.two_proportion_test": {
+        "request_schema": _obj(
+            {
+                "successes_a": {"type": "integer", "minimum": 0},
+                "trials_a": {"type": "integer", "minimum": 1},
+                "successes_b": {"type": "integer", "minimum": 0},
+                "trials_b": {"type": "integer", "minimum": 1},
+                "method": {"type": "string", "enum": ["fisher_exact", "z_pooled"]},
+                "alternative": {"type": "string", "enum": ["two-sided", "greater", "less"]},
+                "alpha": _ALPHA,
+            },
+            ("successes_a", "trials_a", "successes_b", "trials_b"),
+        ),
+        "example_request": {
+            "successes_a": 16,
+            "trials_a": 40,
+            "successes_b": 6,
+            "trials_b": 40,
+            "method": "fisher_exact",
+            "alternative": "two-sided",
+            "alpha": 0.05,
+        },
+    },
+    "inference.correlation_matrix": {
+        "request_schema": _obj(
+            {
+                "columns": {
+                    "type": "object",
+                    "minProperties": 2,
+                    "maxProperties": 50,
+                    "additionalProperties": _num_arr(minimum=3, maximum=10_000),
+                },
+                "method": {"type": "string", "enum": ["pearson", "spearman", "kendall"]},
+                "p_adjust_method": {"type": "string", "enum": ["none", "holm", "benjamini_hochberg", "bonferroni"]},
+                "alpha": _ALPHA,
+            },
+            ("columns",),
+        ),
+        "example_request": {
+            "columns": {
+                "affinity": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                "stability": [1.2, 1.9, 3.1, 3.9, 5.2, 5.8],
+                "noise": [3.0, 1.0, 4.0, 2.0, 5.0, 1.5],
+            },
+            "method": "pearson",
+            "p_adjust_method": "benjamini_hochberg",
+            "alpha": 0.05,
+        },
+    },
+    "inference.distribution_comparison": {
+        "request_schema": _obj(
+            {
+                "mode": {"type": "string", "enum": ["continuous", "discrete"]},
+                "sample_a": _num_arr(minimum=2, maximum=10_000),
+                "sample_b": _num_arr(minimum=2, maximum=10_000),
+                "counts_a": _num_arr(minimum=2, maximum=10_000),
+                "counts_b": _num_arr(minimum=2, maximum=10_000),
+                "histogram_bins": {"type": "integer", "minimum": 2, "maximum": 200},
+                "log_base": {"type": "string", "enum": ["bits", "nats"]},
+                "alpha": _ALPHA,
+            },
+            (),
+        ),
+        "example_request": {
+            "mode": "continuous",
+            "sample_a": [1.1, 1.3, 1.5, 1.2, 1.4, 1.6],
+            "sample_b": [2.1, 2.4, 2.2, 2.5, 2.3, 2.6],
+            "histogram_bins": 10,
+            "log_base": "bits",
+            "alpha": 0.05,
+        },
+    },
+    "timeseries.convergence_diagnostics": {
+        "request_schema": _obj(
+            {
+                "values": _num_arr(minimum=12, maximum=50_000),
+                "times": _num_arr(minimum=12, maximum=50_000),
+                "max_lag": {"type": "integer", "minimum": 1, "maximum": 5000},
+                "geweke_first_frac": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0},
+                "geweke_last_frac": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0},
+                "alpha": _ALPHA,
+            },
+            ("values",),
+        ),
+        "example_request": {
+            "values": [1.0, 1.1, 0.9, 1.05, 0.95, 1.02, 0.98, 1.01, 0.99, 1.03, 0.97, 1.0, 1.02, 0.98, 1.01, 0.99],
+            "times": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0],
+            "alpha": 0.05,
+        },
+    },
+    "multivariate.distance_clustering": {
+        "request_schema": _obj(
+            {
+                "distance_matrix": {
+                    "type": "array",
+                    "minItems": 3,
+                    "maxItems": 1000,
+                    "items": _num_arr(minimum=3, maximum=1000),
+                },
+                "method": {"type": "string", "enum": ["hierarchical", "dbscan"]},
+                "linkage": {"type": "string", "enum": ["average", "complete", "single", "ward_approx"]},
+                "n_clusters": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "distance_threshold": {"type": "number", "minimum": 0.0},
+                "min_samples": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "mds_components": {"type": "integer", "minimum": 0, "maximum": 5},
+            },
+            ("distance_matrix",),
+        ),
+        "example_request": {
+            "distance_matrix": [
+                [0.0, 0.2, 0.3, 3.0, 3.1],
+                [0.2, 0.0, 0.25, 2.9, 3.0],
+                [0.3, 0.25, 0.0, 3.1, 3.2],
+                [3.0, 2.9, 3.1, 0.0, 0.2],
+                [3.1, 3.0, 3.2, 0.2, 0.0],
+            ],
+            "method": "hierarchical",
+            "linkage": "average",
+            "n_clusters": 2,
+            "mds_components": 2,
+        },
+    },
+    "multivariate.pca": {
+        "request_schema": _obj(
+            {
+                "matrix": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 5000,
+                    "items": _num_arr(minimum=1, maximum=2000),
+                },
+                "n_components": {"type": "integer", "minimum": 1, "maximum": 50},
+                "standardize": {"type": "boolean"},
+                "feature_names": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 2000},
+            },
+            ("matrix",),
+        ),
+        "example_request": {
+            "matrix": [
+                [1.0, 2.0, 0.5],
+                [2.0, 4.1, 0.4],
+                [3.0, 5.9, 0.6],
+                [4.0, 8.0, 0.3],
+                [5.0, 10.2, 0.7],
+            ],
+            "n_components": 2,
+            "standardize": False,
+        },
+    },
+    "ranking.classification_metrics": {
+        "request_schema": _obj(
+            {
+                "labels": {"type": "array", "items": _BINARY_INT, "minItems": 4, "maxItems": 50_000},
+                "scores": _num_arr(minimum=4, maximum=50_000),
+                "enrichment_fractions": {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0}, "minItems": 1, "maxItems": 20},
+                "top_k": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "maxItems": 20},
+                "alpha": _ALPHA,
+            },
+            ("labels", "scores"),
+        ),
+        "example_request": {
+            "labels": [1, 1, 1, 0, 1, 0, 0, 0],
+            "scores": [0.95, 0.85, 0.72, 0.60, 0.55, 0.30, 0.20, 0.10],
+            "enrichment_fractions": [0.25, 0.5],
+            "top_k": [2, 4],
+            "alpha": 0.05,
+        },
+    },
+    "ranking.pareto_front": {
+        "request_schema": _obj(
+            {
+                "rows": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10_000,
+                    "items": {"type": "object", "minProperties": 1, "additionalProperties": _NUMBER},
+                },
+                "objectives": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": _obj(
+                        {
+                            "key": {"type": "string", "minLength": 1},
+                            "direction": {"type": "string", "enum": ["min", "max"]},
+                            "weight": {"type": "number", "exclusiveMinimum": 0.0},
+                        },
+                        ("key", "direction"),
+                    ),
+                },
+            },
+            ("rows", "objectives"),
+        ),
+        "example_request": {
+            "rows": [
+                {"ddg": -12.0, "iptm": 0.85},
+                {"ddg": -10.0, "iptm": 0.90},
+                {"ddg": -8.0, "iptm": 0.70},
+            ],
+            "objectives": [
+                {"key": "ddg", "direction": "min", "weight": 1.0},
+                {"key": "iptm", "direction": "max", "weight": 1.0},
+            ],
+        },
+    },
+    "models.logistic_regression": {
+        "request_schema": _obj(
+            {
+                "x": {
+                    "type": "array",
+                    "minItems": 10,
+                    "maxItems": 10_000,
+                    "items": _num_arr(minimum=1, maximum=30),
+                },
+                "y": {"type": "array", "items": _BINARY_INT, "minItems": 10, "maxItems": 10_000},
+                "feature_names": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 30},
+                "fit_intercept": {"type": "boolean"},
+                "alpha": _ALPHA,
+            },
+            ("x", "y"),
+        ),
+        "example_request": {
+            "x": [[-2.0], [-1.5], [-1.0], [-0.5], [-0.2], [0.2], [0.5], [1.0], [1.5], [2.0], [2.5], [-2.5]],
+            "y": [0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0],
+            "feature_names": ["score"],
+            "fit_intercept": True,
+            "alpha": 0.05,
+        },
+    },
+}
+
+__all__ = ["SCIENTIFIC_TOOL_CONTRACTS"]

@@ -9,7 +9,7 @@ import {
 } from './analysisWorkbench'
 import { GuidedToolForm } from './GuidedToolForm'
 import { DurableApi, type RunDetail, type RunStatus } from './durableApi'
-import { DurableWorkbenchController } from './durableWorkbench'
+import { DurableWorkbenchController, readInitialRunIdFromLocation } from './durableWorkbench'
 import { nextPlatformStateAfterFailure } from './platformState'
 import { RunProvenanceReceipt } from './RunProvenanceReceipt'
 import { ScientificVisualization } from './ScientificVisualization'
@@ -146,6 +146,61 @@ const TOOL_PRESENTATION: Record<string, { label: string; family: string; short: 
     family: 'Quality engineering',
     short: 'Estimate Cp/Cpk and Pp/Ppk from consecutive subgroups.',
   },
+  'inference.binomial_exact': {
+    label: 'Exact binomial test',
+    family: 'Inference',
+    short: 'Exact binomial p-value, Clopper-Pearson CI, and fold enrichment.',
+  },
+  'inference.correlation_matrix': {
+    label: 'Correlation matrix',
+    family: 'Inference',
+    short: 'Pairwise Pearson, Spearman, or Kendall correlations with FDR adjustment.',
+  },
+  'inference.distribution_comparison': {
+    label: 'Distribution comparison',
+    family: 'Inference',
+    short: 'Compare continuous or discrete distributions via KS, Wasserstein, JS, and KL.',
+  },
+  'inference.hypergeometric_enrichment': {
+    label: 'Hypergeometric enrichment',
+    family: 'Inference',
+    short: 'Exact hypergeometric over- or under-representation enrichment test.',
+  },
+  'inference.two_proportion_test': {
+    label: 'Two-proportion test',
+    family: 'Inference',
+    short: 'Compare two proportions via Fisher exact or pooled-proportion z-test.',
+  },
+  'models.logistic_regression': {
+    label: 'Logistic regression',
+    family: 'Regression & Models',
+    short: 'Binary logistic regression with odds ratios, CIs, and ROC-AUC.',
+  },
+  'multivariate.distance_clustering': {
+    label: 'Distance clustering & MDS',
+    family: 'Multivariate',
+    short: 'Hierarchical or DBSCAN clustering on distance matrices with medoids, silhouette, and MDS.',
+  },
+  'multivariate.pca': {
+    label: 'Principal component analysis',
+    family: 'Multivariate',
+    short: 'Sign-deterministic SVD PCA scores, loadings, and explained variance.',
+  },
+  'ranking.classification_metrics': {
+    label: 'Classification & screening metrics',
+    family: 'Ranking',
+    short: 'ROC-AUC with DeLong CI, PR-AUC, Youden J, enrichment factors, and top-k recall.',
+  },
+  'ranking.pareto_front': {
+    label: 'Pareto front ranking',
+    family: 'Ranking',
+    short: 'Non-dominated Pareto front sorting, crowding distance, and desirability.',
+  },
+  'timeseries.convergence_diagnostics': {
+    label: 'Convergence diagnostics',
+    family: 'Time Series',
+    short: 'Autocorrelation time, Flyvbjerg-Petersen block SEM, Geweke z, changepoint, and drift.',
+  },
 }
 
 const FAMILY_ORDER = ['Statistical inference', 'Regression', 'Quality engineering', 'Design of experiments']
@@ -243,7 +298,7 @@ function App() {
 
   useEffect(() => {
     const unsubscribe = durableController.subscribe(setDurable)
-    void durableController.initialize(new URLSearchParams(window.location.search).get('run_id'))
+    void durableController.initialize(readInitialRunIdFromLocation())
     return () => {
       unsubscribe()
       durableController.dispose()

@@ -201,7 +201,7 @@ EXPANDED_TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
                     "minItems": 2,
                     "maxItems": MAX_VECTOR_ITEMS,
                 },
-                "method": {"type": "string", "enum": ["holm", "benjamini_hochberg"]},
+                "method": {"type": "string", "enum": ["holm", "benjamini_hochberg", "bonferroni"]},
                 "alpha": deepcopy(_ALPHA),
                 "labels": _string_list(minimum=2, maximum=MAX_VECTOR_ITEMS),
             },

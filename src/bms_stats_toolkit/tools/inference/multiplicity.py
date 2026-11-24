@@ -36,8 +36,8 @@ def adjust_p_values(
         raise ValueError("p_values must contain at most 10000 values")
     if np.any((values < 0.0) | (values > 1.0)):
         raise ValueError("p_values must be between 0 and 1 inclusive")
-    if method not in {"holm", "benjamini_hochberg"}:
-        raise ValueError("method must be 'holm' or 'benjamini_hochberg'")
+    if method not in {"holm", "benjamini_hochberg", "bonferroni"}:
+        raise ValueError("method must be 'holm', 'benjamini_hochberg', or 'bonferroni'")
     level = significance_level(alpha)
     normalized_labels = _labels(labels, expected_size=int(values.size))
 
@@ -47,6 +47,8 @@ def adjust_p_values(
     if method == "holm":
         scaled = ordered * np.arange(family_size, 0, -1, dtype=float)
         adjusted_ordered = np.maximum.accumulate(scaled)
+    elif method == "bonferroni":
+        adjusted_ordered = ordered * float(family_size)
     else:
         scaled = ordered * family_size / np.arange(1, family_size + 1, dtype=float)
         adjusted_ordered = np.minimum.accumulate(scaled[::-1])[::-1]

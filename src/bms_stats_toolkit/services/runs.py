@@ -85,6 +85,17 @@ _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
         "numpy",
         "NumPy process-capability equations",
     ),
+    "inference.binomial_exact": ("scipy", "scipy.stats.binomtest and exact Clopper-Pearson CI"),
+    "inference.correlation_matrix": ("scipy", "pairwise Pearson/Spearman/Kendall with Fisher-z CI and multiplicity adjustment"),
+    "inference.distribution_comparison": ("scipy", "KS, Wasserstein, energy, Jensen-Shannon, and KL divergence"),
+    "inference.hypergeometric_enrichment": ("scipy", "scipy.stats.hypergeom and Fisher exact enrichment"),
+    "inference.two_proportion_test": ("scipy", "Fisher exact and pooled-proportion z-test with Wilson CI"),
+    "models.logistic_regression": ("statsmodels", "statsmodels.api.Logit.fit"),
+    "multivariate.distance_clustering": ("scipy", "hierarchical/DBSCAN distance clustering, medoids, silhouette, and classical MDS"),
+    "multivariate.pca": ("numpy", "sign-deterministic SVD principal component analysis"),
+    "ranking.classification_metrics": ("numpy", "DeLong ROC-AUC CI, PR-AUC, Youden J, enrichment factors, and top-k"),
+    "ranking.pareto_front": ("numpy", "fast non-dominated sorting, crowding distance, and desirability"),
+    "timeseries.convergence_diagnostics": ("scipy", "FFT ACF, Flyvbjerg-Petersen block SEM, Geweke z, changepoint, and drift"),
 }
 
 PUBLIC_VALIDATION_MESSAGE = "The statistical request was rejected."
@@ -1045,6 +1056,54 @@ class RunService:
                         "schema": record["schema"],
                     }
                 )
+            records.append(record)
+        if not receipts:
+            summary_row = [{k: _json_safe_value(v) for k, v in result.items()}]
+            frame = pd.DataFrame.from_records(summary_row)
+            frame.insert(0, "ordinal", range(len(frame)))
+            parquet = self.artifacts.put_bytes(
+                _parquet_bytes(frame),
+                kind="table",
+                media_type="application/vnd.apache.parquet",
+            )
+            self.metadata.register_artifact(
+                parquet.as_record(workspace_id=workspace_id, run_id=run_id)
+            )
+            relation = self.analytics.materialize_run_output(
+                run_id=run_id,
+                name="summary",
+                output_type="table",
+                frame=frame,
+                parquet_sha256=parquet.sha256,
+            )
+            record = {
+                "name": "summary",
+                "type": "table",
+                "relation": relation,
+                "artifact_id": parquet.artifact_id,
+                "sha256": parquet.sha256,
+                "item_count": 1,
+                "schema": {column: str(dtype) for column, dtype in frame.dtypes.items()},
+            }
+            relation_receipt = self.analytics.verify_relation(relation, expected_rows=1)
+            if not relation_receipt["ok"]:
+                raise RuntimeError("run output relation registration failed")
+            self.metadata.record_run_output(
+                {
+                    "run_id": run_id,
+                    "output_name": "summary",
+                    "output_type": "table",
+                    "duckdb_relation_key": relation,
+                    "artifact_id": parquet.artifact_id,
+                    "sha256": parquet.sha256,
+                    "media_type": parquet.media_type,
+                    "item_count": 1,
+                    "schema": record["schema"],
+                    "schema_fingerprint": relation_receipt["schema_fingerprint"],
+                    "content_fingerprint": relation_receipt["content_fingerprint"],
+                }
+            )
+            receipts.append(parquet)
             records.append(record)
         return records, receipts
 

@@ -171,7 +171,7 @@ def test_all_allowlisted_examples_persist_without_changing_kernel_results(
 ) -> None:
     with client_for(tmp_path) as client:
         tools = client.get("/api/v1/tools").json()["tools"]
-        assert len(tools) == 21
+        assert len(tools) == 32
         run_ids: set[str] = set()
         for tool in tools:
             detail = client.get(tool["contract_url"]).json()

@@ -600,3 +600,10 @@ export class DurableWorkbenchController {
     return this.api.artifactUrl(artifactId)
   }
 }
+
+export function readInitialRunIdFromLocation(): string | null {
+  const search = typeof globalThis !== 'undefined' && 'location' in globalThis
+    ? (globalThis as { location?: { search?: string } }).location?.search ?? ''
+    : ''
+  return new URLSearchParams(search).get('run_id')
+}
