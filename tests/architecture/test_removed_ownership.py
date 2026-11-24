@@ -591,7 +591,9 @@ def test_ci_actions_and_pip_audit_are_immutably_pinned() -> None:
 def test_readme_documents_agent_callable_versioned_surface() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "The public API surface is deliberately small and versioned:" in readme
+    assert (
+        "The durable API also owns workspaces, datasets, runs and artifacts" in readme
+    )
     for path in (
         "/health/live",
         "/health/ready",
