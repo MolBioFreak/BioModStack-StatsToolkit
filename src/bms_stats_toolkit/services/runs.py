@@ -46,6 +46,14 @@ class RunAuthorityConflict(ValueError):
 
 
 _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
+    "descriptive.hierarchical_summary": (
+        "numpy",
+        "two-level stratified hierarchical summary over expected outer/inner grid",
+    ),
+    "descriptive.summary": (
+        "numpy",
+        "batched per-column descriptive summary (sample SD, type-7 quartiles, optional histogram)",
+    ),
     "doe.fit_quadratic_response_surface": (
         "statsmodels",
         "statsmodels.api.OLS.fit",
@@ -1058,7 +1066,14 @@ class RunService:
                 )
             records.append(record)
         if not receipts:
-            summary_row = [{k: _json_safe_value(v) for k, v in result.items()}]
+            summary_row = [
+                {
+                    k: canonical_json(v)
+                    if isinstance(v, (Mapping, list, tuple))
+                    else _json_safe_value(v)
+                    for k, v in result.items()
+                }
+            ]
             frame = pd.DataFrame.from_records(summary_row)
             frame.insert(0, "ordinal", range(len(frame)))
             parquet = self.artifacts.put_bytes(

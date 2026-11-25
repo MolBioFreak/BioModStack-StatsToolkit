@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 
-REGISTRY_VERSION: Final = "1.2.0"
+REGISTRY_VERSION: Final = "1.3.0"
 
 
 def _tool(tool_id: str, summary: str, entrypoint: str) -> dict[str, str]:
@@ -19,6 +19,16 @@ def _tool(tool_id: str, summary: str, entrypoint: str) -> dict[str, str]:
 
 
 _TOOL_CAPABILITIES: Final = (
+    _tool(
+        "descriptive.hierarchical_summary",
+        "Compute two-level stratified summaries over an expected (outer, inner) grid",
+        "bms_stats_toolkit.tools.descriptive.hierarchical:hierarchical_summary",
+    ),
+    _tool(
+        "descriptive.summary",
+        "Compute batched per-column descriptive statistics (sample SD, type-7 quartiles, optional histogram)",
+        "bms_stats_toolkit.tools.descriptive.summary:descriptive_summary",
+    ),
     _tool(
         "doe.fit_quadratic_response_surface",
         "Fit a quadratic response-surface model",

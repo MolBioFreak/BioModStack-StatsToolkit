@@ -53,6 +53,16 @@ type PlatformState = {
 }
 
 const TOOL_PRESENTATION: Record<string, { label: string; family: string; short: string }> = {
+  'descriptive.summary': {
+    label: 'Descriptive summary',
+    family: 'Descriptive statistics',
+    short: 'Per-column count, missingness, mean, median, sample SD, quartiles, IQR, and optional histograms.',
+  },
+  'descriptive.hierarchical_summary': {
+    label: 'Hierarchical stratified summary',
+    family: 'Descriptive statistics',
+    short: 'Two-level stratified summary over an expected (outer, inner) grid with support fractions and variance.',
+  },
   'doe.generate_design': {
     label: 'Generate experimental design',
     family: 'Design of experiments',
@@ -203,7 +213,7 @@ const TOOL_PRESENTATION: Record<string, { label: string; family: string; short: 
   },
 }
 
-const FAMILY_ORDER = ['Statistical inference', 'Regression', 'Quality engineering', 'Design of experiments']
+const FAMILY_ORDER = ['Descriptive statistics', 'Statistical inference', 'Regression', 'Quality engineering', 'Design of experiments']
 const RUN_STATUSES: RunStatus[] = [
   'accepted',
   'validating',

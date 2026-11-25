@@ -9,6 +9,8 @@ from typing import Any, Final
 
 from bms_stats_toolkit.expanded_contracts import EXPANDED_TOOL_CONTRACTS
 from bms_stats_toolkit.scientific_contracts import SCIENTIFIC_TOOL_CONTRACTS
+from bms_stats_toolkit.tools.descriptive.hierarchical import hierarchical_summary
+from bms_stats_toolkit.tools.descriptive.summary import descriptive_summary
 from bms_stats_toolkit.tools.doe.designs import generate_design
 from bms_stats_toolkit.tools.doe.response_surface import fit_quadratic_response_surface
 from bms_stats_toolkit.tools.inference.anova import (
@@ -79,6 +81,8 @@ def _object_schema(
 
 
 TOOL_HANDLERS: Final[Mapping[str, Callable[..., Any]]] = {
+    "descriptive.hierarchical_summary": hierarchical_summary,
+    "descriptive.summary": descriptive_summary,
     "doe.fit_quadratic_response_surface": fit_quadratic_response_surface,
     "doe.generate_design": generate_design,
     "inference.adjust_p_values": adjust_p_values,
@@ -293,6 +297,21 @@ def tool_contract(tool_id: str) -> Mapping[str, Any] | None:
 
 def _validate_json_value(schema: Mapping[str, Any], value: Any, *, path: str) -> None:
     expected_type = schema.get("type")
+    if isinstance(expected_type, list):
+        if value is None and "null" in expected_type:
+            return
+        non_null_types = [t for t in expected_type if t != "null"]
+        last_error: ValueError | None = None
+        for candidate_type in non_null_types:
+            candidate_schema = {**schema, "type": candidate_type}
+            try:
+                _validate_json_value(candidate_schema, value, path=path)
+                return
+            except ValueError as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise ValueError(f"{path} has unsupported type")
     if expected_type == "object":
         if not isinstance(value, dict):
             raise ValueError(f"{path} must be an object")

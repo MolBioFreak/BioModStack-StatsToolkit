@@ -22,7 +22,7 @@ from bms_stats_toolkit.persistence.metadata import SCHEMA_VERSION
 from bms_stats_toolkit.services.container import ServiceContainer
 from bms_stats_toolkit.services.runs import IdempotencyConflict
 
-MAX_EXECUTION_BODY_BYTES = 1024 * 1024
+MAX_EXECUTION_BODY_BYTES = 16 * 1024 * 1024
 MAX_MULTIPART_FIELDS = 2
 MAX_MULTIPART_FILES = 1
 MAX_MULTIPART_FIELD_BYTES = 4096

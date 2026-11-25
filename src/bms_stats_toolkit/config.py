@@ -48,7 +48,7 @@ class Settings:
     backup_root: Path = DEFAULT_BACKUP_ROOT
     source_revision: str = ""
     image_digest: str = ""
-    max_execution_body_bytes: int = 1_048_576
+    max_execution_body_bytes: int = 16_777_216
     max_upload_bytes: int = 104_857_600
     max_vector_items: int = 10_000
     max_response_surface_rows: int = 5_000
@@ -169,7 +169,7 @@ def get_settings() -> Settings:
         duckdb_path=os.environ.get("BMS_STATS_DUCKDB_PATH"),
         artifact_root=os.environ.get("BMS_STATS_ARTIFACT_ROOT"),
         max_execution_body_bytes=_integer_env(
-            "BMS_STATS_MAX_EXECUTION_BODY_BYTES", 1_048_576
+            "BMS_STATS_MAX_EXECUTION_BODY_BYTES", 16_777_216
         ),
         max_upload_bytes=_integer_env("BMS_STATS_MAX_UPLOAD_BYTES", 104_857_600),
         max_vector_items=_integer_env("BMS_STATS_MAX_VECTOR_ITEMS", 10_000),

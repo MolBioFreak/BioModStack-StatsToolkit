@@ -23,7 +23,97 @@ def _num_arr(*, minimum: int = 2, maximum: int = 10_000) -> dict[str, Any]:
     return {"type": "array", "items": _NUMBER, "minItems": minimum, "maxItems": maximum}
 
 
+_HIERARCHICAL_GRID_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "minProperties": 0,
+    "maxProperties": 500,
+    "additionalProperties": {
+        "type": "object",
+        "minProperties": 0,
+        "maxProperties": 500,
+        "additionalProperties": {"type": ["number", "boolean", "null"]},
+    },
+}
+
 SCIENTIFIC_TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
+    "descriptive.summary": {
+        "request_schema": _obj(
+            {
+                "columns": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "maxProperties": 5_000,
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {"type": ["number", "null"]},
+                        "minItems": 0,
+                        "maxItems": 100_000,
+                    },
+                },
+                "histogram_bins": {
+                    "type": ["integer", "null"],
+                    "minimum": 2,
+                    "maximum": 200,
+                },
+                "shared_bins": {"type": "boolean"},
+                "histogram_range": {
+                    "type": ["array", "null"],
+                    "items": _NUMBER,
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
+            },
+            ("columns",),
+        ),
+        "example_request": {
+            "columns": {
+                "plddt": [82.5, 88.0, 91.2, 85.4, 90.1, None],
+                "iptm": [0.72, 0.81, 0.85, 0.79, 0.84, 0.80],
+            },
+            "histogram_bins": 5,
+            "shared_bins": False,
+        },
+    },
+    "descriptive.hierarchical_summary": {
+        "request_schema": _obj(
+            {
+                "expected": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "maxProperties": 500,
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "minItems": 1,
+                        "maxItems": 500,
+                    },
+                },
+                "values": _HIERARCHICAL_GRID_SCHEMA,
+                "series": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "maxProperties": 5_000,
+                    "additionalProperties": _HIERARCHICAL_GRID_SCHEMA,
+                },
+                "value_mode": {
+                    "type": "string",
+                    "enum": ["numeric", "boolean_fraction"],
+                },
+            },
+            ("expected",),
+        ),
+        "example_request": {
+            "expected": {
+                "state_a": ["rep_1", "rep_2", "rep_3"],
+                "state_b": ["rep_1", "rep_2", "rep_3"],
+            },
+            "values": {
+                "state_a": {"rep_1": 1.2, "rep_2": 1.5, "rep_3": 1.8},
+                "state_b": {"rep_1": 2.4, "rep_2": 2.7},
+            },
+            "value_mode": "numeric",
+        },
+    },
     "inference.binomial_exact": {
         "request_schema": _obj(
             {

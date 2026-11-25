@@ -35,7 +35,12 @@ def test_environment_settings_preserve_all_existing_limits(
 
     settings = get_settings()
 
-    assert settings.max_execution_body_bytes == 1_048_576
+    assert settings.max_execution_body_bytes == 16_777_216
+
+    monkeypatch.setenv("BMS_STATS_MAX_EXECUTION_BODY_BYTES", "2097152")
+    overridden = get_settings()
+    assert overridden.max_execution_body_bytes == 2_097_152
+    monkeypatch.delenv("BMS_STATS_MAX_EXECUTION_BODY_BYTES")
     assert settings.max_upload_bytes == 104_857_600
     assert settings.max_vector_items == MAX_VECTOR_ITEMS == 10_000
     assert settings.max_response_surface_rows == MAX_DESIGN_ROWS == 5_000
