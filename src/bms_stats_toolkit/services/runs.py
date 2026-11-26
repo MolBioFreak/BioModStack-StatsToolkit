@@ -791,7 +791,9 @@ class RunService:
                         {
                             key: value
                             for key, value in result.items()
-                            if not isinstance(value, list)
+                            if value is None
+                            or isinstance(value, (bool, int, float))
+                            or (isinstance(value, str) and len(value) <= 256)
                         }
                     ),
                     "completed_at": completed_at,

@@ -129,7 +129,9 @@ class ReconciliationService:
                         {
                             key: value
                             for key, value in envelope["result"].items()
-                            if not isinstance(value, list)
+                            if value is None
+                            or isinstance(value, (bool, int, float))
+                            or (isinstance(value, str) and len(value) <= 256)
                         }
                     ),
                     "completed_at": envelope.get("completed_at"),

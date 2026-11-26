@@ -183,3 +183,29 @@ def test_unknown_newer_schema_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="newer schema"):
         metadata_class()(path, application_version="test")
+
+
+def test_list_runs_excludes_large_compact_summary_blob(tmp_path: Path) -> None:
+    store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
+    blob = '{"blob":"' + ('x' * 1_000_000) + '"}'
+    with sqlite3.connect(tmp_path / "metadata.sqlite3") as connection:
+        for idx in range(3):
+            connection.execute(
+                """
+                INSERT INTO runs(
+                    run_id, workspace_id, tool_id, tool_version, kernel_module, kernel_callable,
+                    kernel_version, engine_package, engine_version, engine_method, schema_version,
+                    status, canonical_request_hash, original_request_artifact_id, original_request_hash,
+                    normalized_request_artifact_id, normalized_request_hash, compact_summary_json,
+                    created_at, application_version, python_version, numpy_version, revision
+                ) VALUES (
+                    ?, 'ws_default', 'descriptive.hierarchical_summary', '1.0.0',
+                    'mod', 'fn', '1', 'scipy', '1', 'm', '1.0', 'completed',
+                    'a' || ?, 'art1', 'h1', 'art2', 'h2', ?, ?, 'test', '3.12', '2.0', 2
+                )
+                """,
+                (f"run_{idx}", str(idx), blob, f"2026-11-26T00:00:0{idx}Z"),
+            )
+    page = store.list_runs(limit=2)
+    assert [row["run_id"] for row in page] == ["run_2", "run_1"]
+    assert all("compact_summary_json" not in row for row in page)

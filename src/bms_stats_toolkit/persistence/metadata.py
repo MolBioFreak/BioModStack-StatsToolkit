@@ -855,7 +855,10 @@ class MetadataStore:
         parameters.extend([limit, offset])
         with self._connect(readonly=True) as connection:
             rows = connection.execute(
-                f"SELECT * FROM runs{where} ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?",
+                f"SELECT run_id, workspace_id, dataset_version_id, rerun_of_run_id, tool_id, tool_version, kernel_module, kernel_callable, kernel_version, engine_package, engine_version, engine_method, schema_version, status, idempotency_key, canonical_request_hash, original_request_artifact_id, original_request_hash, normalized_request_artifact_id, normalized_request_hash, result_artifact_id, result_hash, error_artifact_id, error_hash, started_at, completed_at, failed_at, created_at, application_version, source_revision, image_digest, python_version, numpy_version, rows_total, rows_used, rows_excluded, warning_count, error_count, revision FROM runs "
+                f"WHERE run_id IN (SELECT run_id FROM runs{where} "
+                "ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?) "
+                "ORDER BY created_at DESC, run_id DESC",
                 parameters,
             ).fetchall()
         return [dict(row) for row in rows]
