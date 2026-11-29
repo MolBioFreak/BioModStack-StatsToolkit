@@ -5,7 +5,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +36,9 @@ def adjust_p_values(
     """Adjust one bounded family of p-values without changing its input order."""
 
     values = finite_vector(p_values, name="p_values", minimum_size=2)
-    if values.size > 10_000:
-        raise ValueError("p_values must contain at most 10000 values")
+    max_items = effective_max_rows(10_000)
+    if values.size > max_items:
+        raise ValueError(f"p_values must contain at most {max_items} values")
     if np.any((values < 0.0) | (values > 1.0)):
         raise ValueError("p_values must be between 0 and 1 inclusive")
     if method not in {"holm", "benjamini_hochberg", "bonferroni"}:

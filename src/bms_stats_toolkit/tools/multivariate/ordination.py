@@ -11,6 +11,8 @@ import numpy as np
 from scipy.cluster.hierarchy import fcluster, linkage as scipy_linkage
 from scipy.spatial.distance import squareform
 
+from bms_stats_toolkit.tools._validation import effective_max_rows
+
 
 @dataclass(frozen=True, slots=True)
 class DistanceClusteringResult:
@@ -40,29 +42,52 @@ class PcaResult:
     explained_variance: list[float]
     explained_variance_ratio: list[float]
     cumulative_explained_variance_ratio: list[float]
+    plot_scores: list[list[float]] | None = None
     method_version: str = "1.0.0"
 
 
-def _validate_distance_matrix(distance_matrix: Sequence[Sequence[float]]) -> np.ndarray:
-    if not isinstance(distance_matrix, Sequence) or len(distance_matrix) < 3:
-        raise ValueError("distance_matrix must be at least 3x3")
-    n = len(distance_matrix)
-    if n > 1000:
-        raise ValueError("distance_matrix must be at most 1000x1000")
-    rows: list[list[float]] = []
-    for r in distance_matrix:
-        if not isinstance(r, Sequence) or len(r) != n:
+def _validate_distance_matrix(
+    distance_matrix: Sequence[Sequence[float]] | np.ndarray,
+) -> np.ndarray:
+    if isinstance(distance_matrix, np.ndarray):
+        if distance_matrix.ndim != 2 or distance_matrix.shape[0] < 3:
+            raise ValueError("distance_matrix must be at least 3x3")
+        n = int(distance_matrix.shape[0])
+        if n > 1000:
+            raise ValueError("distance_matrix must be at most 1000x1000")
+        if int(distance_matrix.shape[1]) != n:
             raise ValueError("distance_matrix must be square")
-        row_vals: list[float] = []
-        for v in r:
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ValueError("distance_matrix must contain numeric values")
-            fv = float(v)
-            if not math.isfinite(fv) or fv < 0.0:
-                raise ValueError("distance_matrix values must be finite and non-negative")
-            row_vals.append(fv)
-        rows.append(row_vals)
-    d = np.asarray(rows, dtype=float)
+        if distance_matrix.dtype == np.bool_ or not np.issubdtype(
+            distance_matrix.dtype, np.number
+        ):
+            raise ValueError("distance_matrix must contain numeric values")
+        d = np.asarray(distance_matrix, dtype=np.float64)
+        if not bool(np.all(np.isfinite(d))) or bool(np.any(d < 0.0)):
+            raise ValueError("distance_matrix values must be finite and non-negative")
+    else:
+        if not isinstance(distance_matrix, Sequence) or len(distance_matrix) < 3:
+            raise ValueError("distance_matrix must be at least 3x3")
+        n = len(distance_matrix)
+        if n > 1000:
+            raise ValueError("distance_matrix must be at most 1000x1000")
+        rows: list[list[float]] = []
+        for r in distance_matrix:
+            if not isinstance(r, Sequence) or len(r) != n:
+                raise ValueError("distance_matrix must be square")
+            row_vals: list[float] = []
+            for v in r:
+                if isinstance(v, (bool, np.bool_)) or not isinstance(
+                    v, (int, float, np.integer, np.floating)
+                ):
+                    raise ValueError("distance_matrix must contain numeric values")
+                fv = float(v)
+                if not math.isfinite(fv) or fv < 0.0:
+                    raise ValueError(
+                        "distance_matrix values must be finite and non-negative"
+                    )
+                row_vals.append(fv)
+            rows.append(row_vals)
+        d = np.asarray(rows, dtype=float)
     if float(np.max(np.abs(np.diag(d)))) > 1e-9:
         raise ValueError("distance_matrix diagonal must be zero")
     if float(np.max(np.abs(d - d.T))) > 1e-6:
@@ -109,7 +134,9 @@ def _silhouette_precomputed(d: np.ndarray, labels: list[int]) -> float | None:
     unique_clusters = sorted({c for c in labels if c >= 0})
     if len(unique_clusters) < 2:
         return None
-    members = {c: [i for i, lbl in enumerate(labels) if lbl == c] for c in unique_clusters}
+    members = {
+        c: [i for i, lbl in enumerate(labels) if lbl == c] for c in unique_clusters
+    }
     scores: list[float] = []
     for i, c in enumerate(labels):
         if c < 0:
@@ -119,13 +146,19 @@ def _silhouette_precomputed(d: np.ndarray, labels: list[int]) -> float | None:
             scores.append(0.0)
             continue
         a_i = float(np.sum(d[i, own])) / (len(own) - 1)
-        b_i = min(float(np.mean(d[i, members[other]])) for other in unique_clusters if other != c)
+        b_i = min(
+            float(np.mean(d[i, members[other]]))
+            for other in unique_clusters
+            if other != c
+        )
         denom = max(a_i, b_i)
         scores.append(0.0 if denom <= 0.0 else (b_i - a_i) / denom)
     return float(np.mean(scores)) if scores else None
 
 
-def _classical_mds(d: np.ndarray, n_components: int) -> tuple[list[list[float]], list[float]]:
+def _classical_mds(
+    d: np.ndarray, n_components: int
+) -> tuple[list[list[float]], list[float]]:
     if n_components <= 0:
         return [], []
     n = d.shape[0]
@@ -173,19 +206,30 @@ def distance_clustering(
     n = int(d.shape[0])
     if method not in ("hierarchical", "dbscan"):
         raise ValueError("method must be 'hierarchical' or 'dbscan'")
-    if isinstance(mds_components, bool) or not isinstance(mds_components, int) or not (0 <= mds_components <= 5):
+    if (
+        isinstance(mds_components, bool)
+        or not isinstance(mds_components, int)
+        or not (0 <= mds_components <= 5)
+    ):
         raise ValueError("mds_components must be an integer between 0 and 5")
 
     used_linkage: str | None = None
     if method == "hierarchical":
         if linkage not in ("average", "complete", "single", "ward_approx"):
-            raise ValueError("linkage must be 'average', 'complete', 'single', or 'ward_approx'")
+            raise ValueError(
+                "linkage must be 'average', 'complete', 'single', or 'ward_approx'"
+            )
         used_linkage = linkage
         scipy_method = "ward" if linkage == "ward_approx" else linkage
         condensed = squareform(d, checks=False)
         z = scipy_linkage(condensed, method=scipy_method)
         if distance_threshold is not None:
-            if isinstance(distance_threshold, bool) or not isinstance(distance_threshold, (int, float)) or not math.isfinite(float(distance_threshold)) or float(distance_threshold) < 0.0:
+            if (
+                isinstance(distance_threshold, bool)
+                or not isinstance(distance_threshold, (int, float))
+                or not math.isfinite(float(distance_threshold))
+                or float(distance_threshold) < 0.0
+            ):
                 raise ValueError("distance_threshold must be finite and non-negative")
             raw_labels = fcluster(z, t=float(distance_threshold), criterion="distance")
         else:
@@ -202,10 +246,21 @@ def distance_clustering(
             labels.append(remap[key])
     else:
         if distance_threshold is None:
-            raise ValueError("distance_threshold (eps) is required when method='dbscan'")
-        if isinstance(distance_threshold, bool) or not isinstance(distance_threshold, (int, float)) or not math.isfinite(float(distance_threshold)) or float(distance_threshold) < 0.0:
+            raise ValueError(
+                "distance_threshold (eps) is required when method='dbscan'"
+            )
+        if (
+            isinstance(distance_threshold, bool)
+            or not isinstance(distance_threshold, (int, float))
+            or not math.isfinite(float(distance_threshold))
+            or float(distance_threshold) < 0.0
+        ):
             raise ValueError("distance_threshold must be finite and non-negative")
-        if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
+        if (
+            isinstance(min_samples, bool)
+            or not isinstance(min_samples, int)
+            or min_samples < 1
+        ):
             raise ValueError("min_samples must be an integer >= 1")
         labels = _dbscan_precomputed(d, float(distance_threshold), min_samples)
 
@@ -223,13 +278,15 @@ def distance_clustering(
             mean_intra = float(np.mean(sub[iu]))
         else:
             mean_intra = 0.0
-        clusters.append({
-            "cluster_id": int(cid),
-            "size": len(members),
-            "medoid_index": medoid_index,
-            "mean_intra_distance": mean_intra,
-            "member_indices": members,
-        })
+        clusters.append(
+            {
+                "cluster_id": int(cid),
+                "size": len(members),
+                "medoid_index": medoid_index,
+                "mean_intra_distance": mean_intra,
+                "member_indices": members,
+            }
+        )
 
     sil = _silhouette_precomputed(d, labels)
     mds_coords, mds_ratios = _classical_mds(d, mds_components)
@@ -249,40 +306,65 @@ def distance_clustering(
 
 
 def pca(
-    matrix: Sequence[Sequence[float]],
+    matrix: Sequence[Sequence[float]] | np.ndarray,
     *,
     n_components: int = 2,
     standardize: bool = False,
     feature_names: Sequence[str] | None = None,
 ) -> PcaResult:
     """Compute deterministic-sign SVD PCA scores, loadings, and explained variance ratios."""
-    if not isinstance(matrix, Sequence) or len(matrix) < 2:
-        raise ValueError("matrix must have at least 2 rows")
-    n_samples = len(matrix)
-    if n_samples > 5000:
-        raise ValueError("matrix must have at most 5000 rows")
-    first_row = matrix[0]
-    if not isinstance(first_row, Sequence) or len(first_row) < 1:
-        raise ValueError("matrix must have at least 1 column")
-    n_features = len(first_row)
-    if n_features > 2000:
-        raise ValueError("matrix must have at most 2000 columns")
+    max_rows = effective_max_rows(5000)
+    if isinstance(matrix, np.ndarray):
+        if matrix.ndim != 2 or matrix.shape[0] < 2:
+            raise ValueError("matrix must have at least 2 rows")
+        n_samples = int(matrix.shape[0])
+        if n_samples > max_rows:
+            raise ValueError(f"matrix must have at most {max_rows} rows")
+        n_features = int(matrix.shape[1])
+        if n_features < 1:
+            raise ValueError("matrix must have at least 1 column")
+        if n_features > 2000:
+            raise ValueError("matrix must have at most 2000 columns")
+        if matrix.dtype == np.bool_ or not np.issubdtype(matrix.dtype, np.number):
+            raise ValueError("matrix entries must be numeric")
+        x = np.asarray(matrix, dtype=np.float64)
+        if not bool(np.all(np.isfinite(x))):
+            raise ValueError("matrix entries must be finite")
+    else:
+        if not isinstance(matrix, Sequence) or len(matrix) < 2:
+            raise ValueError("matrix must have at least 2 rows")
+        n_samples = len(matrix)
+        if n_samples > max_rows:
+            raise ValueError(f"matrix must have at most {max_rows} rows")
+        first_row = matrix[0]
+        if not isinstance(first_row, Sequence) or len(first_row) < 1:
+            raise ValueError("matrix must have at least 1 column")
+        n_features = len(first_row)
+        if n_features > 2000:
+            raise ValueError("matrix must have at most 2000 columns")
 
-    rows: list[list[float]] = []
-    for r in matrix:
-        if not isinstance(r, Sequence) or len(r) != n_features:
-            raise ValueError("matrix rows must all have the same length")
-        vals: list[float] = []
-        for v in r:
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ValueError("matrix entries must be numeric")
-            fv = float(v)
-            if not math.isfinite(fv):
-                raise ValueError("matrix entries must be finite")
-            vals.append(fv)
-        rows.append(vals)
+        rows: list[list[float]] = []
+        for r in matrix:
+            if not isinstance(r, Sequence) or len(r) != n_features:
+                raise ValueError("matrix rows must all have the same length")
+            vals: list[float] = []
+            for v in r:
+                if isinstance(v, (bool, np.bool_)) or not isinstance(
+                    v, (int, float, np.integer, np.floating)
+                ):
+                    raise ValueError("matrix entries must be numeric")
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise ValueError("matrix entries must be finite")
+                vals.append(fv)
+            rows.append(vals)
+        x = np.asarray(rows, dtype=float)
 
-    if isinstance(n_components, bool) or not isinstance(n_components, int) or n_components < 1:
+    if (
+        isinstance(n_components, bool)
+        or not isinstance(n_components, int)
+        or n_components < 1
+    ):
         raise ValueError("n_components must be an integer >= 1")
     max_k = min(n_samples, n_features)
     k = min(n_components, max_k)
@@ -290,11 +372,9 @@ def pca(
     if feature_names is not None:
         if len(feature_names) != n_features:
             raise ValueError("feature_names length must match number of columns")
-        names = [str(x) for x in feature_names]
+        names = [str(x_name) for x_name in feature_names]
     else:
         names = [f"feature_{j}" for j in range(n_features)]
-
-    x = np.asarray(rows, dtype=float)
     x_centered = x - np.mean(x, axis=0, keepdims=True)
     if standardize:
         stds = np.std(x_centered, axis=0, ddof=1)
@@ -321,18 +401,29 @@ def pca(
     evr = [float(val) for val in ratios_all[:k]]
     cum = [float(val) for val in np.cumsum(ratios_all[:k])]
 
+    plot_scores: list[list[float]] | None = None
+    if n_samples > 1000:
+        sample_idx = np.linspace(0, n_samples - 1, 1000, dtype=np.int64)
+        plot_dims = min(2, k)
+        plot_scores = [
+            [float(val) for val in row] for row in scores[sample_idx, :plot_dims]
+        ]
+    scores_out = (
+        [[float(val) for val in row] for row in scores] if n_samples <= 5000 else []
+    )
     return PcaResult(
         n_samples=n_samples,
         n_features=n_features,
         n_components=k,
         standardize=bool(standardize),
         feature_names=names,
-        scores=[[float(val) for val in row] for row in scores],
+        scores=scores_out,
         loadings=[[float(val) for val in row] for row in loadings],
         singular_values=[float(val) for val in s[:k]],
         explained_variance=ev,
         explained_variance_ratio=evr,
         cumulative_explained_variance_ratio=cum,
+        plot_scores=plot_scores,
     )
 
 

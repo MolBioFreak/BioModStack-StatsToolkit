@@ -62,6 +62,7 @@ class ServiceContainer:
             image_digest=settings.image_digest,
             datasets=datasets,
             coordination=coordination,
+            max_columnar_rows=settings.max_columnar_rows,
         )
         reconciler = ReconciliationService(
             metadata,

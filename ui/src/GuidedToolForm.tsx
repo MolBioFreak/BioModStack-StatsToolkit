@@ -6,6 +6,8 @@ import {
   type GuidedField,
   type JsonObject,
 } from './analysisWorkbench'
+import type { Dataset } from './durableApi'
+import { describeDatasetBinding, type DatasetVariableRole } from './toolCatalog'
 
 type GuidedToolFormProps = {
   toolId: string
@@ -197,6 +199,234 @@ export function GuidedToolForm({
           />
         ))}
       </div>
+    </div>
+  )
+}
+
+type DatasetBindingFormProps = {
+  toolId: string
+  schema: Record<string, unknown>
+  exampleRequest: JsonObject
+  dataset: Dataset
+  bindings: Record<string, string[]>
+  parameters: JsonObject
+  onBindingsChange: (bindings: Record<string, string[]>) => void
+  onParametersChange: (parameters: JsonObject) => void
+  onValidationError: (error: string | null) => void
+  onSwitchToDirect: () => void
+}
+
+export function DatasetBindingForm({
+  toolId,
+  schema,
+  exampleRequest,
+  dataset,
+  bindings,
+  parameters,
+  onBindingsChange,
+  onParametersChange,
+  onValidationError,
+  onSwitchToDirect,
+}: DatasetBindingFormProps) {
+  const descriptor = useMemo(
+    () => describeDatasetBinding(toolId, schema, exampleRequest),
+    [exampleRequest, schema, toolId],
+  )
+  const parameterFields = useMemo(
+    () => buildGuidedFields(toolId, descriptor.parameterSchema, parameters),
+    [descriptor.parameterSchema, parameters, toolId],
+  )
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const [manualObjectives, setManualObjectives] = useState(false)
+
+  useEffect(() => {
+    setDrafts(Object.fromEntries(parameterFields.map((field) => [field.key, String(field.value)])))
+    setFieldErrors({})
+    setManualObjectives(false)
+    onValidationError(null)
+    // Reset drafts only when tool or bound dataset changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toolId, dataset.dataset_version_id])
+
+  const updateParameterField = (field: GuidedField, source: string) => {
+    if (field.key === 'objectives') setManualObjectives(true)
+    setDrafts((current) => ({ ...current, [field.key]: source }))
+    try {
+      const next = updateGuidedRequest(parameters, field, source)
+      setFieldErrors((current) => {
+        const updated = { ...current }
+        delete updated[field.key]
+        return updated
+      })
+      onValidationError(null)
+      onParametersChange(next)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Invalid parameter value'
+      setFieldErrors((current) => ({ ...current, [field.key]: message }))
+      onValidationError(message)
+    }
+  }
+
+  const syncParetoObjectives = (nextSelectedIds: string[]) => {
+    if (toolId !== 'ranking.pareto_front' || manualObjectives) return
+    const colMap = new Map(dataset.columns.map((column) => [column.column_id, column.display_name]))
+    const generated = nextSelectedIds.map((id) => ({
+      key: colMap.get(id) ?? id,
+      direction: 'max',
+      weight: 1.0,
+    }))
+    const nextParams = { ...parameters, objectives: generated }
+    onParametersChange(nextParams)
+    setDrafts((current) => ({ ...current, objectives: JSON.stringify(generated, null, 2) }))
+  }
+
+  const setSingleColumn = (role: DatasetVariableRole, columnId: string) => {
+    const next = { ...bindings }
+    if (columnId) next[role.key] = [columnId]
+    else delete next[role.key]
+    onValidationError(null)
+    onBindingsChange(next)
+  }
+
+  const toggleMultiColumn = (role: DatasetVariableRole, columnId: string, checked: boolean) => {
+    const current = new Set(bindings[role.key] ?? [])
+    if (checked) current.add(columnId)
+    else current.delete(columnId)
+    const ordered = dataset.columns
+      .map((column) => column.column_id)
+      .filter((id) => current.has(id))
+    const next = { ...bindings }
+    if (ordered.length > 0) next[role.key] = ordered
+    else delete next[role.key]
+    onValidationError(null)
+    onBindingsChange(next)
+    if (role.key === 'rows') syncParetoObjectives(ordered)
+  }
+
+  const setAllMultiColumns = (role: DatasetVariableRole, selectAll: boolean) => {
+    const ordered = selectAll ? dataset.columns.map((column) => column.column_id) : []
+    const next = { ...bindings }
+    if (ordered.length > 0) next[role.key] = ordered
+    else delete next[role.key]
+    onValidationError(null)
+    onBindingsChange(next)
+    if (role.key === 'rows') syncParetoObjectives(ordered)
+  }
+
+  return (
+    <div className="guided-form dataset-binding-form">
+      <div className="guided-form-heading">
+        <div>
+          <p className="eyebrow">Dataset column binding</p>
+          <h4>Bind columns from {dataset.name}</h4>
+          <p>
+            Map server dataset columns directly to analysis variables ({dataset.shape.rows.toLocaleString()} rows × {dataset.shape.columns} columns · <code>{dataset.dataset_version_id}</code>).
+          </p>
+        </div>
+        <button className="secondary-button" type="button" onClick={onSwitchToDirect}>
+          Use direct guided inputs
+        </button>
+      </div>
+
+      {descriptor.roles.length === 0 ? (
+        <div className="binding-notice">
+          <p>This workflow accepts scalar or nested summary parameters directly rather than tabular dataset columns. Switch to Direct guided inputs to run it.</p>
+        </div>
+      ) : (
+        <div className="binding-roles">
+          {descriptor.roles.map((role) => {
+            const selected = bindings[role.key] ?? []
+            if (role.mode === 'single') {
+              const selectId = `bind-${role.key}`
+              return (
+                <label className="guided-field binding-role" htmlFor={selectId} key={role.key}>
+                  <span className="field-heading">
+                    <strong>{role.label}</strong>
+                    <i>{role.required ? 'Required · 1 column' : 'Optional · 1 column'}</i>
+                  </span>
+                  <select
+                    id={selectId}
+                    value={selected[0] ?? ''}
+                    onChange={(event) => setSingleColumn(role, event.target.value)}
+                  >
+                    <option value="">— Select dataset column —</option>
+                    {dataset.columns.map((column) => (
+                      <option key={column.column_id} value={column.column_id}>
+                        {column.display_name}{column.display_name !== column.column_id ? ` (${column.column_id})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {role.help ? <small>{role.help}</small> : null}
+                </label>
+              )
+            }
+            return (
+              <fieldset className="guided-field binding-role binding-role-multi" key={role.key}>
+                <legend className="field-heading">
+                  <strong>{role.label}</strong>
+                  <i>{role.required ? `Required · ${selected.length} selected` : `Optional · ${selected.length} selected`}</i>
+                </legend>
+                <div className="binding-role-actions">
+                  <button
+                    className="secondary-button binding-mini-button"
+                    type="button"
+                    onClick={() => setAllMultiColumns(role, true)}
+                  >
+                    Select all ({dataset.columns.length})
+                  </button>
+                  <button
+                    className="secondary-button binding-mini-button"
+                    type="button"
+                    onClick={() => setAllMultiColumns(role, false)}
+                    disabled={selected.length === 0}
+                  >
+                    Clear
+                  </button>
+                </div>
+                <div className="column-checklist">
+                  {dataset.columns.map((column) => {
+                    const checked = selected.includes(column.column_id)
+                    return (
+                      <label className={`column-checkbox ${checked ? 'checked' : ''}`} key={column.column_id}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(event) => toggleMultiColumn(role, column.column_id, event.target.checked)}
+                        />
+                        <span>
+                          <strong>{column.display_name}</strong>
+                          {column.display_name !== column.column_id ? <code>{column.column_id}</code> : null}
+                        </span>
+                      </label>
+                    )
+                  })}
+                </div>
+                {role.help ? <small>{role.help}</small> : null}
+              </fieldset>
+            )
+          })}
+        </div>
+      )}
+
+      {parameterFields.length > 0 ? (
+        <div className="binding-parameters">
+          <div className="binding-parameters-heading">
+            <p className="eyebrow">Method parameters</p>
+          </div>
+          <div className="guided-fields">
+            {parameterFields.map((field) => (
+              <FieldEditor
+                key={field.key}
+                field={field}
+                draft={drafts[field.key] ?? String(field.value)}
+                error={fieldErrors[field.key]}
+                onChange={(source) => updateParameterField(field, source)}
+              />
+            ))}
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }

@@ -8,7 +8,11 @@ import numpy as np
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 
 _MAX_OBSERVATIONS = 10_000
 _VALID_ALTERNATIVES = {"two_sided", "less", "greater"}
@@ -112,8 +116,9 @@ class KruskalWallisResult:
 
 def _bounded_vector(values: Iterable[float], *, name: str) -> np.ndarray:
     vector = finite_vector(values, name=name, minimum_size=2)
-    if vector.size > _MAX_OBSERVATIONS:
-        raise ValueError(f"{name} must contain at most {_MAX_OBSERVATIONS} values")
+    max_obs = effective_max_rows(_MAX_OBSERVATIONS)
+    if vector.size > max_obs:
+        raise ValueError(f"{name} must contain at most {max_obs} values")
     return vector
 
 

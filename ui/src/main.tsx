@@ -7,13 +7,21 @@ import {
   initialRequestForTool,
   type JsonObject,
 } from './analysisWorkbench'
-import { GuidedToolForm } from './GuidedToolForm'
-import { DurableApi, type RunDetail, type RunStatus } from './durableApi'
+import { DatasetBindingForm, GuidedToolForm } from './GuidedToolForm'
+import { DurableApi, type RunStatus } from './durableApi'
 import { DurableWorkbenchController, readInitialRunIdFromLocation } from './durableWorkbench'
 import { nextPlatformStateAfterFailure } from './platformState'
 import { RunProvenanceReceipt } from './RunProvenanceReceipt'
 import { ScientificVisualization } from './ScientificVisualization'
 import { installBmsThemeBridge } from './themeBridge'
+import {
+  buildDatasetRunSpec,
+  canVisualizeRun,
+  describeDatasetBinding,
+  groupToolsByFamily,
+  TOOL_PRESENTATION,
+  visualizationRequestFromRun,
+} from './toolCatalog'
 import { createLatestRequestGuard, formatJson, parseToolInput, toolApiUrl } from './toolExecution'
 
 type Dependency = { id: string; ready: boolean; detail: string }
@@ -52,168 +60,7 @@ type PlatformState = {
   catalog: ToolCatalog
 }
 
-const TOOL_PRESENTATION: Record<string, { label: string; family: string; short: string }> = {
-  'descriptive.summary': {
-    label: 'Descriptive summary',
-    family: 'Descriptive statistics',
-    short: 'Per-column count, missingness, mean, median, sample SD, quartiles, IQR, and optional histograms.',
-  },
-  'descriptive.hierarchical_summary': {
-    label: 'Hierarchical stratified summary',
-    family: 'Descriptive statistics',
-    short: 'Two-level stratified summary over an expected (outer, inner) grid with support fractions and variance.',
-  },
-  'doe.generate_design': {
-    label: 'Generate experimental design',
-    family: 'Design of experiments',
-    short: 'Create factorial, response-surface, or screening run matrices.',
-  },
-  'doe.fit_quadratic_response_surface': {
-    label: 'Fit response surface',
-    family: 'Design of experiments',
-    short: 'Model a measured response over a coded-factor design.',
-  },
-  'inference.one_sample_t': {
-    label: 'One-sample comparison',
-    family: 'Statistical inference',
-    short: 'Compare one sample mean with a reference value.',
-  },
-  'inference.paired_t': {
-    label: 'Paired comparison',
-    family: 'Statistical inference',
-    short: 'Compare matched before/after or paired measurements.',
-  },
-  'inference.welch_t': {
-    label: 'Independent-group comparison',
-    family: 'Statistical inference',
-    short: 'Compare two independent groups without assuming equal variance.',
-  },
-  'inference.one_way_anova': {
-    label: 'One-way ANOVA', family: 'Statistical inference',
-    short: 'Compare three or more groups with Welch or classical ANOVA and declared post-hoc tests.',
-  },
-  'inference.factorial_anova': {
-    label: 'Two-factor ANOVA', family: 'Statistical inference',
-    short: 'Estimate two fixed effects and their bounded interaction.',
-  },
-  'inference.repeated_measures_anova': {
-    label: 'Repeated-measures ANOVA', family: 'Statistical inference',
-    short: 'Analyze one balanced within-subject factor with sphericity diagnostics.',
-  },
-  'inference.adjust_p_values': {
-    label: 'Multiple-testing adjustment', family: 'Statistical inference',
-    short: 'Apply Holm or Benjamini–Hochberg correction to declared comparisons.',
-  },
-  'inference.mann_whitney_u': {
-    label: 'Mann–Whitney comparison', family: 'Statistical inference',
-    short: 'Compare two independent samples by ranks.',
-  },
-  'inference.wilcoxon_signed_rank': {
-    label: 'Wilcoxon paired comparison', family: 'Statistical inference',
-    short: 'Compare paired measurements by signed ranks.',
-  },
-  'inference.kruskal_wallis': {
-    label: 'Kruskal–Wallis comparison', family: 'Statistical inference',
-    short: 'Compare several groups by ranks with optional Dunn–Holm follow-up.',
-  },
-  'inference.permutation_test': {
-    label: 'Permutation test', family: 'Statistical inference',
-    short: 'Run deterministic bounded randomization inference.',
-  },
-  'inference.bootstrap_interval': {
-    label: 'Bootstrap interval', family: 'Statistical inference',
-    short: 'Estimate a deterministic bounded confidence interval.',
-  },
-  'models.simple_ols': {
-    label: 'Linear regression',
-    family: 'Regression',
-    short: 'Fit and diagnose a simple X-to-Y linear model.',
-  },
-  'models.multiple_ols': {
-    label: 'Multiple regression', family: 'Regression',
-    short: 'Fit typed numeric and categorical predictors with bounded interactions and HC3 inference.',
-  },
-  'models.linear_mixed_effects': {
-    label: 'Mixed-effects regression', family: 'Regression',
-    short: 'Fit a Gaussian grouped model with random intercepts and bounded random slopes.',
-  },
-  'models.robust_linear': {
-    label: 'Robust regression', family: 'Regression',
-    short: 'Fit an M-estimator while preserving full residual and influence diagnostics.',
-  },
-  'quality.individuals_limits': {
-    label: 'Individuals control chart',
-    family: 'Quality engineering',
-    short: 'Visualize ordered measurements against statistical control limits.',
-  },
-  'quality.individuals_capability': {
-    label: 'Individuals capability',
-    family: 'Quality engineering',
-    short: 'Estimate within/overall capability from individual observations.',
-  },
-  'quality.process_capability': {
-    label: 'Subgroup process capability',
-    family: 'Quality engineering',
-    short: 'Estimate Cp/Cpk and Pp/Ppk from consecutive subgroups.',
-  },
-  'inference.binomial_exact': {
-    label: 'Exact binomial test',
-    family: 'Inference',
-    short: 'Exact binomial p-value, Clopper-Pearson CI, and fold enrichment.',
-  },
-  'inference.correlation_matrix': {
-    label: 'Correlation matrix',
-    family: 'Inference',
-    short: 'Pairwise Pearson, Spearman, or Kendall correlations with FDR adjustment.',
-  },
-  'inference.distribution_comparison': {
-    label: 'Distribution comparison',
-    family: 'Inference',
-    short: 'Compare continuous or discrete distributions via KS, Wasserstein, JS, and KL.',
-  },
-  'inference.hypergeometric_enrichment': {
-    label: 'Hypergeometric enrichment',
-    family: 'Inference',
-    short: 'Exact hypergeometric over- or under-representation enrichment test.',
-  },
-  'inference.two_proportion_test': {
-    label: 'Two-proportion test',
-    family: 'Inference',
-    short: 'Compare two proportions via Fisher exact or pooled-proportion z-test.',
-  },
-  'models.logistic_regression': {
-    label: 'Logistic regression',
-    family: 'Regression & Models',
-    short: 'Binary logistic regression with odds ratios, CIs, and ROC-AUC.',
-  },
-  'multivariate.distance_clustering': {
-    label: 'Distance clustering & MDS',
-    family: 'Multivariate',
-    short: 'Hierarchical or DBSCAN clustering on distance matrices with medoids, silhouette, and MDS.',
-  },
-  'multivariate.pca': {
-    label: 'Principal component analysis',
-    family: 'Multivariate',
-    short: 'Sign-deterministic SVD PCA scores, loadings, and explained variance.',
-  },
-  'ranking.classification_metrics': {
-    label: 'Classification & screening metrics',
-    family: 'Ranking',
-    short: 'ROC-AUC with DeLong CI, PR-AUC, Youden J, enrichment factors, and top-k recall.',
-  },
-  'ranking.pareto_front': {
-    label: 'Pareto front ranking',
-    family: 'Ranking',
-    short: 'Non-dominated Pareto front sorting, crowding distance, and desirability.',
-  },
-  'timeseries.convergence_diagnostics': {
-    label: 'Convergence diagnostics',
-    family: 'Time Series',
-    short: 'Autocorrelation time, Flyvbjerg-Petersen block SEM, Geweke z, changepoint, and drift.',
-  },
-}
 
-const FAMILY_ORDER = ['Descriptive statistics', 'Statistical inference', 'Regression', 'Quality engineering', 'Design of experiments']
 const RUN_STATUSES: RunStatus[] = [
   'accepted',
   'validating',
@@ -236,13 +83,7 @@ async function getJson<T>(path: string): Promise<T> {
   return body
 }
 
-function isRecord(value: unknown): value is JsonObject {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
 
-function inputsFromRun(run: RunDetail | null): JsonObject | null {
-  return run?.request && isRecord(run.request.inputs) ? run.request.inputs : null
-}
 
 function displayValue(value: unknown): string {
   if (value === null || value === undefined) return '—'
@@ -303,6 +144,8 @@ function App() {
   const [workspaceDescription, setWorkspaceDescription] = useState('')
   const [datasetName, setDatasetName] = useState('')
   const [datasetFile, setDatasetFile] = useState<File | null>(null)
+  const [datasetBindings, setDatasetBindings] = useState<Record<string, string[]>>({})
+  const [datasetParameters, setDatasetParameters] = useState<JsonObject>({})
 
   useEffect(() => installBmsThemeBridge(), [])
 
@@ -398,15 +241,31 @@ function App() {
     return () => { active = false }
   }, [contractToolId, contractVersion, contractUrl, contractRetry])
 
-  const groupedTools = useMemo(() => {
-    const groups = new Map<string, ToolSummary[]>()
-    for (const family of FAMILY_ORDER) groups.set(family, [])
-    for (const tool of state?.catalog.tools ?? []) {
-      const family = TOOL_PRESENTATION[tool.id]?.family ?? 'Other'
-      groups.set(family, [...(groups.get(family) ?? []), tool])
+  const groupedTools = useMemo(() => groupToolsByFamily(state?.catalog.tools ?? []), [state])
+
+  const bindingDescriptor = useMemo(
+    () => (toolDetail ? describeDatasetBinding(toolDetail.tool.id, toolDetail.request_schema, toolDetail.example_request) : null),
+    [toolDetail],
+  )
+
+  useEffect(() => {
+    setDatasetBindings({})
+    setDatasetParameters(bindingDescriptor ? structuredClone(bindingDescriptor.initialParameters) : {})
+  }, [bindingDescriptor, durable.selectedDatasetVersionId])
+
+  const isDatasetBindingActive = Boolean(durable.selectedDatasetVersionId && durable.datasetDetail)
+  const datasetBindingBlocker = useMemo(() => {
+    if (!isDatasetBindingActive || !bindingDescriptor) return null
+    if (bindingDescriptor.roles.length === 0) {
+      return 'This workflow does not use tabular dataset columns; switch to Direct guided inputs.'
     }
-    return [...groups.entries()].filter(([, tools]) => tools.length > 0)
-  }, [state])
+    try {
+      buildDatasetRunSpec(bindingDescriptor.roles, datasetBindings, datasetParameters)
+      return null
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Complete required dataset column bindings.'
+    }
+  }, [bindingDescriptor, datasetBindings, datasetParameters, isDatasetBindingActive])
 
   const updateRequest = (request: JsonObject) => {
     setToolRequest(request)
@@ -429,14 +288,37 @@ function App() {
     if (!toolDetail || !toolRequest) return
     setToolError(null)
     try {
-      await durableController.createRun(
-        toolDetail.tool.id,
-        structuredClone(toolRequest),
-      )
+      if (isDatasetBindingActive && durable.selectedDatasetVersionId && bindingDescriptor) {
+        const { variables, parameters } = buildDatasetRunSpec(
+          bindingDescriptor.roles,
+          datasetBindings,
+          datasetParameters,
+        )
+        await durableController.createDatasetRun(
+          toolDetail.tool.id,
+          durable.selectedDatasetVersionId,
+          variables,
+          parameters,
+        )
+      } else {
+        await durableController.createRun(
+          toolDetail.tool.id,
+          structuredClone(toolRequest),
+        )
+      }
     } catch (requestError) {
       setToolError(requestError instanceof Error ? requestError.message : 'Execution failed')
     }
-  }, [durableController, toolDetail, toolRequest])
+  }, [
+    bindingDescriptor,
+    datasetBindings,
+    datasetParameters,
+    durable.selectedDatasetVersionId,
+    durableController,
+    isDatasetBindingActive,
+    toolDetail,
+    toolRequest,
+  ])
 
   const createWorkspace = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -480,12 +362,10 @@ function App() {
   const executing = durable.runStatus === 'loading'
   const presentation = selectedToolId ? TOOL_PRESENTATION[selectedToolId] : null
   const selectedRun = durable.selectedRun
-  const completedRun = selectedRun?.status === 'completed' ? selectedRun : null
-  const selectedRunInputs = inputsFromRun(selectedRun)
-  const visualization = completedRun
-    && completedRun.tool_id
-    && selectedRunInputs
-    ? buildVisualization(completedRun.tool_id, selectedRunInputs, completedRun.result)
+  const visualizableRun = canVisualizeRun(selectedRun) ? selectedRun : null
+  const visualizationRequest = visualizationRequestFromRun(visualizableRun)
+  const visualization = visualizableRun
+    ? buildVisualization(visualizableRun.tool_id, visualizationRequest, visualizableRun.result)
     : null
   const receiptTimestamp = selectedRun?.completed_at
     ?? selectedRun?.failed_at
@@ -564,8 +444,14 @@ function App() {
           <h2>Import dataset</h2>
           <label htmlFor="dataset-name">Dataset name</label>
           <input id="dataset-name" value={datasetName} onChange={(event) => setDatasetName(event.target.value)} maxLength={200} required />
-          <label htmlFor="dataset-file">CSV or TSV file</label>
-          <input id="dataset-file" type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" onChange={(event) => setDatasetFile(event.target.files?.[0] ?? null)} required />
+          <label htmlFor="dataset-file">Parquet, CSV, TSV, JSONL, or XLSX file</label>
+          <input
+            id="dataset-file"
+            type="file"
+            accept=".parquet,.csv,.tsv,.jsonl,.xlsx,application/vnd.apache.parquet,text/csv,text/tab-separated-values,application/x-ndjson,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            onChange={(event) => setDatasetFile(event.target.files?.[0] ?? null)}
+            required
+          />
           <button type="submit" disabled={!durable.activeWorkspaceId || !datasetFile || durable.datasetActionStatus === 'loading'}>
             {durable.datasetActionStatus === 'loading' ? 'Importing…' : 'Import dataset'}
           </button>
@@ -578,7 +464,7 @@ function App() {
           <div>
             <p className="eyebrow">Server versions</p>
             <h2 id="datasets-heading">Dataset library</h2>
-            <p>Dataset selection is for inspection and import only. Guided execution remains inline until explicit variable binding is available.</p>
+            <p>Select an imported dataset to bind its columns to analysis variables for server-side execution, or choose Direct guided inputs for inline entry.</p>
           </div>
           <button className="secondary-button" type="button" onClick={() => void durableController.refreshDatasets()} disabled={!durable.activeWorkspaceId || durable.datasets.status === 'loading'}>
             {durable.datasets.status === 'loading' ? 'Loading…' : 'Refresh datasets'}
@@ -625,7 +511,7 @@ function App() {
                   <ul>{durable.datasetDetail.columns.map((column) => <li key={column.column_id}><code>{column.column_id}</code><span>{column.display_name}</span></li>)}</ul>
                 </details>
               </>
-            ) : !durable.selectedDatasetVersionId ? <p className="empty-inline">Direct guided inputs are selected. Dataset binding is not available.</p> : null}
+            ) : !durable.selectedDatasetVersionId ? <p className="empty-inline">Direct guided inputs are active. Select an imported dataset above to bind columns directly to analysis variables.</p> : null}
             {durable.datasetPreview ? (
               <div className="table-scroll dataset-preview">
                 <table>
@@ -726,14 +612,14 @@ function App() {
                 </section>
               ) : null}
 
-              {visualization && selectedRunInputs && completedRun?.tool_id ? (
+              {visualization && visualizableRun ? (
                 <>
                   <ScientificVisualization model={visualization} />
                   <div className="secondary-export">
                     <div><strong>Local visualization export</strong><span>Secondary convenience export generated from the selected saved run; use Saved artifacts above as the durable source.</span></div>
                     <button className="secondary-button" type="button" onClick={() => downloadCsv(
-                      `${completedRun.tool_id}-visualization.csv`,
-                      buildAnalysisCsv(completedRun.tool_id, selectedRunInputs, completedRun.result),
+                      `${visualizableRun.tool_id}-visualization.csv`,
+                      buildAnalysisCsv(visualizableRun.tool_id, visualizationRequest, visualizableRun.result),
                     )}>Local visualization CSV (secondary)</button>
                   </div>
                 </>
@@ -747,32 +633,86 @@ function App() {
               <section id="guided-setup" className="guided-setup-section" aria-label="Configure analysis with your data">
                 <div className="custom-data-heading">
                   <p className="eyebrow">Your data</p>
-                  <h4>Enter measurements and analysis settings</h4>
-                  <p>Paste measurements directly or import CSV/TSV data. Results appear only after you explicitly run this request.</p>
+                  <h4>{isDatasetBindingActive ? 'Bind dataset columns and analysis settings' : 'Enter measurements and analysis settings'}</h4>
+                  <p>
+                    {isDatasetBindingActive
+                      ? 'Map columns from the selected dataset version to this tool and configure parameters. Results appear only after you explicitly run this request.'
+                      : 'Paste measurements directly or import CSV/TSV data. Results appear only after you explicitly run this request.'}
+                  </p>
                 </div>
-                <GuidedToolForm
-                  key={`${toolDetail.tool.id}-${formRevision}`}
-                  toolId={toolDetail.tool.id}
-                  schema={toolDetail.request_schema}
-                  request={toolRequest}
-                  onRequestChange={updateRequest}
-                  onValidationError={setToolError}
-                />
+                {isDatasetBindingActive && durable.datasetDetail ? (
+                  <DatasetBindingForm
+                    key={`bind-${toolDetail.tool.id}-${durable.datasetDetail.dataset_version_id}`}
+                    toolId={toolDetail.tool.id}
+                    schema={toolDetail.request_schema}
+                    exampleRequest={toolDetail.example_request}
+                    dataset={durable.datasetDetail}
+                    bindings={datasetBindings}
+                    parameters={datasetParameters}
+                    onBindingsChange={setDatasetBindings}
+                    onParametersChange={setDatasetParameters}
+                    onValidationError={setToolError}
+                    onSwitchToDirect={() => { void durableController.selectDataset(null) }}
+                  />
+                ) : (
+                  <GuidedToolForm
+                    key={`${toolDetail.tool.id}-${formRevision}`}
+                    toolId={toolDetail.tool.id}
+                    schema={toolDetail.request_schema}
+                    request={toolRequest}
+                    onRequestChange={updateRequest}
+                    onValidationError={setToolError}
+                  />
+                )}
 
                 <div className="run-bar">
-                  <button type="button" onClick={() => void runSelectedTool()} disabled={executing || loadingTool || !isReady || !durable.activeWorkspaceId || Boolean(toolError)}>
+                  <button
+                    type="button"
+                    onClick={() => void runSelectedTool()}
+                    disabled={
+                      executing
+                      || loadingTool
+                      || !isReady
+                      || !durable.activeWorkspaceId
+                      || Boolean(toolError)
+                      || Boolean(datasetBindingBlocker)
+                    }
+                  >
                     {executing ? 'Saving durable analysis…' : 'Run analysis'}
                   </button>
-                  <span>{isReady && durable.activeWorkspaceId ? `Creates a saved server run in ${durable.activeWorkspace?.name ?? 'the Active workspace'} from the guided inputs shown. Dataset selection remains inspection-only.` : 'Runtime and an Active workspace are required.'}</span>
+                  <span>
+                    {!isReady || !durable.activeWorkspaceId
+                      ? 'Runtime and an Active workspace are required.'
+                      : isDatasetBindingActive && durable.datasetDetail
+                        ? (datasetBindingBlocker
+                            ?? `Creates a dataset-backed server run in ${durable.activeWorkspace?.name ?? 'the Active workspace'} using ${durable.datasetDetail.name} (${durable.datasetDetail.dataset_version_id}).`)
+                        : `Creates a saved server run in ${durable.activeWorkspace?.name ?? 'the Active workspace'} from the direct guided inputs shown.`}
+                  </span>
                 </div>
               </section>
 
               <details className="advanced-panel">
                 <summary>Advanced JSON request</summary>
                 <div className="advanced-content">
-                  <p>Edit the exact machine-readable inputs only when the guided controls are insufficient.</p>
-                  <textarea id="advanced-input" aria-label="Advanced JSON request" spellCheck={false} value={advancedInput} onChange={(event) => setAdvancedInput(event.target.value)} />
-                  <div className="action-row"><button className="secondary-button" type="button" onClick={applyAdvancedJson}>Apply JSON to guided setup</button></div>
+                  {isDatasetBindingActive && durable.datasetDetail ? (
+                    <>
+                      <p>Canonical dataset-bound run payload that will be submitted to the server.</p>
+                      <pre>{formatJson({
+                        schema_version: '1.0',
+                        workspace_id: durable.activeWorkspaceId,
+                        tool_id: toolDetail.tool.id,
+                        dataset_version_id: durable.datasetDetail.dataset_version_id,
+                        variables: datasetBindings,
+                        parameters: datasetParameters,
+                      })}</pre>
+                    </>
+                  ) : (
+                    <>
+                      <p>Edit the exact machine-readable inputs only when the guided controls are insufficient.</p>
+                      <textarea id="advanced-input" aria-label="Advanced JSON request" spellCheck={false} value={advancedInput} onChange={(event) => setAdvancedInput(event.target.value)} />
+                      <div className="action-row"><button className="secondary-button" type="button" onClick={applyAdvancedJson}>Apply JSON to guided setup</button></div>
+                    </>
+                  )}
                 </div>
               </details>
 

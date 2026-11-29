@@ -227,15 +227,9 @@ class BoundedImportReader:
         finally:
             workbook.close()
 
-    def _parse_parquet(self, payload: bytes) -> pd.DataFrame:
-        if not (payload.startswith(b"PAR1") and payload.endswith(b"PAR1")):
-            raise ValueError("invalid Parquet content signature")
-        try:
-            parquet = pq.ParquetFile(pa.BufferReader(payload))
-        except Exception as exc:
-            raise ValueError(
-                "invalid, encrypted, or unsupported Parquet content"
-            ) from exc
+    def validate_parquet_file(
+        self, parquet: pq.ParquetFile, *, check_decompressed_bytes: bool = True
+    ) -> pq.FileMetaData:
         metadata = parquet.metadata
         if metadata.num_rows > self.settings.max_import_rows:
             raise ValueError("dataset exceeds configured row limit")
@@ -245,14 +239,31 @@ class BoundedImportReader:
             raise ValueError("Parquet row-group count exceeds configured limit")
         if metadata.num_rows * metadata.num_columns > self.settings.max_import_cells:
             raise ValueError("dataset exceeds configured cell allocation limit")
-        uncompressed = sum(
-            metadata.row_group(index).total_byte_size
-            for index in range(metadata.num_row_groups)
-        )
-        if uncompressed > self.settings.max_decompressed_bytes:
-            raise ValueError("Parquet decompressed bytes exceed configured limit")
+        if check_decompressed_bytes:
+            uncompressed = sum(
+                metadata.row_group(index).total_byte_size
+                for index in range(metadata.num_row_groups)
+            )
+            if uncompressed > self.settings.max_decompressed_bytes:
+                raise ValueError("Parquet decompressed bytes exceed configured limit")
         if self._arrow_nesting(parquet.schema_arrow) > self.settings.max_json_nesting:
             raise ValueError("Parquet schema nesting exceeds configured nesting limit")
+        return metadata
+
+    def read_parquet_file(self, payload: bytes) -> pq.ParquetFile:
+        if not (payload.startswith(b"PAR1") and payload.endswith(b"PAR1")):
+            raise ValueError("invalid Parquet content signature")
+        try:
+            parquet = pq.ParquetFile(pa.BufferReader(payload))
+        except Exception as exc:
+            raise ValueError(
+                "invalid, encrypted, or unsupported Parquet content"
+            ) from exc
+        self.validate_parquet_file(parquet, check_decompressed_bytes=True)
+        return parquet
+
+    def _parse_parquet(self, payload: bytes) -> pd.DataFrame:
+        parquet = self.read_parquet_file(payload)
         return parquet.read().to_pandas()
 
     @staticmethod

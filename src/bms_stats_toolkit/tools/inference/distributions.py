@@ -11,7 +11,11 @@ import scipy
 from scipy import stats
 from scipy.spatial.distance import jensenshannon
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +31,9 @@ class DistributionComparisonResult:
     total_variation_distance: float
     log_base: str
     alpha: float
+    histogram_edges: list[float] | None = None
+    histogram_a: list[int] | None = None
+    histogram_b: list[int] | None = None
     backend_package: str = "scipy"
     backend_version: str = scipy.__version__
     method_version: str = "1.0.0"
@@ -53,18 +60,26 @@ def distribution_comparison(
     if mode == "continuous":
         if sample_a is None or sample_b is None:
             raise ValueError("continuous mode requires sample_a and sample_b")
-        if isinstance(histogram_bins, bool) or not isinstance(histogram_bins, int) or not (2 <= histogram_bins <= 200):
+        if (
+            isinstance(histogram_bins, bool)
+            or not isinstance(histogram_bins, int)
+            or not (2 <= histogram_bins <= 200)
+        ):
             raise ValueError("histogram_bins must be an integer between 2 and 200")
         a = finite_vector(sample_a, name="sample_a", minimum_size=2)
         b = finite_vector(sample_b, name="sample_b", minimum_size=2)
-        if a.size > 10_000 or b.size > 10_000:
-            raise ValueError("samples must contain at most 10000 values")
+        max_rows = effective_max_rows(10_000)
+        if a.size > max_rows or b.size > max_rows:
+            raise ValueError(f"samples must contain at most {max_rows} values")
         ks = stats.ks_2samp(a, b)
         wasserstein = float(stats.wasserstein_distance(a, b))
         energy = float(stats.energy_distance(a, b))
         lo = float(min(np.min(a), np.min(b)))
         hi = float(max(np.max(a), np.max(b)))
         if hi == lo:
+            edges = np.linspace(lo - 0.5, hi + 0.5, histogram_bins + 1)
+            ha, _ = np.histogram(a, bins=edges)
+            hb, _ = np.histogram(b, bins=edges)
             js_dist = 0.0
             js_div = 0.0
             kl_ab: float | None = 0.0
@@ -95,6 +110,9 @@ def distribution_comparison(
             total_variation_distance=tvd,
             log_base=log_base,
             alpha=level,
+            histogram_edges=[float(x) for x in edges],
+            histogram_a=[int(x) for x in ha],
+            histogram_b=[int(x) for x in hb],
         )
 
     if counts_a is None or counts_b is None:

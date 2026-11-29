@@ -93,17 +93,47 @@ _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
         "numpy",
         "NumPy process-capability equations",
     ),
-    "inference.binomial_exact": ("scipy", "scipy.stats.binomtest and exact Clopper-Pearson CI"),
-    "inference.correlation_matrix": ("scipy", "pairwise Pearson/Spearman/Kendall with Fisher-z CI and multiplicity adjustment"),
-    "inference.distribution_comparison": ("scipy", "KS, Wasserstein, energy, Jensen-Shannon, and KL divergence"),
-    "inference.hypergeometric_enrichment": ("scipy", "scipy.stats.hypergeom and Fisher exact enrichment"),
-    "inference.two_proportion_test": ("scipy", "Fisher exact and pooled-proportion z-test with Wilson CI"),
+    "inference.binomial_exact": (
+        "scipy",
+        "scipy.stats.binomtest and exact Clopper-Pearson CI",
+    ),
+    "inference.correlation_matrix": (
+        "scipy",
+        "pairwise Pearson/Spearman/Kendall with Fisher-z CI and multiplicity adjustment",
+    ),
+    "inference.distribution_comparison": (
+        "scipy",
+        "KS, Wasserstein, energy, Jensen-Shannon, and KL divergence",
+    ),
+    "inference.hypergeometric_enrichment": (
+        "scipy",
+        "scipy.stats.hypergeom and Fisher exact enrichment",
+    ),
+    "inference.two_proportion_test": (
+        "scipy",
+        "Fisher exact and pooled-proportion z-test with Wilson CI",
+    ),
     "models.logistic_regression": ("statsmodels", "statsmodels.api.Logit.fit"),
-    "multivariate.distance_clustering": ("scipy", "hierarchical/DBSCAN distance clustering, medoids, silhouette, and classical MDS"),
-    "multivariate.pca": ("numpy", "sign-deterministic SVD principal component analysis"),
-    "ranking.classification_metrics": ("numpy", "DeLong ROC-AUC CI, PR-AUC, Youden J, enrichment factors, and top-k"),
-    "ranking.pareto_front": ("numpy", "fast non-dominated sorting, crowding distance, and desirability"),
-    "timeseries.convergence_diagnostics": ("scipy", "FFT ACF, Flyvbjerg-Petersen block SEM, Geweke z, changepoint, and drift"),
+    "multivariate.distance_clustering": (
+        "scipy",
+        "hierarchical/DBSCAN distance clustering, medoids, silhouette, and classical MDS",
+    ),
+    "multivariate.pca": (
+        "numpy",
+        "sign-deterministic SVD principal component analysis",
+    ),
+    "ranking.classification_metrics": (
+        "numpy",
+        "DeLong ROC-AUC CI, PR-AUC, Youden J, enrichment factors, and top-k",
+    ),
+    "ranking.pareto_front": (
+        "numpy",
+        "fast non-dominated sorting, crowding distance, and desirability",
+    ),
+    "timeseries.convergence_diagnostics": (
+        "scipy",
+        "FFT ACF, Flyvbjerg-Petersen block SEM, Geweke z, changepoint, and drift",
+    ),
 }
 
 PUBLIC_VALIDATION_MESSAGE = "The statistical request was rejected."
@@ -238,6 +268,7 @@ class RunService:
         image_digest: str,
         datasets: DatasetService | None = None,
         coordination: MutationGate | None = None,
+        max_columnar_rows: int = 5_000_000,
     ) -> None:
         self.metadata = metadata
         self.artifacts = artifacts
@@ -247,6 +278,7 @@ class RunService:
         self.image_digest = image_digest
         self.datasets = datasets
         self.coordination = coordination or MutationGate(timeout_seconds=30)
+        self.max_columnar_rows = max_columnar_rows
 
     def normalize(
         self,
@@ -262,7 +294,12 @@ class RunService:
         if self.metadata.get_workspace(workspace_id) is None:
             raise KeyError("workspace does not exist")
         supplied = dict(inputs)
-        validate_tool_request(tool_id, supplied)
+        validate_tool_request(
+            tool_id,
+            supplied,
+            is_columnar=dataset_version_id is not None,
+            max_columnar_rows=self.max_columnar_rows,
+        )
         signature = inspect.signature(TOOL_HANDLERS[tool_id])
         effective = dict(supplied)
         for name, parameter in signature.parameters.items():
@@ -276,11 +313,11 @@ class RunService:
         parameter_rows: list[dict[str, Any]] = []
         parameter_summary: dict[str, Any] = {}
         for name, value in effective.items():
-            if isinstance(value, (list, tuple, dict)):
+            if isinstance(value, (list, tuple, dict, np.ndarray)):
                 if name in origins:
                     bound_value = {
                         "dataset_version_id": dataset_version_id,
-                        "item_count": len(value),
+                        "item_count": self._value_row_count(value),
                     }
                     parameter_rows.append(
                         {
@@ -380,7 +417,25 @@ class RunService:
             dataset_version_id=dataset_version_id,
             dataset_bound=dataset_bound,
         )
-        return {"valid": True, "normalized_request": normalized, "parameters": summary}
+        response_normalized = (
+            {
+                **self._request_receipt(
+                    request,
+                    normalized=normalized,
+                    workspace_id=workspace_id,
+                    tool_id=tool_id,
+                    dataset_version_id=dataset_version_id,
+                ),
+                "fixed_choices": normalized["fixed_choices"],
+            }
+            if dataset_version_id is not None
+            else normalized
+        )
+        return {
+            "valid": True,
+            "normalized_request": response_normalized,
+            "parameters": summary,
+        }
 
     def _request_parts(
         self, request: Mapping[str, Any]
@@ -416,7 +471,34 @@ class RunService:
                 )
             if self.datasets is None:
                 raise RuntimeError("dataset service is unavailable")
-            inputs = self.datasets.resolve_variables(dataset_version_id, variables)
+            inputs = self.datasets.resolve_variables_columnar(
+                dataset_version_id, variables, tool_id=tool_id
+            )
+            if (
+                tool_id == "models.logistic_regression"
+                and "X" in inputs
+                and "x" not in inputs
+            ):
+                inputs["x"] = inputs.pop("X")
+            if (
+                tool_id == "multivariate.distance_clustering"
+                and "matrix" in inputs
+                and "distance_matrix" not in inputs
+            ):
+                inputs["distance_matrix"] = inputs.pop("matrix")
+            if tool_id == "ranking.classification_metrics":
+                if "y_true" in inputs and "labels" not in inputs:
+                    inputs["labels"] = inputs.pop("y_true")
+                if "y_score" in inputs and "scores" not in inputs:
+                    inputs["scores"] = inputs.pop("y_score")
+            if (
+                tool_id == "ranking.pareto_front"
+                and "objectives" in inputs
+                and isinstance(inputs["objectives"], dict)
+            ):
+                columnar_rows = inputs.pop("objectives")
+                if "rows" not in inputs:
+                    inputs["rows"] = columnar_rows
             dataset_bound = set(inputs)
             parameters = request.get("parameters", {})
             if not isinstance(parameters, dict):
@@ -431,6 +513,29 @@ class RunService:
                 if name not in signature.parameters:
                     raise ValueError(f"unknown parameter: {name}")
                 inputs[name] = value
+            if (
+                tool_id == "ranking.pareto_front"
+                and "rows" in inputs
+                and isinstance(inputs["rows"], dict)
+                and "objectives" not in inputs
+            ):
+                inputs["objectives"] = [
+                    {"key": key, "direction": "max", "weight": 1.0}
+                    for key in inputs["rows"].keys()
+                ]
+            if "feature_names" not in inputs:
+                if tool_id == "multivariate.pca" and "matrix" in variables:
+                    inputs["feature_names"] = self.datasets.column_display_names(
+                        dataset_version_id,
+                        [str(item) for item in variables["matrix"]],
+                    )
+                elif tool_id == "models.logistic_regression":
+                    x_cols = variables.get("x") or variables.get("X")
+                    if isinstance(x_cols, list) and x_cols:
+                        inputs["feature_names"] = self.datasets.column_display_names(
+                            dataset_version_id,
+                            [str(item) for item in x_cols],
+                        )
         if not isinstance(inputs, dict):
             raise ValueError("inputs must be an object")
         return workspace_id, tool_id, dict(inputs), dataset_version_id, dataset_bound
@@ -670,8 +775,22 @@ class RunService:
                 dataset_version_id=dataset_version_id,
                 dataset_bound=dataset_bound,
             )
+            persisted_normalized = (
+                {
+                    **self._request_receipt(
+                        request,
+                        normalized=normalized,
+                        workspace_id=workspace_id,
+                        tool_id=tool_id,
+                        dataset_version_id=dataset_version_id,
+                    ),
+                    "fixed_choices": normalized["fixed_choices"],
+                }
+                if dataset_version_id is not None
+                else normalized
+            )
             normalized_artifact = self.artifacts.put_json(
-                normalized, kind="request_normalized"
+                persisted_normalized, kind="request_normalized"
             )
             self.metadata.register_artifact(
                 normalized_artifact.as_record(workspace_id=workspace_id, run_id=run_id)
@@ -703,12 +822,18 @@ class RunService:
                 run_id=run_id,
                 workspace_id=workspace_id,
                 inputs=normalized["inputs"],
+                dataset_version_id=dataset_version_id,
             )
             run = self.metadata.transition_run(
                 run_id, "prepared", "running", actor=actor
             )
             current_status = "running"
-            result = execute_tool(tool_id, normalized["inputs"])
+            result = execute_tool(
+                tool_id,
+                normalized["inputs"],
+                is_columnar=dataset_version_id is not None,
+                max_columnar_rows=self.max_columnar_rows,
+            )
             run = self.metadata.transition_run(
                 run_id, "running", "materializing", actor=actor
             )
@@ -911,17 +1036,34 @@ class RunService:
         run_id: str,
         workspace_id: str,
         inputs: Mapping[str, Any],
+        dataset_version_id: str | None = None,
     ) -> list[ArtifactReceipt]:
         receipts: list[ArtifactReceipt] = []
         for role, value in inputs.items():
-            if not isinstance(value, (list, tuple)):
+            if isinstance(value, np.ndarray):
+                if value.ndim != 1 or (
+                    dataset_version_id is not None and value.shape[0] > 10_000
+                ):
+                    continue
+                stored_values: Any = pa.array(value)
+                item_count = int(value.shape[0])
+            elif isinstance(value, (list, tuple)):
+                if dataset_version_id is not None and len(value) > 10_000:
+                    continue
+                stored_values = [
+                    canonical_json(item)
+                    if isinstance(item, (dict, list, tuple))
+                    else item
+                    for item in value
+                ]
+                item_count = len(value)
+            else:
                 continue
-            stored_values = [
-                canonical_json(item) if isinstance(item, (dict, list, tuple)) else item
-                for item in value
-            ]
             relation = self.analytics.materialize_run_input(
-                run_id=run_id, role=role, values=stored_values
+                run_id=run_id,
+                role=role,
+                values=stored_values,
+                source_dataset_version_id=dataset_version_id,
             )
             parquet = self.artifacts.put_bytes(
                 self.analytics.export_relation_parquet(relation),
@@ -932,7 +1074,7 @@ class RunService:
                 parquet.as_record(workspace_id=workspace_id, run_id=run_id)
             )
             relation_receipt = self.analytics.verify_relation(
-                relation, expected_rows=len(value)
+                relation, expected_rows=item_count
             )
             if not relation_receipt["ok"]:
                 raise RuntimeError("run input relation registration failed")
@@ -940,11 +1082,12 @@ class RunService:
                 {
                     "run_id": run_id,
                     "logical_role": role,
-                    "source_type": "inline",
+                    "source_type": "dataset" if dataset_version_id else "inline",
+                    "dataset_version_id": dataset_version_id,
                     "duckdb_relation_key": relation,
                     "duckdb_column_key": "value",
                     "row_locator_artifact_id": parquet.artifact_id,
-                    "item_count": len(value),
+                    "item_count": item_count,
                     "content_fingerprint": relation_receipt["content_fingerprint"],
                     "schema_fingerprint": relation_receipt["schema_fingerprint"],
                     "row_locator_sha256": parquet.sha256,
@@ -979,6 +1122,13 @@ class RunService:
                 {
                     "ordinal": range(len(value)),
                     "value_json": [canonical_json(item) for item in value],
+                }
+            )
+        if not value:
+            return pd.DataFrame(
+                {
+                    "ordinal": pd.Series([], dtype="int64"),
+                    name: pd.Series([], dtype="string"),
                 }
             )
         return pd.DataFrame({"ordinal": range(len(value)), name: value})
@@ -1100,7 +1250,9 @@ class RunService:
                 "artifact_id": parquet.artifact_id,
                 "sha256": parquet.sha256,
                 "item_count": 1,
-                "schema": {column: str(dtype) for column, dtype in frame.dtypes.items()},
+                "schema": {
+                    column: str(dtype) for column, dtype in frame.dtypes.items()
+                },
             }
             relation_receipt = self.analytics.verify_relation(relation, expected_rows=1)
             if not relation_receipt["ok"]:
@@ -1141,11 +1293,46 @@ class RunService:
                 if not status["ok"]:
                     raise RuntimeError("run output relation verification failed")
 
-    @staticmethod
-    def _population_count(inputs: Mapping[str, Any]) -> int:
-        lengths = [
-            len(value) for value in inputs.values() if isinstance(value, (list, tuple))
-        ]
+    @classmethod
+    def _value_row_count(cls, value: Any) -> int:
+        if isinstance(value, np.ndarray):
+            return int(value.shape[0]) if value.ndim >= 1 else 1
+        if isinstance(value, (list, tuple)):
+            return len(value)
+        if isinstance(value, Mapping):
+            col_lengths = [
+                cls._value_row_count(item)
+                for item in value.values()
+                if isinstance(item, (np.ndarray, list, tuple))
+            ]
+            if col_lengths:
+                return max(col_lengths)
+            return len(value)
+        return 0
+
+    @classmethod
+    def _population_count(cls, inputs: Mapping[str, Any]) -> int:
+        skip_keys = {
+            "objectives",
+            "feature_names",
+            "enrichment_fractions",
+            "top_k",
+            "interactions",
+            "histogram_range",
+            "level_order",
+            "factor_a_level_order",
+            "factor_b_level_order",
+        }
+        lengths: list[int] = []
+        for key, value in inputs.items():
+            if key in skip_keys:
+                continue
+            if isinstance(value, (list, tuple, np.ndarray)):
+                lengths.append(cls._value_row_count(value))
+            elif isinstance(value, Mapping):
+                for item in value.values():
+                    if isinstance(item, (list, tuple, np.ndarray)):
+                        lengths.append(cls._value_row_count(item))
         return max(lengths, default=0)
 
     def _provenance(self, tool_id: str) -> dict[str, Any]:

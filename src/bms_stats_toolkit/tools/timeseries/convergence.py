@@ -10,7 +10,11 @@ from typing import Any
 import numpy as np
 from scipy import stats
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,12 +94,15 @@ def convergence_diagnostics(
     """Compute autocorrelation time, Flyvbjerg-Petersen block SEM, Geweke z, changepoint, and drift."""
     arr = finite_vector(values, name="values", minimum_size=12)
     n = int(arr.size)
-    if n > 50_000:
-        raise ValueError("values must contain at most 50000 items")
+    max_rows = effective_max_rows(50_000)
+    if n > max_rows:
+        raise ValueError(f"values must contain at most {max_rows} items")
     level = significance_level(alpha)
 
     if not (0.0 < geweke_first_frac < 0.5) or not (0.0 < geweke_last_frac < 0.8):
-        raise ValueError("geweke_first_frac and geweke_last_frac must be valid fractions")
+        raise ValueError(
+            "geweke_first_frac and geweke_last_frac must be valid fractions"
+        )
     if geweke_first_frac + geweke_last_frac >= 1.0:
         raise ValueError("geweke_first_frac + geweke_last_frac must be less than 1.0")
 
@@ -111,7 +118,12 @@ def convergence_diagnostics(
     if max_lag is None:
         lag_cap = min(n // 4, 500)
     else:
-        if isinstance(max_lag, bool) or not isinstance(max_lag, int) or max_lag < 1 or max_lag >= n:
+        if (
+            isinstance(max_lag, bool)
+            or not isinstance(max_lag, int)
+            or max_lag < 1
+            or max_lag >= n
+        ):
             raise ValueError("max_lag must be an integer between 1 and len(values) - 1")
         lag_cap = max_lag
 
@@ -138,12 +150,14 @@ def convergence_diagnostics(
         b_var = float(np.var(cur, ddof=1))
         b_sem = math.sqrt(b_var / n_blocks) if b_var > 0.0 else 0.0
         sem_err = b_sem / math.sqrt(2.0 * (n_blocks - 1)) if n_blocks > 1 else 0.0
-        block_curve.append({
-            "block_size": block_size,
-            "n_blocks": n_blocks,
-            "block_sem": float(b_sem),
-            "sem_error": float(sem_err),
-        })
+        block_curve.append(
+            {
+                "block_size": block_size,
+                "n_blocks": n_blocks,
+                "block_sem": float(b_sem),
+                "sem_error": float(sem_err),
+            }
+        )
         half = (n_blocks // 2) * 2
         if half < 8:
             break
@@ -151,7 +165,9 @@ def convergence_diagnostics(
         block_size *= 2
 
     if block_curve:
-        tail = [entry["block_sem"] for entry in block_curve[-min(3, len(block_curve)):]]
+        tail = [
+            entry["block_sem"] for entry in block_curve[-min(3, len(block_curve)) :]
+        ]
         block_sem = float(max(tail))
     else:
         block_sem = naive_sem
@@ -160,13 +176,17 @@ def convergence_diagnostics(
     n_last = max(2, int(round(n * geweke_last_frac)))
     first_seg = arr[:n_first]
     last_seg = arr[n - n_last :]
-    denom_var = _spectral_variance_of_mean(first_seg) + _spectral_variance_of_mean(last_seg)
+    denom_var = _spectral_variance_of_mean(first_seg) + _spectral_variance_of_mean(
+        last_seg
+    )
     if denom_var <= 0.0:
         diff = float(np.mean(first_seg) - np.mean(last_seg))
         geweke_z = 0.0 if diff == 0.0 else math.copysign(1e6, diff)
         geweke_p = 1.0 if diff == 0.0 else 0.0
     else:
-        geweke_z = float((np.mean(first_seg) - np.mean(last_seg)) / math.sqrt(denom_var))
+        geweke_z = float(
+            (np.mean(first_seg) - np.mean(last_seg)) / math.sqrt(denom_var)
+        )
         geweke_p = float(2.0 * stats.norm.sf(abs(geweke_z)))
 
     lo = max(2, int(math.floor(0.1 * n)))
@@ -178,17 +198,13 @@ def convergence_diagnostics(
     csum2 = np.concatenate(([0.0], np.cumsum(arr * arr)))
     total_sum = float(csum[-1])
     total_sum2 = float(csum2[-1])
-    best_idx = lo
-    best_sse = float("inf")
-    for idx in range(lo, hi + 1):
-        s1 = float(csum[idx])
-        s2 = total_sum - s1
-        sse1 = float(csum2[idx]) - (s1 * s1) / idx
-        sse2 = (total_sum2 - float(csum2[idx])) - (s2 * s2) / (n - idx)
-        sse = sse1 + sse2
-        if sse < best_sse:
-            best_sse = sse
-            best_idx = idx
+    idxs = np.arange(lo, hi + 1, dtype=np.int64)
+    s1_vec = csum[idxs]
+    s2_vec = total_sum - s1_vec
+    sse_vec = (csum2[idxs] - (s1_vec * s1_vec) / idxs) + (
+        (total_sum2 - csum2[idxs]) - (s2_vec * s2_vec) / (n - idxs)
+    )
+    best_idx = int(idxs[int(np.argmin(sse_vec))])
     pre_seg = arr[:best_idx]
     post_seg = arr[best_idx:]
     pre_mean = float(np.mean(pre_seg))

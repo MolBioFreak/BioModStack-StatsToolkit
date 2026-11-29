@@ -1,6 +1,7 @@
 import {
   ApiError,
   type ArtifactMetadata,
+  type CreateRunRequest,
   type Dataset,
   type DatasetPreview,
   type DurableApi,
@@ -413,6 +414,32 @@ export class DurableWorkbenchController {
   ): Promise<RunDetail | null> {
     const workspaceId = this.state.activeWorkspaceId
     if (!workspaceId) throw new Error('Select an active workspace before running an analysis.')
+    return this.submitRun({
+      workspaceId,
+      toolId,
+      inputs,
+    })
+  }
+
+  async createDatasetRun(
+    toolId: string,
+    datasetVersionId: string,
+    variables: Record<string, string[]>,
+    parameters: JsonObject = {},
+  ): Promise<RunDetail | null> {
+    const workspaceId = this.state.activeWorkspaceId
+    if (!workspaceId) throw new Error('Select an active workspace before running an analysis.')
+    return this.submitRun({
+      workspaceId,
+      toolId,
+      datasetVersionId,
+      variables,
+      parameters,
+    })
+  }
+
+  private async submitRun(payload: CreateRunRequest): Promise<RunDetail | null> {
+    const workspaceId = payload.workspaceId
     const request = this.executionLane.begin()
     this.runLane.invalidate()
     this.update({
@@ -423,11 +450,7 @@ export class DurableWorkbenchController {
       executionFailure: null,
     })
     try {
-      const run = await this.api.createRun({
-        workspaceId,
-        toolId,
-        inputs,
-      }, request.signal)
+      const run = await this.api.createRun(payload, request.signal)
       if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
       const artifactResponse = await this.api.listRunArtifacts(run.run_id, request.signal)
       if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null

@@ -13,10 +13,12 @@
     "src/platformState.ts",
     "src/toolExecution.ts",
     "src/analysisWorkbench.ts",
+    "src/toolCatalog.ts",
     "src/createRunRequest.type-test.ts",
     "src/durableApi.ts",
     "src/durableWorkbench.ts",
     "src/themeBridge.ts",
-    "src/RunProvenanceReceipt.tsx"
+    "src/RunProvenanceReceipt.tsx",
+    "src/ScientificVisualization.tsx"
   ]
 }

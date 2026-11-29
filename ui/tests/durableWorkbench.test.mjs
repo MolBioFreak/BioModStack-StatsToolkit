@@ -281,6 +281,53 @@ test('selected dataset inspection never masquerades inline guided values as data
   }])
 })
 
+test('dataset-bound execution submits a canonical DatasetCreateRunRequest without inline inputs', async () => {
+  const calls = []
+  const created = parseRunResponse(fixture('run-completed-dataset.json'))
+  const controller = new DurableWorkbenchController(baseApi({
+    createRun: async (input) => {
+      calls.push(['create', input])
+      return created
+    },
+    listRunArtifacts: async (runId) => {
+      calls.push(['artifacts', runId])
+      return {
+        run_id: runId,
+        artifacts: [{ artifact_id: 'art_ds', kind: 'result', media_type: 'application/json', sha256: 'c'.repeat(64), size_bytes: 42 }],
+      }
+    },
+    listRuns: async ({ workspaceId, offset, limit }) => {
+      calls.push(['history', workspaceId])
+      return { offset, limit, runs: [runSummary(created.run_id, workspaceId, created.tool_id)] }
+    },
+  }))
+  await controller.initialize()
+  calls.length = 0
+
+  const selected = await controller.createDatasetRun(
+    'models.simple_ols',
+    'dsv_regression_fixture',
+    { x_values: ['col_x_fixture'], y_values: ['col_y_fixture'] },
+    { missing_policy: 'error' },
+  )
+
+  assert.equal(selected.run_id, 'run_completed_dataset_fixture')
+  assert.equal(controller.snapshot.selectedRun.dataset_version_id, 'dsv_regression_fixture')
+  assert.equal(controller.snapshot.runArtifacts[0].artifact_id, 'art_ds')
+  assert.deepEqual(calls, [
+    ['create', {
+      workspaceId: 'ws_default',
+      toolId: 'models.simple_ols',
+      datasetVersionId: 'dsv_regression_fixture',
+      variables: { x_values: ['col_x_fixture'], y_values: ['col_y_fixture'] },
+      parameters: { missing_policy: 'error' },
+    }],
+    ['artifacts', 'run_completed_dataset_fixture'],
+    ['history', 'ws_default'],
+  ])
+  assert.equal('inputs' in calls[0][1], false)
+})
+
 test('guided durable rejection retains run identity status and safe message', async () => {
   const rejection = new ApiError('zero variance is not valid', 422, {
     run_id: 'run_rejected',

@@ -974,15 +974,20 @@ class PortableWorkspaceService:
                 normalized = artifact_json(normalized_id)
                 raw_inputs = original.get("inputs")
                 if isinstance(raw_inputs, dict):
-                    inputs = raw_inputs
-                else:
-                    normalized_inputs = normalized.get("inputs")
+                    canonical_request = {
+                        "schema_version": "1.0",
+                        "workspace_id": run["workspace_id"],
+                        "dataset_version_id": run["dataset_version_id"],
+                        "tool_id": run["tool_id"],
+                        "inputs": raw_inputs,
+                        "rerun_of_run_id": run["rerun_of_run_id"],
+                    }
+                elif isinstance(normalized.get("inputs"), dict):
+                    normalized_inputs = normalized["inputs"]
                     raw_parameters = original.get("parameters", {})
                     fixed_choices = normalized.get("fixed_choices", {})
-                    if (
-                        not isinstance(normalized_inputs, dict)
-                        or not isinstance(raw_parameters, dict)
-                        or not isinstance(fixed_choices, dict)
+                    if not isinstance(raw_parameters, dict) or not isinstance(
+                        fixed_choices, dict
                     ):
                         raise ValueError(
                             "portable canonical request inputs cannot be reconstructed"
@@ -1004,14 +1009,32 @@ class PortableWorkspaceService:
                     inputs = {
                         name: normalized_inputs[name] for name in sorted(selected)
                     }
-                canonical_request = {
-                    "schema_version": "1.0",
-                    "workspace_id": run["workspace_id"],
-                    "dataset_version_id": run["dataset_version_id"],
-                    "tool_id": run["tool_id"],
-                    "inputs": inputs,
-                    "rerun_of_run_id": run["rerun_of_run_id"],
-                }
+                    canonical_request = {
+                        "schema_version": "1.0",
+                        "workspace_id": run["workspace_id"],
+                        "dataset_version_id": run["dataset_version_id"],
+                        "tool_id": run["tool_id"],
+                        "inputs": inputs,
+                        "rerun_of_run_id": run["rerun_of_run_id"],
+                    }
+                else:
+                    raw_variables = original.get("variables")
+                    raw_parameters = original.get("parameters", {})
+                    if not isinstance(raw_variables, dict) or not isinstance(
+                        raw_parameters, dict
+                    ):
+                        raise ValueError(
+                            "portable canonical request inputs cannot be reconstructed"
+                        )
+                    canonical_request = {
+                        "schema_version": "1.0",
+                        "workspace_id": run["workspace_id"],
+                        "dataset_version_id": run["dataset_version_id"],
+                        "tool_id": run["tool_id"],
+                        "rerun_of_run_id": run["rerun_of_run_id"],
+                        "variables": dict(raw_variables),
+                        "parameters": dict(raw_parameters),
+                    }
                 canonical_hash = _sha256(_json_bytes(canonical_request))
             run["canonical_request_hash"] = canonical_hash
             request_hashes[run_id] = canonical_hash

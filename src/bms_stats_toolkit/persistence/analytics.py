@@ -275,6 +275,8 @@ class AnalyticsStore:
             table = pa.Table.from_arrays(
                 [
                     pa.array(column.to_pylist(), type=column.type)
+                    if column.null_count
+                    else column
                     for column in table.columns
                 ],
                 schema=table.schema,
@@ -457,21 +459,27 @@ class AnalyticsStore:
         *,
         run_id: str,
         role: str,
-        values: list[Any],
+        values: Sequence[Any] | pa.Array | pa.ChunkedArray | Any,
         row_locators: list[str] | None = None,
         source_dataset_version_id: str | None = None,
     ) -> str:
+        value_count = len(values)
         if row_locators is None:
-            row_locators = [f"{run_id}:{role}:{index}" for index in range(len(values))]
-        if len(row_locators) != len(values):
+            row_locators = [f"{run_id}:{role}:{index}" for index in range(value_count)]
+        if len(row_locators) != value_count:
             raise ValueError("row locator count must equal value count")
+        value_col = (
+            values
+            if isinstance(values, (pa.Array, pa.ChunkedArray))
+            else pa.array(values)
+        )
         table = pa.table(
             {
-                "run_id": [run_id] * len(values),
-                "role": [role] * len(values),
-                "ordinal": list(range(len(values))),
+                "run_id": [run_id] * value_count,
+                "role": [role] * value_count,
+                "ordinal": list(range(value_count)),
                 "row_locator": row_locators,
-                "value": values,
+                "value": value_col,
             }
         )
         relation = self._relation("ri", run_id, role)
@@ -545,6 +553,37 @@ class AnalyticsStore:
             [relation, relation, relation],
         ).fetchone()
         return row is not None
+
+    def read_columns_arrow(
+        self,
+        relation: str,
+        columns: Sequence[str],
+    ) -> pa.Table:
+        """Read selected approved columns from a registered relation as an Arrow table."""
+        if not columns:
+            raise ValueError("at least one column must be requested")
+        with self._lock:
+            if not self._known_relation(relation):
+                raise KeyError("unknown analytical relation")
+            described = [
+                str(item[0])
+                for item in self._connection.sql(
+                    f"DESCRIBE {self._quoted(relation)}"
+                ).fetchall()
+            ]
+            approved = frozenset(described)
+            projected = ",".join(
+                self._quoted_approved_column(str(column), approved)
+                for column in columns
+            )
+            order = ""
+            for candidate in ("ordinal", "row_locator"):
+                if candidate in approved:
+                    order = f" ORDER BY {self._quoted(candidate)}"
+                    break
+            return self._connection.sql(
+                f"SELECT {projected} FROM {self._quoted(relation)}{order}"
+            ).to_arrow_table()
 
     def query_relation(
         self,

@@ -8,6 +8,10 @@ import math
 from typing import Any, Final
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from bms_stats_toolkit.tools._validation import effective_max_rows
 
 MAX_DESCRIPTIVE_VECTOR_ITEMS: Final = 100_000
 MAX_DESCRIPTIVE_COLUMNS: Final = 5_000
@@ -33,7 +37,9 @@ class DescriptiveSummaryResult:
 def _validate_histogram_bins(histogram_bins: int | None) -> int | None:
     if histogram_bins is None:
         return None
-    if isinstance(histogram_bins, (bool, np.bool_)) or not isinstance(histogram_bins, int):
+    if isinstance(histogram_bins, (bool, np.bool_)) or not isinstance(
+        histogram_bins, int
+    ):
         raise ValueError("histogram_bins must be an integer between 2 and 200")
     if not (MIN_HISTOGRAM_BINS <= histogram_bins <= MAX_HISTOGRAM_BINS):
         raise ValueError("histogram_bins must be an integer between 2 and 200")
@@ -47,7 +53,9 @@ def _validate_histogram_range(
         return None
     raw = list(histogram_range)
     if len(raw) != 2:
-        raise ValueError("histogram_range must contain exactly two finite numbers [min, max]")
+        raise ValueError(
+            "histogram_range must contain exactly two finite numbers [min, max]"
+        )
     bounds: list[float] = []
     for idx, item in enumerate(raw):
         if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, float)):
@@ -57,7 +65,9 @@ def _validate_histogram_range(
             raise ValueError(f"histogram_range[{idx}] must be a finite number")
         bounds.append(val)
     if bounds[0] >= bounds[1]:
-        raise ValueError("histogram_range[0] must be strictly less than histogram_range[1]")
+        raise ValueError(
+            "histogram_range[0] must be strictly less than histogram_range[1]"
+        )
     return bounds[0], bounds[1]
 
 
@@ -72,7 +82,9 @@ def descriptive_summary(
     if not isinstance(columns, Mapping) or len(columns) < 1:
         raise ValueError("columns must contain at least 1 named column")
     if len(columns) > MAX_DESCRIPTIVE_COLUMNS:
-        raise ValueError(f"columns must contain at most {MAX_DESCRIPTIVE_COLUMNS} columns")
+        raise ValueError(
+            f"columns must contain at most {MAX_DESCRIPTIVE_COLUMNS} columns"
+        )
     if not isinstance(shared_bins, bool):
         raise ValueError("shared_bins must be a boolean")
     bins = _validate_histogram_bins(histogram_bins)
@@ -81,22 +93,103 @@ def descriptive_summary(
         raise ValueError("histogram_range requires histogram_bins to be set")
 
     keys = tuple(str(key) for key in columns.keys())
+    max_vec_items = effective_max_rows(MAX_DESCRIPTIVE_VECTOR_ITEMS)
+    max_total_items = (
+        max(MAX_DESCRIPTIVE_TOTAL_ITEMS, max_vec_items * max(1, len(keys)))
+        if max_vec_items > MAX_DESCRIPTIVE_VECTOR_ITEMS
+        else MAX_DESCRIPTIVE_TOTAL_ITEMS
+    )
     parsed: dict[str, tuple[np.ndarray, int, int, int]] = {}
     total_items = 0
 
     for key in keys:
         raw_iterable = columns[key]
-        if isinstance(raw_iterable, (str, bytes)) or not isinstance(raw_iterable, Iterable):
+        if isinstance(raw_iterable, (pa.Array, pa.ChunkedArray)):
+            n_col = len(raw_iterable)
+            if n_col > max_vec_items:
+                raise ValueError(
+                    f"columns.{key} must contain at most {max_vec_items} items"
+                )
+            total_items += n_col
+            if total_items > max_total_items:
+                raise ValueError(
+                    f"columns total item count must not exceed {max_total_items}"
+                )
+            if pa.types.is_boolean(raw_iterable.type) or not (
+                pa.types.is_integer(raw_iterable.type)
+                or pa.types.is_floating(raw_iterable.type)
+                or pa.types.is_decimal(raw_iterable.type)
+            ):
+                raise ValueError(f"columns.{key} must contain numeric values or null")
+            missing_count = int(raw_iterable.null_count)
+            non_null = pc.drop_null(raw_iterable)
+            if len(non_null) == 0:
+                parsed[key] = (np.empty(0, dtype=np.float64), n_col, missing_count, 0)
+            else:
+                f_arr = pc.cast(non_null, pa.float64()).to_numpy(zero_copy_only=False)
+                finite_mask = np.isfinite(f_arr)
+                non_finite_count = int(f_arr.size - int(np.sum(finite_mask)))
+                parsed[key] = (
+                    np.ascontiguousarray(f_arr[finite_mask], dtype=np.float64),
+                    n_col,
+                    missing_count,
+                    non_finite_count,
+                )
+            continue
+        if isinstance(raw_iterable, np.ndarray):
+            if raw_iterable.ndim != 1:
+                raise ValueError(
+                    f"columns.{key} must be a 1D array of numbers or nulls"
+                )
+            n_col = int(raw_iterable.shape[0])
+            if n_col > max_vec_items:
+                raise ValueError(
+                    f"columns.{key} must contain at most {max_vec_items} items"
+                )
+            total_items += n_col
+            if total_items > max_total_items:
+                raise ValueError(
+                    f"columns total item count must not exceed {max_total_items}"
+                )
+            if raw_iterable.dtype == np.bool_ or np.issubdtype(
+                raw_iterable.dtype, np.bool_
+            ):
+                raise ValueError(f"columns.{key} must contain numeric values or null")
+            if np.issubdtype(raw_iterable.dtype, np.integer):
+                parsed[key] = (
+                    np.ascontiguousarray(raw_iterable, dtype=np.float64),
+                    n_col,
+                    0,
+                    0,
+                )
+                continue
+            if np.issubdtype(raw_iterable.dtype, np.floating):
+                f_arr = np.asarray(raw_iterable, dtype=np.float64)
+                nan_mask = np.isnan(f_arr)
+                inf_mask = np.isinf(f_arr)
+                finite_mask = ~(nan_mask | inf_mask)
+                parsed[key] = (
+                    np.ascontiguousarray(f_arr[finite_mask], dtype=np.float64),
+                    n_col,
+                    int(np.sum(nan_mask)),
+                    int(np.sum(inf_mask)),
+                )
+                continue
+            if raw_iterable.dtype != object:
+                raise ValueError(f"columns.{key} must contain numeric values or null")
+        if isinstance(raw_iterable, (str, bytes)) or not isinstance(
+            raw_iterable, Iterable
+        ):
             raise ValueError(f"columns.{key} must be a list of numbers or nulls")
         raw_values = list(raw_iterable)
-        if len(raw_values) > MAX_DESCRIPTIVE_VECTOR_ITEMS:
+        if len(raw_values) > max_vec_items:
             raise ValueError(
-                f"columns.{key} must contain at most {MAX_DESCRIPTIVE_VECTOR_ITEMS} items"
+                f"columns.{key} must contain at most {max_vec_items} items"
             )
         total_items += len(raw_values)
-        if total_items > MAX_DESCRIPTIVE_TOTAL_ITEMS:
+        if total_items > max_total_items:
             raise ValueError(
-                f"columns total item count must not exceed {MAX_DESCRIPTIVE_TOTAL_ITEMS}"
+                f"columns total item count must not exceed {max_total_items}"
             )
         finite_vals: list[float] = []
         missing_count = 0

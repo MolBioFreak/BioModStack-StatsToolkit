@@ -495,6 +495,43 @@ def create_app(
                 body, _ = await json_object(
                     request, maximum=configured.max_upload_bytes
                 )
+                has_records = "records" in body
+                has_local = "local_path" in body or "expected_sha256" in body
+                if has_records and has_local:
+                    raise ValueError("records and local_path are mutually exclusive")
+                if has_local:
+                    if set(body) - {
+                        "workspace_id",
+                        "name",
+                        "local_path",
+                        "expected_sha256",
+                    }:
+                        raise ValueError("unknown local parquet dataset field")
+                    local_path = body.get("local_path")
+                    expected_sha256 = body.get("expected_sha256")
+                    if not isinstance(local_path, str) or not local_path:
+                        raise ValueError("local_path must be a non-empty string")
+                    if not isinstance(expected_sha256, str) or not expected_sha256:
+                        raise ValueError(
+                            "expected_sha256 must be a 64-character hex string"
+                        )
+                    workspace_id = body.get("workspace_id", "ws_default")
+                    if not isinstance(workspace_id, str) or not workspace_id:
+                        raise ValueError("workspace_id must be a non-empty string")
+                    raw_name = body.get("name")
+                    if raw_name is not None and not isinstance(raw_name, str):
+                        raise ValueError("name must be a string")
+                    result = current.datasets.register_local_parquet(
+                        workspace_id=workspace_id,
+                        name=raw_name or "Local Parquet dataset",
+                        local_path=local_path,
+                        expected_sha256=expected_sha256,
+                    )
+                    result["source"] = {
+                        "kind": "local_parquet",
+                        "sha256": result["parquet"]["sha256"],
+                    }
+                    return result
                 if set(body) - {"workspace_id", "name", "records"}:
                     raise ValueError("unknown inline dataset field")
                 records = body.get("records")
@@ -598,6 +635,8 @@ def create_app(
             return require_services().datasets.profile(version_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @application.post("/api/v1/datasets/{version_id}/transform", status_code=201)
     async def transform_dataset(version_id: str, request: Request) -> dict[str, Any]:

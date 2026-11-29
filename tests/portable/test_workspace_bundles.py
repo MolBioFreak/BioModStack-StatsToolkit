@@ -396,32 +396,24 @@ def test_self_import_reconciles_every_durable_identity_and_rewrites_payloads(
                 services.artifacts.read_verified(original_artifact)
             )
             if "inputs" in original_request:
-                canonical_inputs = original_request["inputs"]
-            else:
-                normalized_artifact = artifacts_by_id[
-                    str(run_row["normalized_request_artifact_id"])
-                ]
-                normalized_request = json.loads(
-                    services.artifacts.read_verified(normalized_artifact)
-                )
-                selected = set(original_request["parameters"])
-                selected.update(
-                    str(parameter["name"])
-                    for parameter in parameters_by_run[mapped_run_id]
-                    if parameter["source"] == "dataset_bound"
-                )
-                canonical_inputs = {
-                    name: normalized_request["inputs"][name]
-                    for name in sorted(selected)
+                canonical_request = {
+                    "schema_version": "1.0",
+                    "workspace_id": target_workspace_id,
+                    "dataset_version_id": run_row["dataset_version_id"],
+                    "tool_id": run_row["tool_id"],
+                    "inputs": original_request["inputs"],
+                    "rerun_of_run_id": run_row["rerun_of_run_id"],
                 }
-            canonical_request = {
-                "schema_version": "1.0",
-                "workspace_id": target_workspace_id,
-                "dataset_version_id": run_row["dataset_version_id"],
-                "tool_id": run_row["tool_id"],
-                "inputs": canonical_inputs,
-                "rerun_of_run_id": run_row["rerun_of_run_id"],
-            }
+            else:
+                canonical_request = {
+                    "schema_version": "1.0",
+                    "workspace_id": target_workspace_id,
+                    "dataset_version_id": run_row["dataset_version_id"],
+                    "tool_id": run_row["tool_id"],
+                    "rerun_of_run_id": run_row["rerun_of_run_id"],
+                    "variables": dict(original_request["variables"]),
+                    "parameters": dict(original_request.get("parameters", {})),
+                }
             assert (
                 run_row["canonical_request_hash"]
                 == hashlib.sha256(

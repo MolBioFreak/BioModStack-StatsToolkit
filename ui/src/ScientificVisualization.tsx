@@ -1,4 +1,4 @@
-import type { VisualizationMetric, VisualizationModel, VisualizationPanel } from './analysisWorkbench'
+import type { VisualizationMetric, VisualizationModel, VisualizationPanel } from './analysisWorkbench.js'
 
 type Point = { x: number; y: number; flagged?: boolean; run?: number; index?: number }
 type ReferenceLine = { axis?: string; value: number; label: string }
@@ -88,12 +88,16 @@ function XYChart({
   xLabel,
   yLabel,
   identity = false,
+  xDomainOverride,
+  yDomainOverride,
 }: {
-  series: Array<{ label: string; points: Point[]; line?: boolean; color?: string }>
+  series: Array<{ label: string; points: Point[]; line?: boolean; color?: string; preserveOrder?: boolean; showPoints?: boolean }>
   referenceLines?: ReferenceLine[]
   xLabel?: string
   yLabel?: string
   identity?: boolean
+  xDomainOverride?: [number, number]
+  yDomainOverride?: [number, number]
 }) {
   const points = series.flatMap((item) => item.points)
   const xValues = points.map((point) => point.x)
@@ -102,13 +106,13 @@ function XYChart({
     if (reference.axis === 'x') xValues.push(reference.value)
     else yValues.push(reference.value)
   }
-  if (identity) {
+  if (identity && !xDomainOverride && !yDomainOverride) {
     const combined = [...xValues, ...yValues]
     xValues.push(...combined)
     yValues.push(...combined)
   }
-  const xDomain = extent(xValues)
-  const yDomain = extent(yValues)
+  const xDomain = xDomainOverride ?? extent(xValues)
+  const yDomain = yDomainOverride ?? extent(yValues)
   const x = (value: number) => scale(value, xDomain, [MARGIN.left, WIDTH - MARGIN.right])
   const y = (value: number) => scale(value, yDomain, [HEIGHT - MARGIN.bottom, MARGIN.top])
   return (
@@ -131,23 +135,25 @@ function XYChart({
             <text x={WIDTH - MARGIN.right - 4} y={y(reference.value) - 6} textAnchor="end">{reference.label}</text>
           </g>
         ))}
-        {identity ? <line className="identity-line" x1={x(xDomain[0])} y1={y(xDomain[0])} x2={x(xDomain[1])} y2={y(xDomain[1])} /> : null}
+        {identity ? <line className="identity-line" x1={x(xDomain[0])} y1={y(yDomain[0])} x2={x(xDomain[1])} y2={y(yDomain[1])} /> : null}
         {series.map((item, index) => {
           const color = item.color ?? COLORS[index % COLORS.length]
-          const ordered = [...item.points].sort((left, right) => left.x - right.x)
+          const ordered = item.preserveOrder ? item.points : [...item.points].sort((left, right) => left.x - right.x)
+          const showPoints = item.showPoints ?? (item.points.length <= 60 || !item.line)
+          const radius = item.points.length > 80 ? 3 : 4.5
           return (
             <g key={item.label}>
               {item.line && ordered.length > 1 ? (
                 <polyline className="chart-line" style={{ stroke: color }} points={ordered.map((point) => `${x(point.x)},${y(point.y)}`).join(' ')} />
               ) : null}
-              {item.points.map((point, pointIndex) => (
+              {showPoints ? item.points.map((point, pointIndex) => (
                 <circle
                   className={point.flagged ? 'chart-point flagged' : 'chart-point'}
                   style={{ fill: point.flagged ? 'var(--error)' : color }}
                   key={`${point.x}-${point.y}-${pointIndex}`}
-                  cx={x(point.x)} cy={y(point.y)} r={point.flagged ? 6 : 4.5}
+                  cx={x(point.x)} cy={y(point.y)} r={point.flagged ? 6 : radius}
                 ><title>{`${item.label}: (${labelNumber(point.x)}, ${labelNumber(point.y)})${point.flagged ? ' — flagged' : ''}`}</title></circle>
-              ))}
+              )) : null}
             </g>
           )
         })}
@@ -159,7 +165,11 @@ function XYChart({
 function DistributionPanel({ panel }: { panel: VisualizationPanel }) {
   const groups = asArray(panel.groups).map(asObject)
   const references = asArray(panel.referenceLines).map(asObject)
-  const allValues = groups.flatMap((group) => asArray(group.values).map(numeric).filter((value): value is number => value !== null))
+  const allValues = groups.flatMap((group) => {
+    const vals = asArray(group.values).map(numeric).filter((value): value is number => value !== null)
+    const meanVal = numeric(group.mean)
+    return meanVal !== null ? [...vals, meanVal] : vals
+  })
   references.forEach((reference) => {
     const value = numeric(reference.value)
     if (value !== null) allValues.push(value)
@@ -319,6 +329,564 @@ function CoefficientPanel({ panel }: { panel: VisualizationPanel }) {
   </svg>
 }
 
+function HistogramGridPanel({ panel }: { panel: VisualizationPanel }) {
+  const histograms = asArray(panel.histograms).map(asObject)
+  const w = 360
+  const h = 190
+  const m = { left: 42, right: 16, top: 20, bottom: 32 }
+  return (
+    <div className="histogram-grid">
+      {histograms.map((hist, histIdx) => {
+        const edges = asArray(hist.edges).map(numeric).filter((v): v is number => v !== null)
+        const counts = asArray(hist.counts).map(numeric).filter((v): v is number => v !== null)
+        if (edges.length < 2 || counts.length === 0) return null
+        const xDomain: [number, number] = [edges[0], edges[edges.length - 1] === edges[0] ? edges[0] + 1 : edges[edges.length - 1]]
+        const maxCount = Math.max(...counts, 1)
+        const yDomain: [number, number] = [0, maxCount * 1.12]
+        const x = (v: number) => scale(v, xDomain, [m.left, w - m.right])
+        const y = (v: number) => scale(v, yDomain, [h - m.bottom, m.top])
+        const mean = numeric(hist.mean)
+        const median = numeric(hist.median)
+        const fill = COLORS[histIdx % COLORS.length]
+        return (
+          <div className="histogram-cell" key={String(hist.label ?? histIdx)}>
+            <div className="histogram-cell-title">
+              <strong>{String(hist.label)}</strong>
+              <span>{mean !== null ? `mean ${labelNumber(mean)}` : ''}{median !== null ? ` · med ${labelNumber(median)}` : ''}</span>
+            </div>
+            <svg className="scientific-chart histogram-svg" viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`Histogram for ${String(hist.label)}`}>
+              <line className="axis-line" x1={m.left} x2={w - m.right} y1={h - m.bottom} y2={h - m.bottom} />
+              <line className="axis-line" x1={m.left} x2={m.left} y1={m.top} y2={h - m.bottom} />
+              <text x={m.left} y={h - 10}>{labelNumber(xDomain[0])}</text>
+              <text x={w - m.right} y={h - 10} textAnchor="end">{labelNumber(xDomain[1])}</text>
+              <text x={m.left - 6} y={m.top + 8} textAnchor="end">{labelNumber(maxCount)}</text>
+              <text x={m.left - 6} y={h - m.bottom} textAnchor="end">0</text>
+              {counts.map((count, binIdx) => {
+                const leftEdge = edges[binIdx]
+                const rightEdge = edges[binIdx + 1]
+                if (leftEdge === undefined || rightEdge === undefined) return null
+                const x1 = x(leftEdge)
+                const x2 = x(rightEdge)
+                const barHeight = Math.max(0, (h - m.bottom) - y(count))
+                return (
+                  <rect
+                    key={binIdx}
+                    className="hist-bar"
+                    x={x1 + 0.75}
+                    y={y(count)}
+                    width={Math.max(1, x2 - x1 - 1.5)}
+                    height={barHeight}
+                    rx="2"
+                    style={{ fill }}
+                  >
+                    <title>{`[${labelNumber(leftEdge)}, ${labelNumber(rightEdge)}): ${labelNumber(count)}`}</title>
+                  </rect>
+                )
+              })}
+              {mean !== null && mean >= xDomain[0] && mean <= xDomain[1] ? (
+                <g className="reference-line">
+                  <line x1={x(mean)} x2={x(mean)} y1={m.top} y2={h - m.bottom} />
+                </g>
+              ) : null}
+            </svg>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function DualHistogramPanel({ panel }: { panel: VisualizationPanel }) {
+  const edges = asArray(panel.edges).map(numeric).filter((v): v is number => v !== null)
+  const countsA = asArray(panel.countsA).map(numeric).filter((v): v is number => v !== null)
+  const countsB = asArray(panel.countsB).map(numeric).filter((v): v is number => v !== null)
+  if (edges.length < 2 || countsA.length === 0 || countsB.length === 0) {
+    return <p className="empty-result">Histogram bins are unavailable for this run.</p>
+  }
+  const xDomain: [number, number] = [edges[0], edges[edges.length - 1] === edges[0] ? edges[0] + 1 : edges[edges.length - 1]]
+  const maxCount = Math.max(...countsA, ...countsB, 1)
+  const yDomain: [number, number] = [0, maxCount * 1.12]
+  const x = (v: number) => scale(v, xDomain, [MARGIN.left, WIDTH - MARGIN.right])
+  const y = (v: number) => scale(v, yDomain, [HEIGHT - MARGIN.bottom, MARGIN.top])
+  const labelA = String(panel.labelA ?? 'Sample A')
+  const labelB = String(panel.labelB ?? 'Sample B')
+  return (
+    <>
+      <div className="chart-legend">
+        <span><i style={{ background: 'var(--accent-primary)' }} />{labelA}</span>
+        <span><i style={{ background: 'var(--accent-secondary)' }} />{labelB}</span>
+      </div>
+      <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={`${labelA} vs ${labelB} overlaid histogram`}>
+        <ChartAxes xDomain={xDomain} yDomain={yDomain} xLabel={String(panel.xLabel ?? 'Value')} yLabel={String(panel.yLabel ?? 'Count')} />
+        {countsA.map((countA, index) => {
+          const leftEdge = edges[index]
+          const rightEdge = edges[index + 1]
+          if (leftEdge === undefined || rightEdge === undefined) return null
+          const x1 = x(leftEdge)
+          const x2 = x(rightEdge)
+          const bw = Math.max(2, x2 - x1 - 2)
+          const countB = countsB[index] ?? 0
+          return (
+            <g key={index}>
+              <rect
+                className="dual-hist-a"
+                x={x1 + 1}
+                y={y(countA)}
+                width={bw}
+                height={Math.max(0, (HEIGHT - MARGIN.bottom) - y(countA))}
+                rx="2"
+              >
+                <title>{`${labelA} [${labelNumber(leftEdge)}, ${labelNumber(rightEdge)}): ${labelNumber(countA)}`}</title>
+              </rect>
+              <rect
+                className="dual-hist-b"
+                x={x1 + 1}
+                y={y(countB)}
+                width={bw}
+                height={Math.max(0, (HEIGHT - MARGIN.bottom) - y(countB))}
+                rx="2"
+              >
+                <title>{`${labelB} [${labelNumber(leftEdge)}, ${labelNumber(rightEdge)}): ${labelNumber(countB)}`}</title>
+              </rect>
+            </g>
+          )
+        })}
+      </svg>
+    </>
+  )
+}
+
+function CorrelationHeatmapPanel({ panel }: { panel: VisualizationPanel }) {
+  const keys = asArray(panel.keys).map(String)
+  const matrix = asArray(panel.matrix).map((row) => asArray(row).map(numeric))
+  const pMatrix = asArray(panel.pMatrix).map((row) => asArray(row).map(numeric))
+  const alpha = numeric(panel.alpha) ?? 0.05
+  return (
+    <>
+      <div className="heatmap-legend">
+        <span>Negative (-1)</span>
+        <i />
+        <span>Positive (+1)</span>
+        <small>* p &lt; {labelNumber(alpha)} · ** p &lt; 0.01 · *** p &lt; 0.001</small>
+      </div>
+      <div className="matrix-wrap">
+        <table className="design-table heatmap-table">
+          <thead>
+            <tr>
+              <th scope="col">Variable</th>
+              {keys.map((name) => <th key={name} scope="col">{name}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {keys.map((rowName, rowIdx) => (
+              <tr key={rowName}>
+                <th scope="row">{rowName}</th>
+                {keys.map((colName, colIdx) => {
+                  const value = matrix[rowIdx]?.[colIdx] ?? null
+                  const pVal = pMatrix[rowIdx]?.[colIdx] ?? null
+                  const isDiag = rowIdx === colIdx
+                  const mag = value === null ? 0 : Math.min(1, Math.abs(value))
+                  const pct = Math.round(mag * 62)
+                  const background = isDiag
+                    ? 'color-mix(in srgb, var(--border-secondary) 32%, var(--bg-secondary))'
+                    : value === null
+                      ? 'var(--bg-secondary)'
+                      : value >= 0
+                        ? `color-mix(in srgb, var(--accent-primary) ${pct}%, var(--bg-secondary))`
+                        : `color-mix(in srgb, var(--error) ${pct}%, var(--bg-secondary))`
+                  const stars = !isDiag && pVal !== null
+                    ? (pVal < 0.001 ? '***' : pVal < 0.01 ? '**' : pVal < alpha ? '*' : '')
+                    : ''
+                  return (
+                    <td
+                      key={colName}
+                      style={{ background }}
+                      title={`${rowName} vs ${colName}: r = ${value === null ? '—' : labelNumber(value)}${pVal !== null && !isDiag ? `, adj p = ${labelNumber(pVal)}` : ''}`}
+                    >
+                      <strong>{value === null ? '—' : value.toFixed(2)}</strong>
+                      {stars ? <span className="sig-stars">{stars}</span> : null}
+                    </td>
+                  )
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  )
+}
+
+function RangeIntervalsPanel({ panel }: { panel: VisualizationPanel }) {
+  const items = asArray(panel.items).map(asObject)
+  const reference = numeric(panel.reference)
+  const values: number[] = []
+  if (reference !== null) values.push(reference)
+  for (const item of items) {
+    const est = numeric(item.estimate)
+    const low = numeric(item.low)
+    const high = numeric(item.high)
+    if (est !== null) values.push(est)
+    if (low !== null) values.push(low)
+    if (high !== null) values.push(high)
+  }
+  const domain = extent(values, 0.14)
+  const leftPad = 178
+  const rightPad = 92
+  const x = (value: number) => scale(value, domain, [leftPad, WIDTH - rightPad])
+  const rowHeight = Math.max(36, Math.min(54, 240 / Math.max(items.length, 1)))
+  const chartHeight = Math.max(180, rowHeight * items.length + 64)
+  const bottom = chartHeight - 36
+  return (
+    <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${chartHeight}`} role="img" aria-label={String(panel.title ?? 'Interval estimates')}>
+      <line className="axis-line" x1={leftPad} x2={WIDTH - rightPad} y1={bottom} y2={bottom} />
+      <text x={leftPad} y={bottom + 18}>{labelNumber(domain[0])}</text>
+      <text x={WIDTH - rightPad} y={bottom + 18} textAnchor="end">{labelNumber(domain[1])}</text>
+      {panel.xLabel ? <text className="axis-label" x={(leftPad + WIDTH - rightPad) / 2} y={chartHeight - 4} textAnchor="middle">{String(panel.xLabel)}</text> : null}
+      {reference !== null ? (
+        <g className="reference-line">
+          <line x1={x(reference)} x2={x(reference)} y1={14} y2={bottom} />
+          <text x={x(reference) + 5} y={24}>{String(panel.referenceLabel ?? `Ref ${labelNumber(reference)}`)}</text>
+        </g>
+      ) : null}
+      {items.map((item, index) => {
+        const est = numeric(item.estimate)
+        if (est === null) return null
+        const low = numeric(item.low)
+        const high = numeric(item.high)
+        const centerY = 30 + index * rowHeight
+        const accent = item.significant === true ? 'var(--accent-primary)' : 'var(--link)'
+        return (
+          <g key={`${String(item.label)}-${index}`}>
+            <text className="coefficient-label" x={leftPad - 10} y={centerY + 4} textAnchor="end">{String(item.label)}</text>
+            {low !== null && high !== null ? (
+              <g className="range-interval">
+                <line x1={x(low)} x2={x(high)} y1={centerY} y2={centerY} style={{ stroke: accent }} />
+                <line x1={x(low)} x2={x(low)} y1={centerY - 7} y2={centerY + 7} style={{ stroke: accent }} />
+                <line x1={x(high)} x2={x(high)} y1={centerY - 7} y2={centerY + 7} style={{ stroke: accent }} />
+              </g>
+            ) : null}
+            <circle className="chart-point" cx={x(est)} cy={centerY} r={5.5} style={{ fill: accent }}>
+              <title>{`${String(item.label)}: ${labelNumber(est)}${low !== null && high !== null ? ` [${labelNumber(low)}, ${labelNumber(high)}]` : ''}`}</title>
+            </circle>
+            <text x={WIDTH - rightPad + 8} y={centerY + 4}>
+              {item.badge ? `${labelNumber(est)} (${String(item.badge)})` : labelNumber(est)}
+            </text>
+          </g>
+        )
+      })}
+    </svg>
+  )
+}
+
+function BarChartPanel({ panel }: { panel: VisualizationPanel }) {
+  const bars = asArray(panel.bars).map(asObject)
+  const values = bars.map((bar) => numeric(bar.value)).filter((v): v is number => v !== null)
+  const maxVal = Math.max(...values, 1)
+  const minVal = Math.min(...values, 0)
+  const yDomain: [number, number] = [minVal < 0 ? minVal * 1.15 : 0, maxVal * 1.18]
+  const bottom = HEIGHT - MARGIN.bottom
+  const y = (value: number) => scale(value, yDomain, [bottom, MARGIN.top])
+  const plotWidth = WIDTH - MARGIN.left - MARGIN.right
+  const slotWidth = plotWidth / Math.max(bars.length, 1)
+  const barWidth = Math.min(110, Math.max(28, slotWidth * 0.48))
+  return (
+    <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={String(panel.title ?? 'Bar chart')}>
+      <line className="axis-line" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(0)} y2={y(0)} />
+      <line className="axis-line" x1={MARGIN.left} x2={MARGIN.left} y1={MARGIN.top} y2={bottom} />
+      <text x={MARGIN.left - 8} y={MARGIN.top + 6} textAnchor="end">{labelNumber(yDomain[1])}</text>
+      <text x={MARGIN.left - 8} y={y(0) + 4} textAnchor="end">0</text>
+      {panel.yLabel ? <text className="axis-label" transform={`translate(14 ${(MARGIN.top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{String(panel.yLabel)}</text> : null}
+      {bars.map((bar, index) => {
+        const value = numeric(bar.value)
+        if (value === null) return null
+        const cx = MARGIN.left + slotWidth * (index + 0.5)
+        const topY = Math.min(y(value), y(0))
+        const barH = Math.max(2, Math.abs(y(value) - y(0)))
+        const color = bar.tone === 'accent'
+          ? 'var(--accent-primary)'
+          : bar.tone === 'secondary'
+            ? 'var(--accent-secondary)'
+            : COLORS[index % COLORS.length]
+        return (
+          <g key={`${String(bar.label)}-${index}`}>
+            <rect x={cx - barWidth / 2} y={topY} width={barWidth} height={barH} rx="5" style={{ fill: color, opacity: 0.88 }}>
+              <title>{`${String(bar.label)}: ${labelNumber(value)}`}</title>
+            </rect>
+            <text className="group-label" x={cx} y={topY - 8} textAnchor="middle">{labelNumber(value)}</text>
+            <text x={cx} y={bottom + 18} textAnchor="middle">{String(bar.label)}</text>
+            {bar.detail ? <text x={cx} y={bottom + 33} textAnchor="middle">{String(bar.detail)}</text> : null}
+          </g>
+        )
+      })}
+    </svg>
+  )
+}
+
+function ClusterScatterPanel({ panel }: { panel: VisualizationPanel }) {
+  const rawPoints = asArray(panel.points).map(asObject)
+  const points = rawPoints
+    .map((pt) => ({
+      x: numeric(pt.x),
+      y: numeric(pt.y),
+      group: String(pt.group ?? 'Samples'),
+      isMedoid: pt.isMedoid === true,
+      label: String(pt.label ?? ''),
+    }))
+    .filter((pt): pt is { x: number; y: number; group: string; isMedoid: boolean; label: string } => pt.x !== null && pt.y !== null)
+  if (points.length === 0) return <p className="empty-result">No coordinates available to plot.</p>
+  const groups = [...new Set(points.map((pt) => pt.group))]
+  const groupColor = (group: string, index: number) => group === 'Noise' ? 'var(--text-muted)' : COLORS[index % COLORS.length]
+  const colorMap = new Map(groups.map((group, idx) => [group, groupColor(group, idx)]))
+  const xDomain = extent(points.map((pt) => pt.x))
+  const yDomain = extent(points.map((pt) => pt.y))
+  const x = (value: number) => scale(value, xDomain, [MARGIN.left, WIDTH - MARGIN.right])
+  const y = (value: number) => scale(value, yDomain, [HEIGHT - MARGIN.bottom, MARGIN.top])
+  const hasMedoids = points.some((pt) => pt.isMedoid)
+  const pointR = points.length > 250 ? 3 : 4.5
+  return (
+    <>
+      <div className="chart-legend">
+        {groups.map((group) => (
+          <span key={group}><i style={{ background: colorMap.get(group) }} />{group}</span>
+        ))}
+        {hasMedoids ? <span><i className="legend-medoid" />Medoid</span> : null}
+      </div>
+      <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={String(panel.title ?? 'Scatter plot')}>
+        <ChartAxes xDomain={xDomain} yDomain={yDomain} xLabel={String(panel.xLabel ?? 'Axis 1')} yLabel={String(panel.yLabel ?? 'Axis 2')} />
+        {points.map((pt, idx) => {
+          const fill = colorMap.get(pt.group) ?? 'var(--accent-primary)'
+          return (
+            <g key={idx}>
+              {pt.isMedoid ? (
+                <circle className="medoid-ring" cx={x(pt.x)} cy={y(pt.y)} r={9} style={{ stroke: fill }} />
+              ) : null}
+              <circle
+                className="chart-point"
+                cx={x(pt.x)}
+                cy={y(pt.y)}
+                r={pt.isMedoid ? 6 : pointR}
+                style={{ fill }}
+              >
+                <title>{`${pt.label || pt.group} (${pt.group}${pt.isMedoid ? ', medoid' : ''}): (${labelNumber(pt.x)}, ${labelNumber(pt.y)})`}</title>
+              </circle>
+            </g>
+          )
+        })}
+      </svg>
+    </>
+  )
+}
+
+function ScreeChartPanel({ panel }: { panel: VisualizationPanel }) {
+  const components = asArray(panel.components).map(asObject)
+  if (components.length === 0) return <p className="empty-result">No variance components reported.</p>
+  const bottom = HEIGHT - MARGIN.bottom
+  const yDomain: [number, number] = [0, 1]
+  const y = (value: number) => scale(value, yDomain, [bottom, MARGIN.top])
+  const plotWidth = WIDTH - MARGIN.left - MARGIN.right
+  const slotWidth = plotWidth / components.length
+  const barWidth = Math.min(64, Math.max(14, slotWidth * 0.5))
+  const cumPoints = components
+    .map((comp, index) => {
+      const cum = numeric(comp.cumulative)
+      return cum === null ? null : `${MARGIN.left + slotWidth * (index + 0.5)},${y(cum)}`
+    })
+    .filter((pt): pt is string => pt !== null)
+  return (
+    <>
+      <div className="chart-legend">
+        <span><i style={{ background: 'var(--accent-primary)' }} />Explained variance</span>
+        <span><i style={{ background: 'var(--accent-secondary)' }} />Cumulative variance</span>
+      </div>
+      <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="PCA variance explained scree plot">
+        {[0, 0.25, 0.5, 0.75, 1].map((tick) => (
+          <g className="axis-tick" key={tick}>
+            <line x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(tick)} y2={y(tick)} />
+            <text x={MARGIN.left - 8} y={y(tick) + 4} textAnchor="end">{Math.round(tick * 100)}%</text>
+          </g>
+        ))}
+        <line className="axis-line" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={bottom} y2={bottom} />
+        <line className="axis-line" x1={MARGIN.left} x2={MARGIN.left} y1={MARGIN.top} y2={bottom} />
+        <text className="axis-label" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - 7} textAnchor="middle">Principal component</text>
+        <text className="axis-label" transform={`translate(14 ${(MARGIN.top + bottom) / 2}) rotate(-90)`} textAnchor="middle">Variance ratio</text>
+        {components.map((comp, index) => {
+          const ratio = numeric(comp.ratio) ?? 0
+          const cx = MARGIN.left + slotWidth * (index + 0.5)
+          const topY = y(ratio)
+          return (
+            <g key={String(comp.label ?? index)}>
+              <rect className="scree-bar" x={cx - barWidth / 2} y={topY} width={barWidth} height={Math.max(1, bottom - topY)} rx="3">
+                <title>{`${String(comp.label)}: ${(ratio * 100).toFixed(1)}%`}</title>
+              </rect>
+              <text x={cx} y={bottom + 18} textAnchor="middle">{String(comp.label)}</text>
+            </g>
+          )
+        })}
+        {cumPoints.length > 1 ? <polyline className="chart-line" style={{ stroke: 'var(--accent-secondary)' }} points={cumPoints.join(' ')} /> : null}
+        {components.map((comp, index) => {
+          const cum = numeric(comp.cumulative)
+          if (cum === null) return null
+          const cx = MARGIN.left + slotWidth * (index + 0.5)
+          return (
+            <circle key={`cum-${index}`} className="chart-point" cx={cx} cy={y(cum)} r={4.5} style={{ fill: 'var(--accent-secondary)' }}>
+              <title>{`Cumulative ${String(comp.label)}: ${(cum * 100).toFixed(1)}%`}</title>
+            </circle>
+          )
+        })}
+      </svg>
+    </>
+  )
+}
+
+function BlockSemPanel({ panel }: { panel: VisualizationPanel }) {
+  const points = asArray(panel.points)
+    .map(asObject)
+    .map((pt) => ({
+      x: numeric(pt.x),
+      y: numeric(pt.y),
+      err: numeric(pt.err) ?? 0,
+      nBlocks: numeric(pt.nBlocks) ?? 0,
+    }))
+    .filter((pt): pt is { x: number; y: number; err: number; nBlocks: number } => pt.x !== null && pt.y !== null)
+  if (points.length === 0) return <p className="empty-result">No block-SEM curve points available.</p>
+  const naiveSem = numeric(panel.naiveSem)
+  const xValues = points.map((pt) => pt.x)
+  const yValues = points.flatMap((pt) => [pt.y - pt.err, pt.y + pt.err])
+  if (naiveSem !== null) yValues.push(naiveSem)
+  const xDomain = extent(xValues, 0.1)
+  const yDomain = extent(yValues, 0.12)
+  const x = (value: number) => scale(value, xDomain, [MARGIN.left, WIDTH - MARGIN.right])
+  const y = (value: number) => scale(value, yDomain, [HEIGHT - MARGIN.bottom, MARGIN.top])
+  const ordered = [...points].sort((a, b) => a.x - b.x)
+  return (
+    <>
+      <div className="chart-legend">
+        <span><i style={{ background: 'var(--accent-primary)' }} />Block SEM (±error)</span>
+        {naiveSem !== null ? <span><i style={{ background: 'var(--warning)' }} />Naive SEM ({labelNumber(naiveSem)})</span> : null}
+      </div>
+      <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Flyvbjerg-Petersen block SEM curve">
+        <ChartAxes xDomain={xDomain} yDomain={yDomain} xLabel={String(panel.xLabel ?? 'Block size')} yLabel={String(panel.yLabel ?? 'Block SEM')} />
+        {naiveSem !== null ? (
+          <g className="reference-line">
+            <line x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(naiveSem)} y2={y(naiveSem)} />
+            <text x={WIDTH - MARGIN.right - 4} y={y(naiveSem) - 6} textAnchor="end">Naive SEM</text>
+          </g>
+        ) : null}
+        {ordered.length > 1 ? (
+          <polyline className="chart-line" style={{ stroke: 'var(--accent-primary)' }} points={ordered.map((pt) => `${x(pt.x)},${y(pt.y)}`).join(' ')} />
+        ) : null}
+        {ordered.map((pt, idx) => (
+          <g key={idx}>
+            {pt.err > 0 ? (
+              <g className="error-bar">
+                <line x1={x(pt.x)} x2={x(pt.x)} y1={y(pt.y - pt.err)} y2={y(pt.y + pt.err)} />
+                <line x1={x(pt.x) - 4} x2={x(pt.x) + 4} y1={y(pt.y - pt.err)} y2={y(pt.y - pt.err)} />
+                <line x1={x(pt.x) - 4} x2={x(pt.x) + 4} y1={y(pt.y + pt.err)} y2={y(pt.y + pt.err)} />
+              </g>
+            ) : null}
+            <circle className="chart-point" cx={x(pt.x)} cy={y(pt.y)} r={4.5} style={{ fill: 'var(--accent-primary)' }}>
+              <title>{`Block size ${labelNumber(pt.x)} (${pt.nBlocks} blocks): SEM ${labelNumber(pt.y)} ± ${labelNumber(pt.err)}`}</title>
+            </circle>
+          </g>
+        ))}
+      </svg>
+    </>
+  )
+}
+
+function AcfBarsPanel({ panel }: { panel: VisualizationPanel }) {
+  const lags = asArray(panel.lags)
+    .map(asObject)
+    .map((item) => ({ lag: numeric(item.lag), value: numeric(item.value) }))
+    .filter((item): item is { lag: number; value: number } => item.lag !== null && item.value !== null)
+  if (lags.length === 0) return <p className="empty-result">No autocorrelation lags available.</p>
+  const bound = numeric(panel.bound)
+  const yDomain: [number, number] = [-1.05, 1.05]
+  const bottom = HEIGHT - MARGIN.bottom
+  const y = (value: number) => scale(value, yDomain, [bottom, MARGIN.top])
+  const plotWidth = WIDTH - MARGIN.left - MARGIN.right
+  const slotWidth = plotWidth / lags.length
+  const barWidth = Math.min(28, Math.max(3, slotWidth * 0.65))
+  const step = Math.max(1, Math.ceil(lags.length / 10))
+  return (
+    <>
+      <div className="chart-legend">
+        <span><i style={{ background: 'var(--accent-primary)' }} />Positive ACF</span>
+        <span><i style={{ background: 'var(--accent-secondary)' }} />Negative ACF</span>
+        {bound !== null ? <span><i style={{ background: 'var(--warning)' }} />±1.96/√n ({labelNumber(bound)})</span> : null}
+      </div>
+      <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Autocorrelation function by lag">
+        {[-1, -0.5, 0, 0.5, 1].map((tick) => (
+          <g className="axis-tick" key={tick}>
+            <line x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(tick)} y2={y(tick)} />
+            <text x={MARGIN.left - 8} y={y(tick) + 4} textAnchor="end">{tick.toFixed(1)}</text>
+          </g>
+        ))}
+        <line className="axis-line" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(0)} y2={y(0)} />
+        <line className="axis-line" x1={MARGIN.left} x2={MARGIN.left} y1={MARGIN.top} y2={bottom} />
+        <text className="axis-label" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - 7} textAnchor="middle">{String(panel.xLabel ?? 'Lag')}</text>
+        <text className="axis-label" transform={`translate(14 ${(MARGIN.top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{String(panel.yLabel ?? 'Autocorrelation')}</text>
+        {bound !== null && bound <= 1 ? (
+          <g className="reference-line">
+            <line x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(bound)} y2={y(bound)} />
+            <line x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(-bound)} y2={y(-bound)} />
+          </g>
+        ) : null}
+        {lags.map((item, idx) => {
+          const cx = MARGIN.left + slotWidth * (idx + 0.5)
+          const topY = Math.min(y(item.value), y(0))
+          const barH = Math.max(1.5, Math.abs(y(item.value) - y(0)))
+          return (
+            <g key={item.lag}>
+              <rect
+                x={cx - barWidth / 2}
+                y={topY}
+                width={barWidth}
+                height={barH}
+                rx="2"
+                style={{ fill: item.value >= 0 ? 'var(--accent-primary)' : 'var(--accent-secondary)' }}
+              >
+                <title>{`Lag ${item.lag}: ${labelNumber(item.value)}`}</title>
+              </rect>
+              {idx % step === 0 ? <text x={cx} y={bottom + 18} textAnchor="middle">{item.lag}</text> : null}
+            </g>
+          )
+        })}
+      </svg>
+    </>
+  )
+}
+
+function DataTablePanel({ panel }: { panel: VisualizationPanel }) {
+  const columns = asArray(panel.columns).map(String)
+  const rows = asArray(panel.rows).map((row) => asArray(row))
+  return (
+    <div className="matrix-wrap">
+      <table className="data-table">
+        <thead>
+          <tr>{columns.map((column) => <th key={column} scope="col">{column}</th>)}</tr>
+        </thead>
+        <tbody>
+          {rows.map((row, rowIndex) => (
+            <tr key={rowIndex}>
+              {row.map((cell, cellIndex) => (
+                <td key={cellIndex}>
+                  {typeof cell === 'number' && Number.isFinite(cell)
+                    ? labelNumber(cell)
+                    : cell === null || cell === undefined
+                      ? '—'
+                      : String(cell)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 function renderPanel(panel: VisualizationPanel) {
   if (panel.kind === 'distribution') return <DistributionPanel panel={panel} />
   if (panel.kind === 'comparison') return <ComparisonPanel panel={panel} />
@@ -327,6 +895,61 @@ function renderPanel(panel: VisualizationPanel) {
   if (panel.kind === 'capability-strip') return <CapabilityPanel panel={panel} />
   if (panel.kind === 'surface-map') return <SurfacePanel panel={panel} />
   if (panel.kind === 'coefficient-bars') return <CoefficientPanel panel={panel} />
+  if (panel.kind === 'histogram-grid') return <HistogramGridPanel panel={panel} />
+  if (panel.kind === 'dual-histogram') return <DualHistogramPanel panel={panel} />
+  if (panel.kind === 'correlation-heatmap') return <CorrelationHeatmapPanel panel={panel} />
+  if (panel.kind === 'range-intervals') return <RangeIntervalsPanel panel={panel} />
+  if (panel.kind === 'bar-chart') return <BarChartPanel panel={panel} />
+  if (panel.kind === 'cluster-scatter') return <ClusterScatterPanel panel={panel} />
+  if (panel.kind === 'scree-chart') return <ScreeChartPanel panel={panel} />
+  if (panel.kind === 'block-sem') return <BlockSemPanel panel={panel} />
+  if (panel.kind === 'acf-bars') return <AcfBarsPanel panel={panel} />
+  if (panel.kind === 'summary-table') return <DataTablePanel panel={panel} />
+  if (panel.kind === 'roc-curve') {
+    return <XYChart
+      xLabel={String(panel.xLabel ?? 'FPR')}
+      yLabel={String(panel.yLabel ?? 'TPR')}
+      xDomainOverride={[0, 1]}
+      yDomainOverride={[0, 1]}
+      identity
+      series={[{
+        label: String(panel.aucLabel ?? 'ROC curve'),
+        points: asArray(panel.points).map(asObject) as unknown as Point[],
+        line: true,
+        preserveOrder: true,
+        color: 'var(--accent-primary)',
+      }]}
+    />
+  }
+  if (panel.kind === 'pr-curve') {
+    const baseRate = numeric(panel.baseRate)
+    return <XYChart
+      xLabel={String(panel.xLabel ?? 'Recall')}
+      yLabel={String(panel.yLabel ?? 'Precision')}
+      xDomainOverride={[0, 1]}
+      yDomainOverride={[0, 1]}
+      referenceLines={baseRate !== null ? [{ axis: 'y', value: baseRate, label: `Base rate (${labelNumber(baseRate)})` }] : []}
+      series={[{
+        label: String(panel.aucLabel ?? 'PR curve'),
+        points: asArray(panel.points).map(asObject) as unknown as Point[],
+        line: true,
+        preserveOrder: true,
+        color: 'var(--accent-secondary)',
+      }]}
+    />
+  }
+  if (panel.kind === 'pareto-scatter') {
+    const frontier = asArray(panel.frontierPoints).map(asObject) as unknown as Point[]
+    const dominated = asArray(panel.dominatedPoints).map(asObject) as unknown as Point[]
+    return <XYChart
+      xLabel={String(panel.xLabel ?? 'Objective 1')}
+      yLabel={String(panel.yLabel ?? 'Objective 2')}
+      series={[
+        ...(dominated.length > 0 ? [{ label: 'Dominated', points: dominated, color: 'var(--text-muted)', showPoints: true }] : []),
+        ...(frontier.length > 0 ? [{ label: 'Pareto front', points: frontier, line: true, color: 'var(--accent-primary)', showPoints: true }] : []),
+      ]}
+    />
+  }
   if (panel.kind === 'scatter-fit') {
     return <XYChart xLabel={String(panel.xLabel)} yLabel={String(panel.yLabel)} series={[
       { label: 'Observed', points: asArray(panel.observed).map(asObject) as unknown as Point[] },

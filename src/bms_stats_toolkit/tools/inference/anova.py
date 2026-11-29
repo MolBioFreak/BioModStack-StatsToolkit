@@ -11,7 +11,11 @@ import statsmodels
 import statsmodels.api as sm
 from statsmodels.stats.oneway import anova_oneway
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 
 _MAX_OBSERVATIONS = 10_000
 _MAX_GROUPS = 100
@@ -661,15 +665,17 @@ def _bounded_finite_vector(
     values: Iterable[float], *, name: str, minimum_size: int
 ) -> np.ndarray:
     vector = finite_vector(values, name=name, minimum_size=minimum_size)
-    if vector.size > _MAX_OBSERVATIONS:
-        raise ValueError(f"{name} must contain at most {_MAX_OBSERVATIONS} values")
+    max_obs = effective_max_rows(_MAX_OBSERVATIONS)
+    if vector.size > max_obs:
+        raise ValueError(f"{name} must contain at most {max_obs} values")
     return vector
 
 
 def _categorical_vector(values: Iterable[str], *, name: str) -> tuple[str, ...]:
     normalized = tuple(values)
-    if len(normalized) > _MAX_OBSERVATIONS:
-        raise ValueError(f"{name} must contain at most {_MAX_OBSERVATIONS} values")
+    max_obs = effective_max_rows(_MAX_OBSERVATIONS)
+    if len(normalized) > max_obs:
+        raise ValueError(f"{name} must contain at most {max_obs} values")
     if any(not isinstance(value, str) or value == "" for value in normalized):
         raise ValueError(f"{name} must contain only nonempty strings")
     return normalized

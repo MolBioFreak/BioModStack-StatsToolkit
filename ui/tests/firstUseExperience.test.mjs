@@ -62,8 +62,11 @@ test('browser state is not persisted and local visualization export is clearly s
   assert.doesNotMatch(mainSource, /Download request JSON/)
 })
 
-test('dataset selection is visibly inspection-only while guided execution remains inline', () => {
-  assert.match(mainSource, /inspection and import only/i)
-  assert.match(mainSource, /execution remains inline/i)
-  assert.doesNotMatch(mainSource, /with the selected dataset version/)
+test('dataset upload supports Parquet/tabular formats and explicit column binding alongside direct guided inputs', () => {
+  assert.match(mainSource, /accept="\.parquet,\.csv,\.tsv,\.jsonl,\.xlsx/)
+  assert.match(mainSource, /Parquet, CSV, TSV, JSONL, or XLSX file/)
+  assert.match(mainSource, /DatasetBindingForm/)
+  assert.match(mainSource, /createDatasetRun/)
+  assert.match(mainSource, /canVisualizeRun/)
+  assert.match(mainSource, /Direct guided inputs/)
 })

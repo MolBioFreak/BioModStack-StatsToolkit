@@ -11,7 +11,11 @@ import numpy as np
 import scipy
 from scipy import stats
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 from bms_stats_toolkit.tools.inference.multiplicity import adjust_p_values
 
 
@@ -45,7 +49,9 @@ def correlation_matrix(
     if method not in {"pearson", "spearman", "kendall"}:
         raise ValueError("method must be 'pearson', 'spearman', or 'kendall'")
     if p_adjust_method not in {"none", "holm", "benjamini_hochberg", "bonferroni"}:
-        raise ValueError("p_adjust_method must be 'none', 'holm', 'benjamini_hochberg', or 'bonferroni'")
+        raise ValueError(
+            "p_adjust_method must be 'none', 'holm', 'benjamini_hochberg', or 'bonferroni'"
+        )
     level = significance_level(alpha)
 
     keys = tuple(str(k) for k in columns.keys())
@@ -53,8 +59,9 @@ def correlation_matrix(
     expected_len: int | None = None
     for key in keys:
         vec = finite_vector(columns[key], name=f"columns.{key}", minimum_size=3)
-        if vec.size > 10_000:
-            raise ValueError(f"columns.{key} must contain at most 10000 values")
+        max_rows = effective_max_rows(10_000)
+        if vec.size > max_rows:
+            raise ValueError(f"columns.{key} must contain at most {max_rows} values")
         if expected_len is None:
             expected_len = int(vec.size)
         elif int(vec.size) != expected_len:
@@ -64,9 +71,15 @@ def correlation_matrix(
     n = expected_len
     m = len(keys)
 
-    corr_mat: list[list[float | None]] = [[1.0 if i == j else None for j in range(m)] for i in range(m)]
-    pval_mat: list[list[float | None]] = [[0.0 if i == j else None for j in range(m)] for i in range(m)]
-    adj_mat: list[list[float | None]] = [[0.0 if i == j else None for j in range(m)] for i in range(m)]
+    corr_mat: list[list[float | None]] = [
+        [1.0 if i == j else None for j in range(m)] for i in range(m)
+    ]
+    pval_mat: list[list[float | None]] = [
+        [0.0 if i == j else None for j in range(m)] for i in range(m)
+    ]
+    adj_mat: list[list[float | None]] = [
+        [0.0 if i == j else None for j in range(m)] for i in range(m)
+    ]
 
     pair_records: list[dict[str, Any]] = []
     valid_pair_indices: list[int] = []
@@ -95,7 +108,11 @@ def correlation_matrix(
                 if math.isfinite(r_raw) and math.isfinite(p_raw):
                     stat_val = max(-1.0, min(1.0, r_raw))
                     p_val = max(0.0, min(1.0, p_raw))
-                    if method in {"pearson", "spearman"} and n > 3 and abs(stat_val) < 1.0 - 1e-12:
+                    if (
+                        method in {"pearson", "spearman"}
+                        and n > 3
+                        and abs(stat_val) < 1.0 - 1e-12
+                    ):
                         z = math.atanh(stat_val)
                         se = 1.0 / math.sqrt(n - 3)
                         ci_low = float(math.tanh(z - z_crit * se))
@@ -109,18 +126,20 @@ def correlation_matrix(
             corr_mat[i][j] = corr_mat[j][i] = stat_val
             pval_mat[i][j] = pval_mat[j][i] = p_val
             idx = len(pair_records)
-            pair_records.append({
-                "var_a": keys[i],
-                "var_b": keys[j],
-                "statistic": stat_val,
-                "p_value": p_val,
-                "adjusted_p_value": p_val,
-                "ci_low": ci_low,
-                "ci_high": ci_high,
-                "significant": False,
-                "_i": i,
-                "_j": j,
-            })
+            pair_records.append(
+                {
+                    "var_a": keys[i],
+                    "var_b": keys[j],
+                    "statistic": stat_val,
+                    "p_value": p_val,
+                    "adjusted_p_value": p_val,
+                    "ci_low": ci_low,
+                    "ci_high": ci_high,
+                    "significant": False,
+                    "_i": i,
+                    "_j": j,
+                }
+            )
             if p_val is not None:
                 valid_pair_indices.append(idx)
                 valid_pvals.append(p_val)

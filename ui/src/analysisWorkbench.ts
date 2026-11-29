@@ -1,7 +1,7 @@
 export type JsonObject = Record<string, unknown>
 
 type SchemaProperty = {
-  type?: string
+  type?: string | string[]
   enum?: unknown[]
   items?: SchemaProperty
   minimum?: number
@@ -54,7 +54,7 @@ export type VisualizationModel = {
   notes: string[]
 }
 
-const FIELD_LABELS: Record<string, string> = {
+export const FIELD_LABELS: Record<string, string> = {
   values: 'Measurements',
   population_mean: 'Reference mean',
   alpha: 'Significance level (α)',
@@ -79,7 +79,7 @@ const FIELD_LABELS: Record<string, string> = {
   factor_a: 'Factor A levels',
   factor_b: 'Factor B levels',
   p_values: 'P-values',
-  labels: 'Comparison labels',
+  labels: 'Labels',
   sample1: 'Sample 1',
   sample2: 'Sample 2',
   group_ids: 'Grouping IDs',
@@ -87,9 +87,36 @@ const FIELD_LABELS: Record<string, string> = {
   categorical_predictors: 'Categorical predictor table',
   random_slope_predictors: 'Random-slope predictor table',
   interactions: 'Interactions',
+  columns: 'Numeric columns',
+  histogram_bins: 'Histogram bins',
+  shared_bins: 'Shared histogram bins',
+  histogram_range: 'Histogram range',
+  sample_a: 'Sample A',
+  sample_b: 'Sample B',
+  counts_a: 'Counts A',
+  counts_b: 'Counts B',
+  x: 'Feature matrix (X)',
+  X: 'Feature matrix (X)',
+  y: 'Binary outcome (y)',
+  y_true: 'True binary labels',
+  y_score: 'Predicted scores',
+  scores: 'Predicted scores',
+  matrix: 'Feature matrix',
+  distance_matrix: 'Distance matrix',
+  rows: 'Candidate objective columns',
+  objectives: 'Objective directions & weights',
+  times: 'Timestamps',
+  max_lag: 'Maximum ACF lag',
+  standardize: 'Standardize features',
+  n_components: 'Number of components',
+  fit_intercept: 'Fit intercept',
+  p_adjust_method: 'Multiplicity adjustment',
+  log_base: 'Logarithm base',
+  enrichment_fractions: 'Enrichment fractions',
+  top_k: 'Top-k cutoffs',
 }
 
-const FIELD_HELP: Record<string, string> = {
+export const FIELD_HELP: Record<string, string> = {
   values: 'Paste one value per line, or separate values with commas, spaces, or tabs.',
   before: 'Rows align by position with the After measurements.',
   after: 'Rows align by position with the Before measurements.',
@@ -108,6 +135,21 @@ const FIELD_HELP: Record<string, string> = {
   categorical_predictors: 'CSV table with immutable predictor IDs in the header and categorical rows below.',
   random_slope_predictors: 'CSV table with up to four numeric random-slope predictors.',
   interactions: 'JSON array of two-item predictor ID arrays, for example [["dose","batch"]].',
+  columns: 'Select one or more numeric columns to analyze together.',
+  histogram_bins: 'Optional server-side histogram bin count (for example 20).',
+  shared_bins: 'Share common histogram edges across all summarized columns.',
+  sample_a: 'First numeric distribution sample.',
+  sample_b: 'Second numeric distribution sample.',
+  x: 'Numeric predictor columns forming the design matrix.',
+  X: 'Numeric predictor columns forming the design matrix.',
+  y: 'Binary 0/1 outcome column aligned with the feature rows.',
+  scores: 'Numeric ranking or model score aligned with binary labels.',
+  matrix: 'Numeric columns included in principal component analysis.',
+  distance_matrix: 'Square symmetric pairwise distance matrix columns.',
+  rows: 'Select numeric objective columns for Pareto front ranking.',
+  objectives: 'JSON array of {"key", "direction": "min"|"max", "weight"} entries.',
+  times: 'Optional time coordinate column aligned with measurements.',
+  standardize: 'Scale each feature to zero mean and unit variance before PCA.',
 }
 
 const EXPANDED_TOOL_IDS = new Set([
@@ -277,6 +319,12 @@ function formatStringSeries(value: unknown): string {
   return Array.isArray(value) ? value.map(String).join('\n') : ''
 }
 
+function schemaPrimaryType(rawType?: string | string[]): string | undefined {
+  if (typeof rawType === 'string') return rawType
+  if (Array.isArray(rawType)) return rawType.find((item) => item !== 'null')
+  return undefined
+}
+
 export function buildGuidedFields(
   _toolId: string,
   schema: RequestSchema,
@@ -284,27 +332,29 @@ export function buildGuidedFields(
 ): GuidedField[] {
   const required = new Set(Array.isArray(schema.required) ? schema.required.filter(String) : [])
   return Object.entries(schema.properties ?? {}).map(([key, property]) => {
+    const propType = schemaPrimaryType(property.type)
+    const itemType = schemaPrimaryType(property.items?.type)
     const options = Array.isArray(property.enum) ? property.enum.map(String) : []
     let kind: GuidedField['kind'] = 'text'
     let value: GuidedField['value'] = typeof request[key] === 'number' ? (request[key] as number) : ''
     if (options.length > 0) {
       kind = 'select'
       value = typeof request[key] === 'string' ? request[key] : (options[0] ?? '')
-    } else if (property.type === 'number' || property.type === 'integer') {
+    } else if (propType === 'number' || propType === 'integer') {
       kind = 'number'
-    } else if (property.type === 'boolean') {
+    } else if (propType === 'boolean') {
       kind = 'boolean'
       value = typeof request[key] === 'boolean' ? String(request[key]) : 'false'
-    } else if (property.type === 'array' && property.items?.type === 'number') {
+    } else if (propType === 'array' && (itemType === 'number' || itemType === 'integer')) {
       kind = 'numeric-series'
       value = numberArray(request[key]).join('\n')
-    } else if (property.type === 'array' && property.items?.type === 'string') {
+    } else if (propType === 'array' && itemType === 'string') {
       kind = 'string-series'
       value = formatStringSeries(request[key])
-    } else if (property.type === 'array' && property.items?.type === 'object') {
+    } else if (propType === 'array' && itemType === 'object' && property.items?.additionalProperties !== false) {
       kind = key === 'design_rows' ? 'design-table' : 'record-table'
       value = formatDesignRows(request[key])
-    } else if (property.type === 'array' || property.type === 'object') {
+    } else if (propType === 'array' || propType === 'object') {
       kind = 'json'
       value = formatJson(request[key])
     }
@@ -343,10 +393,18 @@ export function updateGuidedRequest(
     return next
   }
   if (field.kind === 'numeric-series') {
+    if (!field.required && source.trim() === '') {
+      delete next[field.key]
+      return next
+    }
     next[field.key] = parseNumericSeries(source)
     return next
   }
   if (field.kind === 'string-series') {
+    if (!field.required && source.trim() === '') {
+      delete next[field.key]
+      return next
+    }
     const values = source.split(/[\n,;\t]+/).map((item) => item.trim()).filter(Boolean)
     if (values.length === 0) throw new Error(`${field.label} requires at least one value`)
     next[field.key] = values
@@ -385,6 +443,10 @@ export function updateGuidedRequest(
     return next
   }
   if (field.kind === 'json') {
+    if (!field.required && source.trim() === '') {
+      delete next[field.key]
+      return next
+    }
     try {
       next[field.key] = JSON.parse(source) as unknown
     } catch {
@@ -456,13 +518,15 @@ function inferenceVisualization(
   if (toolId === 'inference.paired_t') {
     const before = numberArray(request.before)
     const after = numberArray(request.after)
-    panels.push({
-      kind: 'paired-lines',
-      title: 'Within-pair direction and magnitude',
-      purpose: 'Connects measurements from the same experimental unit so direction, consistency, and unusually large pairwise changes remain visible instead of being collapsed into group means.',
-      yLabel: 'Observed measurement',
-      pairs: before.map((value, index) => ({ index: index + 1, before: value, after: after[index] })),
-    })
+    if (before.length > 0 && after.length > 0) {
+      panels.push({
+        kind: 'paired-lines',
+        title: 'Within-pair direction and magnitude',
+        purpose: 'Connects measurements from the same experimental unit so direction, consistency, and unusually large pairwise changes remain visible instead of being collapsed into group means.',
+        yLabel: 'Observed measurement',
+        pairs: before.map((value, index) => ({ index: index + 1, before: value, after: after[index] })),
+      })
+    }
   }
   return {
     family: 'inference',
@@ -484,37 +548,43 @@ function regressionVisualization(request: JsonObject, result: JsonObject): Visua
   const yValues = numberArray(request.y_values)
   const fitted = numberArray(result.fitted)
   const residuals = numberArray(result.residuals)
+  const panels: VisualizationPanel[] = []
+  if (xValues.length > 0 && yValues.length === xValues.length) {
+    panels.push({
+      kind: 'scatter-fit',
+      title: 'Observed response with fitted relationship',
+      purpose: 'Checks whether the fitted linear trend follows the actual observations across the predictor range; large vertical gaps are model errors and sparse X coverage limits interpretation.',
+      xLabel: 'Predictor (X)',
+      yLabel: 'Observed response (Y)',
+      observed: xValues.map((x, index) => ({ x, y: yValues[index] })),
+      fitted: fitted.length === xValues.length ? xValues.map((x, index) => ({ x, y: fitted[index] })) : [],
+    })
+  }
+  if (residuals.length > 0) {
+    const hasFitted = fitted.length === residuals.length
+    panels.push({
+      kind: 'residuals',
+      title: hasFitted ? 'Residuals versus fitted response' : 'Residuals by observation order',
+      purpose: 'Tests model adequacy: residuals should form an unstructured cloud around zero. Curvature, funnels, or isolated residuals indicate nonlinearity, unequal variance, or influential observations.',
+      xLabel: hasFitted ? 'Fitted response' : 'Observation',
+      yLabel: 'Residual (observed − fitted)',
+      points: residuals.map((y, index) => ({ x: hasFitted ? fitted[index] : index + 1, y, index: index + 1 })),
+      referenceLines: [{ axis: 'y', value: 0, label: 'Zero residual' }],
+    })
+  }
   return {
     family: 'regression',
     title: 'Linear model fit',
     subtitle: `ŷ = ${displayNumber(result.intercept)} + ${displayNumber(result.slope)}x`,
     metrics: [
-      metric('R²', result.r_squared, 'positive'),
-      metric('Adjusted R²', result.adjusted_r_squared),
+      ...(finiteNumber(result.r_squared) !== null ? [metric('R²', result.r_squared, 'positive')] : []),
+      ...(finiteNumber(result.adjusted_r_squared) !== null ? [metric('Adjusted R²', result.adjusted_r_squared)] : []),
+      metric('Intercept', result.intercept),
       metric('Slope', result.slope),
-      metric('Slope SE', result.slope_standard_error, 'neutral', 'Uncertainty of the slope estimate'),
-      metric('Slope p-value', result.slope_p_value),
+      ...(finiteNumber(result.slope_standard_error) !== null ? [metric('Slope SE', result.slope_standard_error, 'neutral', 'Uncertainty of the slope estimate')] : []),
+      ...(finiteNumber(result.slope_p_value) !== null ? [metric('Slope p-value', result.slope_p_value)] : []),
     ],
-    panels: [
-      {
-        kind: 'scatter-fit',
-        title: 'Observed response with fitted relationship',
-        purpose: 'Checks whether the fitted linear trend follows the actual observations across the predictor range; large vertical gaps are model errors and sparse X coverage limits interpretation.',
-        xLabel: 'Predictor (X)',
-        yLabel: 'Observed response (Y)',
-        observed: xValues.map((x, index) => ({ x, y: yValues[index] })),
-        fitted: xValues.map((x, index) => ({ x, y: fitted[index] })),
-      },
-      {
-        kind: 'residuals',
-        title: 'Residuals versus fitted response',
-        purpose: 'Tests model adequacy: residuals should form an unstructured cloud around zero. Curvature, funnels, or isolated residuals indicate nonlinearity, unequal variance, or influential observations.',
-        xLabel: 'Fitted response',
-        yLabel: 'Residual (observed − fitted)',
-        points: fitted.map((x, index) => ({ x, y: residuals[index], index: index + 1 })),
-        referenceLines: [{ axis: 'y', value: 0, label: 'Zero residual' }],
-      },
-    ],
+    panels,
     notes: warningsFrom(result),
   }
 }
@@ -539,7 +609,7 @@ function controlVisualization(request: JsonObject, result: JsonObject): Visualiz
       metric('Lower limit', result.lower_limit),
       metric('Sample σ', result.sample_sigma),
     ],
-    panels: [
+    panels: values.length > 0 ? [
       {
         kind: 'control-chart',
         title: 'Individuals chart in acquisition order',
@@ -561,7 +631,7 @@ function controlVisualization(request: JsonObject, result: JsonObject): Visualiz
           { axis: 'y', value: result.lower_limit, label: 'LCL' },
         ],
       },
-    ],
+    ] : [],
     notes: warningsFrom(result),
   }
 }
@@ -692,16 +762,18 @@ function responseSurfaceVisualization(request: JsonObject, result: JsonObject): 
       stationaryPointStatus: result.stationary_point_status,
     })
   }
-  panels.push(
-    {
+  if (response.length > 0 && fitted.length === response.length) {
+    panels.push({
       kind: 'observed-fitted',
       title: 'Observed versus fitted response',
       purpose: 'Checks overall predictive agreement. Runs near the diagonal are reproduced well; systematic offsets or isolated points reveal lack of fit that R² alone can conceal.',
       xLabel: 'Observed response',
       yLabel: 'Fitted response',
       points: response.map((observed, index) => ({ observed, fitted: fitted[index], run: index + 1 })),
-    },
-    {
+    })
+  }
+  if (residuals.length > 0) {
+    panels.push({
       kind: 'residuals',
       title: 'Residuals by experimental run',
       purpose: 'Checks run-order structure and unequal error. Residuals should vary without trend around zero; sequences, curvature, or extreme runs require investigation before optimization.',
@@ -709,8 +781,10 @@ function responseSurfaceVisualization(request: JsonObject, result: JsonObject): 
       yLabel: 'Residual (observed − fitted)',
       points: residuals.map((value, index) => ({ x: index + 1, y: value, index: index + 1 })),
       referenceLines: [{ axis: 'y', value: 0, label: 'Zero residual' }],
-    },
-    {
+    })
+  }
+  if (Object.keys(coefficients).length > 0) {
+    panels.push({
       kind: 'coefficient-bars',
       title: 'Signed model effects',
       purpose: 'Shows direction and magnitude of fitted linear, quadratic, and interaction terms. Highlighting indicates p < 0.05 from the API, not practical importance or causal proof.',
@@ -721,8 +795,8 @@ function responseSurfaceVisualization(request: JsonObject, result: JsonObject): 
         pValue: pValues[label],
         significant: finiteNumber(pValues[label]) !== null && (pValues[label] as number) < 0.05,
       })),
-    },
-  )
+    })
+  }
   return {
     family: 'response-surface',
     title: 'Quadratic response-surface model',
@@ -748,24 +822,220 @@ function csvTable(headers: string[], rows: unknown[][]): string {
   return `${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')}\n`
 }
 
+function extractResult(executionResponse: unknown): JsonObject {
+  const response = objectValue(executionResponse)
+  const nested = response.result
+  if (nested !== null && typeof nested === 'object' && !Array.isArray(nested)) {
+    return nested as JsonObject
+  }
+  return response
+}
+
+function formatPercent(value: unknown, digits = 1): string {
+  const num = finiteNumber(value)
+  if (num === null) return '—'
+  return `${(num * 100).toFixed(digits)}%`
+}
+
 export function buildAnalysisCsv(
   toolId: string,
   request: JsonObject,
   executionResponse: unknown,
 ): string {
-  const result = objectValue(objectValue(executionResponse).result)
+  const result = extractResult(executionResponse)
+  if (toolId === 'descriptive.summary') {
+    const columns = objectValue(result.columns)
+    const keys = Array.isArray(result.keys) ? result.keys.map(String) : Object.keys(columns)
+    return csvTable(
+      ['column', 'count', 'missing_count', 'mean', 'median', 'std', 'q1', 'q3', 'iqr', 'min', 'max'],
+      keys.map((key) => {
+        const col = objectValue(columns[key])
+        return [
+          key,
+          col.count,
+          col.missing_count ?? col.missing,
+          col.mean,
+          col.median,
+          col.std,
+          col.q1,
+          col.q3,
+          col.iqr,
+          col.min,
+          col.max,
+        ]
+      }),
+    )
+  }
+  if (toolId === 'descriptive.hierarchical_summary') {
+    const seriesResults = objectValue(result.series_results)
+    const seriesKeys = Array.isArray(result.series_keys) ? result.series_keys.map(String) : []
+    if (seriesKeys.length > 0) {
+      const rows: unknown[][] = []
+      for (const sKey of seriesKeys) {
+        const sRes = objectValue(seriesResults[sKey])
+        const strata = objectValue(sRes.strata)
+        for (const [stratumKey, rawStratum] of Object.entries(strata)) {
+          const stratum = objectValue(rawStratum)
+          const range = Array.isArray(stratum.range) ? stratum.range : []
+          rows.push([sKey, stratumKey, stratum.valid_count, stratum.expected_count, stratum.mean, stratum.median, stratum.variance, range[0], range[1]])
+        }
+      }
+      return csvTable(['series', 'stratum', 'valid_count', 'expected_count', 'mean', 'median', 'variance', 'min', 'max'], rows)
+    }
+    const strata = objectValue(result.strata)
+    const outerKeys = Array.isArray(result.outer_keys) ? result.outer_keys.map(String) : Object.keys(strata)
+    return csvTable(
+      ['stratum', 'valid_count', 'expected_count', 'mean', 'median', 'variance', 'min', 'max'],
+      outerKeys.map((key) => {
+        const stratum = objectValue(strata[key])
+        const range = Array.isArray(stratum.range) ? stratum.range : []
+        return [key, stratum.valid_count, stratum.expected_count, stratum.mean, stratum.median, stratum.variance, range[0], range[1]]
+      }),
+    )
+  }
+  if (toolId === 'inference.correlation_matrix') {
+    const pairs = Array.isArray(result.pairs) ? result.pairs.map(objectValue) : []
+    return csvTable(
+      ['var_a', 'var_b', 'statistic', 'p_value', 'adjusted_p_value', 'ci_low', 'ci_high', 'significant'],
+      pairs.map((pair) => [
+        pair.var_a, pair.var_b, pair.statistic, pair.p_value, pair.adjusted_p_value, pair.ci_low, pair.ci_high, pair.significant,
+      ]),
+    )
+  }
+  if (toolId === 'inference.distribution_comparison') {
+    const edges = numberArray(result.histogram_edges)
+    const histA = numberArray(result.histogram_a)
+    const histB = numberArray(result.histogram_b)
+    if (edges.length >= 2 && histA.length === edges.length - 1 && histB.length === edges.length - 1) {
+      return csvTable(
+        ['bin_start', 'bin_end', 'count_a', 'count_b'],
+        histA.map((countA, index) => [edges[index], edges[index + 1], countA, histB[index]]),
+      )
+    }
+    return csvTable(
+      ['metric', 'value'],
+      [
+        ['mode', result.mode],
+        ['ks_statistic', result.ks_statistic],
+        ['ks_p_value', result.ks_p_value],
+        ['wasserstein_distance', result.wasserstein_distance],
+        ['energy_distance', result.energy_distance],
+        ['js_divergence', result.js_divergence],
+        ['js_distance', result.js_distance],
+        ['kl_a_to_b', result.kl_a_to_b],
+        ['total_variation_distance', result.total_variation_distance],
+      ].filter(([, value]) => value !== undefined),
+    )
+  }
+  if (
+    toolId === 'inference.binomial_exact'
+    || toolId === 'inference.hypergeometric_enrichment'
+    || toolId === 'inference.two_proportion_test'
+  ) {
+    return csvTable(
+      ['metric', 'value'],
+      Object.entries(result).filter(([, value]) => typeof value !== 'object' || value === null),
+    )
+  }
+  if (toolId === 'models.logistic_regression') {
+    const coefficients = Array.isArray(result.coefficients) ? result.coefficients.map(objectValue) : []
+    return csvTable(
+      ['name', 'estimate', 'std_error', 'z_statistic', 'p_value', 'ci_low', 'ci_high', 'odds_ratio', 'or_ci_low', 'or_ci_high'],
+      coefficients.map((row) => [
+        row.name, row.estimate, row.std_error, row.z_statistic, row.p_value, row.ci_low, row.ci_high, row.odds_ratio, row.or_ci_low, row.or_ci_high,
+      ]),
+    )
+  }
+  if (toolId === 'multivariate.distance_clustering') {
+    const labels = Array.isArray(result.labels) ? result.labels : []
+    const coords = Array.isArray(result.mds_coordinates) ? result.mds_coordinates : []
+    const clusters = Array.isArray(result.clusters) ? result.clusters.map(objectValue) : []
+    const medoids = new Set(clusters.map((cluster) => finiteNumber(cluster.medoid_index)).filter((v): v is number => v !== null))
+    return csvTable(
+      ['item_index', 'cluster_label', 'is_medoid', 'mds_1', 'mds_2'],
+      labels.map((label, index) => {
+        const point = Array.isArray(coords[index]) ? numberArray(coords[index]) : []
+        return [index, label, medoids.has(index), point[0], point[1]]
+      }),
+    )
+  }
+  if (toolId === 'multivariate.pca') {
+    const ev = numberArray(result.explained_variance)
+    const evr = numberArray(result.explained_variance_ratio)
+    const cum = numberArray(result.cumulative_explained_variance_ratio)
+    const sv = numberArray(result.singular_values)
+    return csvTable(
+      ['component', 'explained_variance', 'explained_variance_ratio', 'cumulative_explained_variance_ratio', 'singular_value'],
+      evr.map((ratio, index) => [`PC${index + 1}`, ev[index], ratio, cum[index], sv[index]]),
+    )
+  }
+  if (toolId === 'ranking.classification_metrics') {
+    const ef = Array.isArray(result.enrichment_factors) ? result.enrichment_factors.map(objectValue) : []
+    if (ef.length > 0) {
+      return csvTable(
+        ['fraction', 'top_n', 'hits', 'enrichment_factor', 'recall'],
+        ef.map((row) => [row.fraction, row.top_n, row.hits, row.ef, row.recall]),
+      )
+    }
+    const topK = Array.isArray(result.top_k_metrics) ? result.top_k_metrics.map(objectValue) : []
+    if (topK.length > 0) {
+      return csvTable(
+        ['k', 'effective_k', 'hits', 'precision', 'recall'],
+        topK.map((row) => [row.k, row.effective_k, row.hits, row.precision, row.recall]),
+      )
+    }
+    return csvTable(['metric', 'value'], [
+      ['roc_auc', result.roc_auc],
+      ['roc_auc_ci_low', result.roc_auc_ci_low],
+      ['roc_auc_ci_high', result.roc_auc_ci_high],
+      ['pr_auc', result.pr_auc],
+      ['youden_j', result.youden_j],
+      ['youden_threshold', result.youden_threshold],
+    ])
+  }
+  if (toolId === 'ranking.pareto_front') {
+    const plotPoints = Array.isArray(result.plot_points) ? result.plot_points.map(objectValue) : []
+    if (plotPoints.length > 0 && !Array.isArray(result.is_pareto_front)) {
+      const keys = Object.keys(plotPoints[0])
+      return csvTable(keys, plotPoints.map((row) => keys.map((key) => row[key])))
+    }
+    const isFront = Array.isArray(result.is_pareto_front) ? result.is_pareto_front : []
+    const ranks = Array.isArray(result.front_ranks) ? result.front_ranks : []
+    const crowding = Array.isArray(result.crowding_distances) ? result.crowding_distances : []
+    const desirability = Array.isArray(result.desirability_scores) ? result.desirability_scores : []
+    const limit = Math.min(isFront.length, 5000)
+    return csvTable(
+      ['row_index', 'is_pareto_front', 'front_rank', 'crowding_distance', 'desirability_score'],
+      Array.from({ length: limit }, (_, index) => [index, isFront[index], ranks[index], crowding[index], desirability[index]]),
+    )
+  }
+  if (toolId === 'timeseries.convergence_diagnostics') {
+    const blockCurve = Array.isArray(result.block_curve) ? result.block_curve.map(objectValue) : []
+    if (blockCurve.length > 0) {
+      return csvTable(
+        ['block_size', 'n_blocks', 'block_sem', 'sem_error'],
+        blockCurve.map((row) => [row.block_size, row.n_blocks, row.block_sem, row.sem_error]),
+      )
+    }
+    const acf = numberArray(result.acf_lags)
+    return csvTable(['lag', 'acf'], acf.map((value, index) => [index, value]))
+  }
   if (toolId === 'models.simple_ols') {
     const x = numberArray(request.x_values)
     const y = numberArray(request.y_values)
     const fitted = numberArray(result.fitted)
     const residuals = numberArray(result.residuals)
-    return csvTable(
-      ['index', 'x', 'y', 'fitted', 'residual'],
-      x.map((value, index) => [index + 1, value, y[index], fitted[index], residuals[index]]),
-    )
+    if (x.length > 0) {
+      return csvTable(
+        ['index', 'x', 'y', 'fitted', 'residual'],
+        x.map((value, index) => [index + 1, value, y[index], fitted[index], residuals[index]]),
+      )
+    }
+    return csvTable(['key', 'value'], Object.entries(result))
   }
   if (toolId === 'quality.individuals_limits') {
     const values = numberArray(request.values)
+    if (values.length === 0) return csvTable(['key', 'value'], Object.entries(result))
     const violations = new Set<number>()
     if (Array.isArray(result.violations)) {
       result.violations.forEach((violation) => {
@@ -791,6 +1061,7 @@ export function buildAnalysisCsv(
   }
   if (toolId.endsWith('_capability')) {
     const values = numberArray(request.values)
+    if (values.length === 0) return csvTable(['key', 'value'], Object.entries(result))
     return csvTable(
       ['index', 'value', 'mean', 'lower_specification', 'target', 'upper_specification'],
       values.map((value, index) => [
@@ -810,6 +1081,7 @@ export function buildAnalysisCsv(
   }
   if (toolId === 'doe.fit_quadratic_response_surface') {
     const designRows = Array.isArray(request.design_rows) ? request.design_rows.map(objectValue) : []
+    if (designRows.length === 0) return csvTable(['key', 'value'], Object.entries(result))
     const factors = designRows[0] ? Object.keys(designRows[0]) : []
     const response = numberArray(request.response)
     const fitted = numberArray(result.fitted)
@@ -828,6 +1100,7 @@ export function buildAnalysisCsv(
   if (toolId === 'inference.paired_t') {
     const before = numberArray(request.before)
     const after = numberArray(request.after)
+    if (before.length === 0) return csvTable(['key', 'value'], Object.entries(result))
     return csvTable(
       ['pair', 'before', 'after', 'difference'],
       before.map((value, index) => [index + 1, value, after[index], after[index] - value]),
@@ -837,15 +1110,18 @@ export function buildAnalysisCsv(
     const group1 = numberArray(request.group1)
     const group2 = numberArray(request.group2)
     const length = Math.max(group1.length, group2.length)
+    if (length === 0) return csvTable(['key', 'value'], Object.entries(result))
     return csvTable(
       ['index', 'group1', 'group2'],
       Array.from({ length }, (_, index) => [index + 1, group1[index], group2[index]]),
     )
   }
   if (toolId === 'inference.one_sample_t') {
+    const values = numberArray(request.values)
+    if (values.length === 0) return csvTable(['key', 'value'], Object.entries(result))
     return csvTable(
       ['index', 'value', 'population_mean'],
-      numberArray(request.values).map((value, index) => [index + 1, value, request.population_mean]),
+      values.map((value, index) => [index + 1, value, request.population_mean]),
     )
   }
   return csvTable(['key', 'value'], Object.entries(result))
@@ -963,13 +1239,1147 @@ function expandedModelVisualization(request: JsonObject, result: JsonObject): Vi
   }
 }
 
+function descriptiveSummaryVisualization(result: JsonObject): VisualizationModel {
+  const columns = objectValue(result.columns)
+  const keys = Array.isArray(result.keys) ? result.keys.map(String) : Object.keys(columns)
+  let totalValid = 0
+  let totalMissing = 0
+  const histograms: Array<{
+    label: string
+    edges: number[]
+    counts: number[]
+    mean: number | null
+    median: number | null
+  }> = []
+  const rows: Array<Array<string | number | boolean | null>> = []
+  for (const key of keys) {
+    const col = objectValue(columns[key])
+    const count = finiteNumber(col.count) ?? 0
+    const missing = finiteNumber(col.missing_count) ?? finiteNumber(col.missing) ?? 0
+    totalValid += count
+    totalMissing += missing
+    rows.push([
+      key,
+      count,
+      missing,
+      finiteNumber(col.mean),
+      finiteNumber(col.median),
+      finiteNumber(col.std),
+      finiteNumber(col.q1),
+      finiteNumber(col.q3),
+      finiteNumber(col.iqr),
+      finiteNumber(col.min),
+      finiteNumber(col.max),
+    ])
+    const hist = objectValue(col.histogram)
+    const edges = numberArray(hist.edges)
+    const counts = numberArray(hist.counts)
+    if (edges.length >= 2 && counts.length === edges.length - 1 && histograms.length < 12) {
+      histograms.push({
+        label: key,
+        edges,
+        counts,
+        mean: finiteNumber(col.mean),
+        median: finiteNumber(col.median),
+      })
+    }
+  }
+  const panels: VisualizationPanel[] = []
+  if (histograms.length > 0) {
+    panels.push({
+      kind: 'histogram-grid',
+      title: 'Server-computed column histograms',
+      purpose: 'Displays server-binned histograms for each summarized column so skew, tails, and multimodality are visible without shipping raw observations to the browser.',
+      histograms,
+    })
+  }
+  if (rows.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Summary statistics and quartiles',
+      purpose: 'Reports exact server-computed n, missingness, mean, median, sample SD, quartiles (Q1, Q3), IQR, min, and max across all summarized columns.',
+      columns: ['Column', 'n', 'Missing', 'Mean', 'Median', 'SD', 'Q1', 'Q3', 'IQR', 'Min', 'Max'],
+      rows,
+    })
+  }
+  const notes = warningsFrom(result)
+  if (keys.length > 12 && histograms.length === 12) {
+    notes.push(`Showing histograms for the first 12 of ${keys.length} columns; all ${keys.length} columns appear in the summary table.`)
+  }
+  return {
+    family: 'descriptive statistics',
+    title: 'Descriptive summary',
+    subtitle: `${keys.length} column(s) · SD ${String(result.sd_convention ?? 'sample_ddof_1')} · quartiles ${String(result.quantile_method ?? 'type_7_linear')}`,
+    metrics: [
+      metric('Columns', keys.length),
+      metric('Valid values', totalValid),
+      metric('Missing', totalMissing, totalMissing > 0 ? 'warning' : 'neutral'),
+      ...(finiteNumber(result.histogram_bins) !== null ? [metric('Histogram bins', result.histogram_bins)] : []),
+    ],
+    panels,
+    notes,
+  }
+}
+
+function hierarchicalSummaryVisualization(result: JsonObject): VisualizationModel {
+  const valueMode = String(result.value_mode ?? 'numeric')
+  const seriesKeys = Array.isArray(result.series_keys) ? result.series_keys.map(String) : []
+  const seriesResults = objectValue(result.series_results)
+  const items: Array<{
+    label: string
+    estimate: number
+    low: number | null
+    high: number | null
+    badge: string
+    significant?: boolean
+  }> = []
+  const tableRows: Array<Array<string | number | boolean | null>> = []
+  const panels: VisualizationPanel[] = []
+
+  if (seriesKeys.length > 0) {
+    for (const sKey of seriesKeys) {
+      const sRes = objectValue(seriesResults[sKey])
+      const strata = objectValue(sRes.strata)
+      for (const [stratumKey, rawStratum] of Object.entries(strata)) {
+        const stratum = objectValue(rawStratum)
+        const mean = finiteNumber(stratum.mean)
+        const range = Array.isArray(stratum.range) ? numberArray(stratum.range) : []
+        const validCount = finiteNumber(stratum.valid_count) ?? 0
+        const expectedCount = finiteNumber(stratum.expected_count) ?? 0
+        if (mean !== null && items.length < 30) {
+          items.push({
+            label: `${sKey} · ${stratumKey}`,
+            estimate: mean,
+            low: range[0] ?? mean,
+            high: range[1] ?? mean,
+            badge: `${validCount}/${expectedCount}`,
+          })
+        }
+        tableRows.push([
+          sKey,
+          stratumKey,
+          `${validCount}/${expectedCount}`,
+          mean,
+          finiteNumber(stratum.median),
+          finiteNumber(stratum.variance),
+          range[0] ?? null,
+          range[1] ?? null,
+        ])
+      }
+    }
+    if (items.length > 0) {
+      panels.push({
+        kind: 'range-intervals',
+        title: 'Stratified mean and observed range across series',
+        purpose: 'Compares each series-stratum mean against its observed min-to-max spread and replicate coverage across the declared hierarchical grid.',
+        xLabel: valueMode === 'boolean_fraction' ? 'Observed fraction' : 'Stratum value',
+        items,
+      })
+    }
+    if (tableRows.length > 0) {
+      panels.push({
+        kind: 'summary-table',
+        title: 'Hierarchical stratum breakdown',
+        purpose: 'Audits valid versus expected coordinates, stratum mean, median, variance, and observed range for every series and stratum.',
+        columns: ['Series', 'Stratum', 'Valid / Expected', 'Mean', 'Median', 'Variance', 'Min', 'Max'],
+        rows: tableRows,
+      })
+    }
+    return {
+      family: 'descriptive statistics',
+      title: 'Hierarchical stratified summary',
+      subtitle: `${seriesKeys.length} series · ${String(result.expected_outer_count ?? '—')} outer strata · ${valueMode.replaceAll('_', ' ')}`,
+      metrics: [
+        metric('Series', seriesKeys.length),
+        metric('Expected strata', result.expected_outer_count),
+        metric('Expected coordinates', result.expected_coordinate_count),
+        metric('Value mode', valueMode.replaceAll('_', ' ')),
+      ],
+      panels,
+      notes: warningsFrom(result),
+    }
+  }
+
+  const strata = objectValue(result.strata)
+  const outerKeys = Array.isArray(result.outer_keys) ? result.outer_keys.map(String) : Object.keys(strata)
+  for (const key of outerKeys) {
+    const stratum = objectValue(strata[key])
+    const mean = finiteNumber(stratum.mean)
+    const range = Array.isArray(stratum.range) ? numberArray(stratum.range) : []
+    const validCount = finiteNumber(stratum.valid_count) ?? 0
+    const expectedCount = finiteNumber(stratum.expected_count) ?? 0
+    if (mean !== null) {
+      items.push({
+        label: key,
+        estimate: mean,
+        low: range[0] ?? mean,
+        high: range[1] ?? mean,
+        badge: `${validCount}/${expectedCount}`,
+      })
+    }
+    tableRows.push([
+      key,
+      `${validCount}/${expectedCount}`,
+      mean,
+      finiteNumber(stratum.median),
+      finiteNumber(stratum.variance),
+      range[0] ?? null,
+      range[1] ?? null,
+    ])
+  }
+  if (items.length > 0) {
+    panels.push({
+      kind: 'range-intervals',
+      title: 'Stratified mean and observed spread',
+      purpose: 'Shows each stratum mean and min-to-max range relative to the overall hierarchical mean so stratum shifts and sparse support stand out.',
+      xLabel: valueMode === 'boolean_fraction' ? 'Observed fraction' : 'Stratum value',
+      reference: finiteNumber(result.mean) ?? undefined,
+      referenceLabel: 'Overall mean',
+      items,
+    })
+  }
+  if (tableRows.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Stratum support and variance table',
+      purpose: 'Lists exact valid versus expected counts, mean, median, within-stratum variance, and observed min/max bounds for every outer stratum.',
+      columns: ['Stratum', 'Valid / Expected', 'Mean', 'Median', 'Variance', 'Min', 'Max'],
+      rows: tableRows,
+    })
+  }
+  const outerSupport = finiteNumber(result.outer_support_fraction)
+  const coordSupport = finiteNumber(result.coordinate_support_fraction)
+  return {
+    family: 'descriptive statistics',
+    title: 'Hierarchical stratified summary',
+    subtitle: `${outerKeys.length} outer strata · ${valueMode.replaceAll('_', ' ')}`,
+    metrics: [
+      metric('Overall mean', result.mean),
+      metric(
+        'Outer support',
+        formatPercent(outerSupport),
+        outerSupport !== null && outerSupport >= 1 ? 'positive' : 'warning',
+        `${String(result.valid_outer_count ?? '—')}/${String(result.expected_outer_count ?? '—')} strata`,
+      ),
+      metric(
+        'Coordinate support',
+        formatPercent(coordSupport),
+        coordSupport !== null && coordSupport >= 1 ? 'positive' : 'warning',
+        `${String(result.valid_coordinate_count ?? '—')}/${String(result.expected_coordinate_count ?? '—')} cells`,
+      ),
+      metric('Between variance', result.between_variance),
+      ...(finiteNumber(result.stratum_mean_median) !== null ? [metric('Stratum median', result.stratum_mean_median)] : []),
+      ...(finiteNumber(result.stratum_mean_iqr) !== null ? [metric('Stratum IQR', result.stratum_mean_iqr)] : []),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function correlationMatrixVisualization(result: JsonObject): VisualizationModel {
+  const keys = Array.isArray(result.keys) ? result.keys.map(String) : []
+  const matrix = Array.isArray(result.correlation_matrix)
+    ? result.correlation_matrix.map((row) => (Array.isArray(row) ? row.map((v) => finiteNumber(v)) : []))
+    : []
+  const rawPMatrix = Array.isArray(result.adjusted_p_value_matrix)
+    ? result.adjusted_p_value_matrix
+    : Array.isArray(result.p_value_matrix) ? result.p_value_matrix : []
+  const pMatrix = rawPMatrix.map((row) => (Array.isArray(row) ? row.map((v) => finiteNumber(v)) : []))
+  const alpha = finiteNumber(result.alpha) ?? 0.05
+  const pairs = Array.isArray(result.pairs) ? result.pairs.map(objectValue) : []
+  const sortedPairs = [...pairs].sort((a, b) => Math.abs(finiteNumber(b.statistic) ?? 0) - Math.abs(finiteNumber(a.statistic) ?? 0))
+  const significantCount = pairs.filter((pair) => pair.significant === true).length
+  const strongest = sortedPairs[0]
+  const panels: VisualizationPanel[] = []
+  if (keys.length > 0 && matrix.length > 0) {
+    panels.push({
+      kind: 'correlation-heatmap',
+      title: 'Pairwise correlation heatmap',
+      purpose: 'Color-codes signed correlation coefficients from -1 to +1 with significance markers after multiplicity adjustment so strongly linked or collinear variables stand out.',
+      keys,
+      matrix,
+      pMatrix,
+      alpha,
+    })
+  }
+  if (sortedPairs.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Top correlated pairs',
+      purpose: 'Ranks pairwise associations by |r| with raw and adjusted p-values, Fisher-z confidence intervals, and significance calls.',
+      columns: ['Variable A', 'Variable B', 'r', 'p-value', 'Adjusted p', 'CI low', 'CI high', 'Significant'],
+      rows: sortedPairs.slice(0, 50).map((pair) => [
+        String(pair.var_a ?? '—'),
+        String(pair.var_b ?? '—'),
+        finiteNumber(pair.statistic),
+        finiteNumber(pair.p_value),
+        finiteNumber(pair.adjusted_p_value),
+        finiteNumber(pair.ci_low),
+        finiteNumber(pair.ci_high),
+        pair.significant === true ? 'Yes' : 'No',
+      ]),
+    })
+  }
+  return {
+    family: 'statistical inference',
+    title: 'Correlation matrix',
+    subtitle: `${titleCase(String(result.method ?? 'pearson'))} · ${keys.length} variables · n = ${String(result.n ?? '—')} · ${String(result.p_adjust_method ?? 'none').replaceAll('_', ' ')}`,
+    metrics: [
+      metric('Variables', keys.length),
+      metric('Observations (n)', result.n),
+      metric('Significant pairs', `${significantCount} / ${pairs.length}`, significantCount > 0 ? 'positive' : 'neutral'),
+      ...(strongest ? [metric(
+        'Strongest pair',
+        strongest.statistic,
+        strongest.significant === true ? 'positive' : 'neutral',
+        `${String(strongest.var_a)} vs ${String(strongest.var_b)}`,
+      )] : []),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function distributionComparisonVisualization(request: JsonObject, result: JsonObject): VisualizationModel {
+  const mode = String(result.mode ?? 'continuous')
+  const alpha = finiteNumber(result.alpha) ?? 0.05
+  const ksP = finiteNumber(result.ks_p_value)
+  const edges = numberArray(result.histogram_edges)
+  const histA = numberArray(result.histogram_a)
+  const histB = numberArray(result.histogram_b)
+  const panels: VisualizationPanel[] = []
+  if (edges.length >= 2 && histA.length === edges.length - 1 && histB.length === edges.length - 1) {
+    panels.push({
+      kind: 'dual-histogram',
+      title: 'Overlaid distribution histograms (Sample A vs Sample B)',
+      purpose: 'Overlays server-computed histogram counts for Sample A and Sample B on shared edges so location shifts, spread changes, and tail divergence are directly comparable.',
+      edges,
+      countsA: histA,
+      countsB: histB,
+      labelA: 'Sample A',
+      labelB: 'Sample B',
+      xLabel: 'Observed value',
+      yLabel: 'Count',
+    })
+  } else if (mode === 'discrete') {
+    const countsA = numberArray(request.counts_a)
+    const countsB = numberArray(request.counts_b)
+    if (countsA.length > 0 && countsA.length === countsB.length) {
+      panels.push({
+        kind: 'dual-histogram',
+        title: 'Discrete frequency comparison (A vs B)',
+        purpose: 'Compares observed discrete category counts across both distributions alongside divergence metrics.',
+        edges: Array.from({ length: countsA.length + 1 }, (_, index) => index + 0.5),
+        countsA,
+        countsB,
+        labelA: 'Counts A',
+        labelB: 'Counts B',
+        xLabel: 'Category',
+        yLabel: 'Count',
+      })
+    }
+  }
+  const divergenceRows: Array<Array<string | number | boolean | null>> = [
+    ...(finiteNumber(result.ks_statistic) !== null ? [['KS statistic', finiteNumber(result.ks_statistic), ksP !== null ? `p = ${displayNumber(ksP)}` : 'Max empirical CDF gap']] : []),
+    ...(finiteNumber(result.wasserstein_distance) !== null ? [['Wasserstein distance', finiteNumber(result.wasserstein_distance), 'Earth-mover transport distance']] : []),
+    ...(finiteNumber(result.energy_distance) !== null ? [['Energy distance', finiteNumber(result.energy_distance), 'Multiscale location/shape distance']] : []),
+    ...(finiteNumber(result.js_divergence) !== null ? [['Jensen–Shannon divergence', finiteNumber(result.js_divergence), `Bounded symmetric (${String(result.log_base ?? 'bits')})`]] : []),
+    ...(finiteNumber(result.js_distance) !== null ? [['Jensen–Shannon distance', finiteNumber(result.js_distance), 'Square root of JS divergence']] : []),
+    ...(finiteNumber(result.kl_a_to_b) !== null ? [['KL divergence (A → B)', finiteNumber(result.kl_a_to_b), `Directed relative entropy (${String(result.log_base ?? 'bits')})`]] : []),
+    ...(finiteNumber(result.total_variation_distance) !== null ? [['Total variation distance', finiteNumber(result.total_variation_distance), 'Half L1 probability difference']] : []),
+  ]
+  if (divergenceRows.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Distribution divergence metrics',
+      purpose: 'Summarizes complementary statistical distance and information-theoretic divergence metrics computed server-side between the two distributions.',
+      columns: ['Metric', 'Value', 'Interpretation'],
+      rows: divergenceRows,
+    })
+  }
+  return {
+    family: 'statistical inference',
+    title: ksP !== null && ksP < alpha ? 'Distributions differ significantly' : 'Distribution comparison',
+    subtitle: `${titleCase(mode)} mode · log base ${String(result.log_base ?? 'bits')} · α = ${displayNumber(alpha, 3)}`,
+    metrics: [
+      ...(finiteNumber(result.ks_statistic) !== null ? [metric('KS statistic', result.ks_statistic, ksP !== null && ksP < alpha ? 'positive' : 'neutral', ksP !== null ? `p = ${displayNumber(ksP)}` : undefined)] : []),
+      ...(finiteNumber(result.wasserstein_distance) !== null ? [metric('Wasserstein', result.wasserstein_distance)] : []),
+      ...(finiteNumber(result.js_divergence) !== null ? [metric('JS divergence', result.js_divergence, 'neutral', finiteNumber(result.js_distance) !== null ? `dist ${displayNumber(result.js_distance)}` : undefined)] : []),
+      ...(finiteNumber(result.kl_a_to_b) !== null ? [metric('KL (A → B)', result.kl_a_to_b)] : []),
+      ...(finiteNumber(result.total_variation_distance) !== null ? [metric('Total variation', result.total_variation_distance)] : []),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function binomialExactVisualization(result: JsonObject): VisualizationModel {
+  const significant = result.significant === true
+  const successes = finiteNumber(result.successes) ?? 0
+  const trials = finiteNumber(result.trials) ?? 0
+  const observed = finiteNumber(result.observed_proportion)
+  const nullProb = finiteNumber(result.null_probability)
+  const expectedCount = nullProb !== null ? trials * nullProb : null
+  const panels: VisualizationPanel[] = []
+  if (observed !== null) {
+    panels.push({
+      kind: 'range-intervals',
+      title: 'Observed proportion with Clopper–Pearson CI vs null',
+      purpose: 'Plots the exact Clopper–Pearson confidence interval around the observed proportion against the null reference probability to assess direction and precision.',
+      xLabel: 'Success proportion',
+      reference: nullProb ?? undefined,
+      referenceLabel: nullProb !== null ? `Null p₀ = ${displayNumber(nullProb, 3)}` : undefined,
+      items: [{
+        label: 'Observed proportion',
+        estimate: observed,
+        low: finiteNumber(result.ci_low),
+        high: finiteNumber(result.ci_high),
+        badge: `${successes}/${trials}`,
+        significant,
+      }],
+    })
+  }
+  if (expectedCount !== null) {
+    panels.push({
+      kind: 'bar-chart',
+      title: 'Observed vs expected successes',
+      purpose: 'Contrasts observed success counts against expected counts under the null probability so practical effect size accompanies the exact p-value.',
+      yLabel: 'Count',
+      bars: [
+        { label: 'Observed', value: successes, tone: significant ? 'accent' : 'neutral' },
+        { label: 'Expected', value: expectedCount, tone: 'secondary' },
+      ],
+    })
+  }
+  return {
+    family: 'statistical inference',
+    title: significant ? 'Significant departure from null proportion' : 'No significant departure from null proportion',
+    subtitle: `Exact binomial (${String(result.alternative ?? 'two-sided')}) · α = ${displayNumber(result.alpha, 3)}`,
+    metrics: [
+      metric('Decision', significant ? 'Significant' : 'Not significant', significant ? 'positive' : 'neutral'),
+      metric('Exact p-value', result.p_value),
+      metric('Observed proportion', observed, 'neutral', `${successes}/${trials}`),
+      metric('Fold enrichment', result.fold_enrichment, significant ? 'positive' : 'neutral'),
+      metric('Clopper–Pearson CI', `[${displayNumber(result.ci_low, 3)}, ${displayNumber(result.ci_high, 3)}]`),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function hypergeometricEnrichmentVisualization(result: JsonObject): VisualizationModel {
+  const significant = result.significant === true
+  const observed = finiteNumber(result.observed_successes) ?? 0
+  const expected = finiteNumber(result.expected_successes) ?? 0
+  const popSize = finiteNumber(result.population_size) ?? 0
+  const popSucc = finiteNumber(result.population_successes) ?? 0
+  const sampleSize = finiteNumber(result.sample_size) ?? 0
+  const bgRate = popSize > 0 ? popSucc / popSize : null
+  const sampleRate = sampleSize > 0 ? observed / sampleSize : null
+  const panels: VisualizationPanel[] = [
+    {
+      kind: 'bar-chart',
+      title: 'Observed vs expected successes',
+      purpose: 'Compares observed hit count in the drawn sample against the hypergeometric null expectation to judge enrichment magnitude directly.',
+      yLabel: 'Success count',
+      bars: [
+        { label: 'Observed', value: observed, tone: significant ? 'accent' : 'neutral', detail: sampleRate !== null ? formatPercent(sampleRate) : undefined },
+        { label: 'Expected', value: expected, tone: 'secondary', detail: bgRate !== null ? formatPercent(bgRate) : undefined },
+      ],
+    },
+    {
+      kind: 'summary-table',
+      title: 'Enrichment contingency summary',
+      purpose: 'Documents exact sample and background hit counts, rates, fold enrichment, odds ratio, and exact hypergeometric p-value.',
+      columns: ['Quantity', 'Value'],
+      rows: [
+        ['Sample successes / sample size', `${observed} / ${sampleSize} (${formatPercent(sampleRate)})`],
+        ['Population successes / population size', `${popSucc} / ${popSize} (${formatPercent(bgRate)})`],
+        ['Expected sample successes', expected],
+        ['Fold enrichment', finiteNumber(result.fold_enrichment)],
+        ['Odds ratio', finiteNumber(result.odds_ratio)],
+        ['Exact p-value', finiteNumber(result.p_value)],
+      ],
+    },
+  ]
+  return {
+    family: 'statistical inference',
+    title: significant ? 'Significant enrichment detected' : 'No significant enrichment detected',
+    subtitle: `Hypergeometric (${String(result.alternative ?? 'greater')}) · α = ${displayNumber(result.alpha, 3)}`,
+    metrics: [
+      metric('Decision', significant ? 'Significant' : 'Not significant', significant ? 'positive' : 'neutral'),
+      metric('Exact p-value', result.p_value),
+      metric('Fold enrichment', result.fold_enrichment, significant ? 'positive' : 'neutral'),
+      metric('Odds ratio', result.odds_ratio),
+      metric('Observed / Expected', `${displayNumber(observed, 2)} / ${displayNumber(expected, 2)}`),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function twoProportionTestVisualization(result: JsonObject): VisualizationModel {
+  const significant = result.significant === true
+  const propA = finiteNumber(result.proportion_a)
+  const propB = finiteNumber(result.proportion_b)
+  const diff = finiteNumber(result.proportion_difference)
+  const panels: VisualizationPanel[] = []
+  if (propA !== null && propB !== null) {
+    panels.push({
+      kind: 'bar-chart',
+      title: 'Observed proportions (Group A vs Group B)',
+      purpose: 'Compares group success proportions directly on a shared scale alongside raw success/trial counts.',
+      yLabel: 'Proportion',
+      bars: [
+        { label: 'Group A', value: propA, tone: 'accent', detail: `${String(result.successes_a ?? '—')}/${String(result.trials_a ?? '—')}` },
+        { label: 'Group B', value: propB, tone: 'secondary', detail: `${String(result.successes_b ?? '—')}/${String(result.trials_b ?? '—')}` },
+      ],
+    })
+  }
+  if (diff !== null) {
+    panels.push({
+      kind: 'range-intervals',
+      title: 'Proportion difference confidence interval',
+      purpose: 'Displays the estimated difference (Group A − Group B) and its confidence interval relative to zero so uncertainty and direction are explicit.',
+      xLabel: 'Proportion difference (A − B)',
+      reference: 0,
+      referenceLabel: 'Zero difference',
+      items: [{
+        label: 'Δ (A − B)',
+        estimate: diff,
+        low: finiteNumber(result.ci_low),
+        high: finiteNumber(result.ci_high),
+        significant,
+      }],
+    })
+  }
+  return {
+    family: 'statistical inference',
+    title: significant ? 'Significant difference between proportions' : 'No significant difference between proportions',
+    subtitle: `${String(result.method ?? 'two_proportion').replaceAll('_', ' ')} (${String(result.alternative ?? 'two-sided')}) · α = ${displayNumber(result.alpha, 3)}`,
+    metrics: [
+      metric('Decision', significant ? 'Significant' : 'Not significant', significant ? 'positive' : 'neutral'),
+      metric('p-value', result.p_value),
+      metric('Difference (A − B)', diff, significant ? 'positive' : 'neutral', `[${displayNumber(result.ci_low, 3)}, ${displayNumber(result.ci_high, 3)}]`),
+      metric('Odds ratio', result.odds_ratio),
+      ...(finiteNumber(result.z_statistic) !== null ? [metric('z-statistic', result.z_statistic)] : []),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function logisticRegressionVisualization(result: JsonObject): VisualizationModel {
+  const alpha = finiteNumber(result.alpha) ?? 0.05
+  const coefficients = Array.isArray(result.coefficients) ? result.coefficients.map(objectValue) : []
+  const converged = result.converged === true
+  const rocAuc = finiteNumber(result.roc_auc)
+  const llrP = finiteNumber(result.llr_p_value)
+  const panels: VisualizationPanel[] = []
+  if (coefficients.length > 0) {
+    panels.push({
+      kind: 'range-intervals',
+      title: 'Coefficient forest plot (log-odds with CI)',
+      purpose: 'Displays each predictor log-odds coefficient and confidence interval against zero (odds ratio = 1) to evaluate effect direction, magnitude, and significance.',
+      xLabel: 'Log-odds coefficient (β)',
+      reference: 0,
+      referenceLabel: 'Null (β = 0, OR = 1)',
+      items: coefficients.map((row, index) => {
+        const p = finiteNumber(row.p_value)
+        const orVal = finiteNumber(row.odds_ratio)
+        return {
+          label: String(row.name ?? row.term ?? `term_${index}`),
+          estimate: finiteNumber(row.estimate) ?? 0,
+          low: finiteNumber(row.ci_low),
+          high: finiteNumber(row.ci_high),
+          significant: p !== null && p < alpha,
+          badge: orVal !== null ? `OR ${displayNumber(orVal, 3)}` : undefined,
+        }
+      }),
+    })
+    panels.push({
+      kind: 'summary-table',
+      title: 'Logistic regression coefficients and odds ratios',
+      purpose: 'Reports exact log-odds estimates, standard errors, Wald z-statistics, p-values, odds ratios, and odds-ratio confidence intervals.',
+      columns: ['Term', 'β', 'SE', 'z', 'p-value', 'Odds ratio', 'OR CI low', 'OR CI high'],
+      rows: coefficients.map((row, index) => [
+        String(row.name ?? row.term ?? `term_${index}`),
+        finiteNumber(row.estimate),
+        finiteNumber(row.std_error),
+        finiteNumber(row.z_statistic),
+        finiteNumber(row.p_value),
+        finiteNumber(row.odds_ratio),
+        finiteNumber(row.or_ci_low),
+        finiteNumber(row.or_ci_high),
+      ]),
+    })
+  }
+  return {
+    family: 'regression & models',
+    title: 'Logistic regression fit',
+    subtitle: `n = ${String(result.n ?? '—')} · ${String(result.n_features ?? '—')} feature(s) · ${converged ? 'converged' : 'did not converge'}`,
+    metrics: [
+      metric('ROC-AUC', rocAuc, rocAuc !== null && rocAuc >= 0.7 ? 'positive' : 'neutral'),
+      metric('McFadden R²', result.mcfadden_r_squared),
+      metric('LLR p-value', llrP, llrP !== null && llrP < alpha ? 'positive' : 'neutral'),
+      metric('AIC', result.aic),
+      metric('BIC', result.bic),
+      metric('Converged', converged ? 'Yes' : 'No', converged ? 'positive' : 'warning'),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function distanceClusteringVisualization(result: JsonObject): VisualizationModel {
+  const labels = Array.isArray(result.labels) ? result.labels.map((v) => finiteNumber(v) ?? -1) : []
+  const clusters = Array.isArray(result.clusters) ? result.clusters.map(objectValue) : []
+  const medoidSet = new Set(
+    clusters.map((cluster) => finiteNumber(cluster.medoid_index)).filter((v): v is number => v !== null),
+  )
+  const coords = Array.isArray(result.mds_coordinates) ? result.mds_coordinates.map((row) => numberArray(row)) : []
+  const mdsVar = numberArray(result.mds_explained_variance_ratio)
+  const var12 = (mdsVar[0] ?? 0) + (mdsVar[1] ?? 0)
+  const silhouette = finiteNumber(result.silhouette_mean)
+  const noiseCount = finiteNumber(result.noise_count) ?? 0
+  const panels: VisualizationPanel[] = []
+  if (coords.length > 0) {
+    const stride = Math.max(1, Math.ceil(coords.length / 1000))
+    const points: Array<{ x: number; y: number; group: string; isMedoid: boolean; label: string }> = []
+    for (let index = 0; index < coords.length; index += stride) {
+      const coord = coords[index]
+      if (coord.length === 0) continue
+      const clusterLabel = labels[index] ?? -1
+      points.push({
+        x: coord[0],
+        y: coord.length >= 2 ? coord[1] : index + 1,
+        group: clusterLabel < 0 ? 'Noise' : `Cluster ${clusterLabel}`,
+        isMedoid: medoidSet.has(index),
+        label: `Item ${index}`,
+      })
+    }
+    // Ensure every medoid is included even when stride > 1
+    if (stride > 1) {
+      for (const mIdx of medoidSet) {
+        if (mIdx % stride !== 0 && coords[mIdx] && coords[mIdx].length > 0) {
+          const clusterLabel = labels[mIdx] ?? -1
+          points.push({
+            x: coords[mIdx][0],
+            y: coords[mIdx].length >= 2 ? coords[mIdx][1] : mIdx + 1,
+            group: clusterLabel < 0 ? 'Noise' : `Cluster ${clusterLabel}`,
+            isMedoid: true,
+            label: `Item ${mIdx} (medoid)`,
+          })
+        }
+      }
+    }
+    panels.push({
+      kind: 'cluster-scatter',
+      title: '2D MDS embedding colored by cluster',
+      purpose: 'Projects pairwise distances into two classical MDS coordinates colored by cluster assignment with highlighted medoids to evaluate cluster separation and cohesion.',
+      xLabel: mdsVar[0] !== undefined ? `MDS 1 (${formatPercent(mdsVar[0])})` : 'MDS 1',
+      yLabel: coords[0].length >= 2 ? (mdsVar[1] !== undefined ? `MDS 2 (${formatPercent(mdsVar[1])})` : 'MDS 2') : 'Item index',
+      points,
+    })
+  }
+  if (clusters.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Cluster medoids and intra-cluster distances',
+      purpose: 'Summarizes size, representative medoid index, and mean pairwise distance within every discovered cluster.',
+      columns: ['Cluster', 'Size', 'Medoid index', 'Mean intra-distance'],
+      rows: clusters.map((cluster) => [
+        `Cluster ${String(cluster.cluster_id ?? '—')}`,
+        finiteNumber(cluster.size),
+        finiteNumber(cluster.medoid_index),
+        finiteNumber(cluster.mean_intra_distance),
+      ]),
+    })
+  }
+  return {
+    family: 'multivariate',
+    title: 'Distance clustering & MDS',
+    subtitle: `${titleCase(String(result.method ?? 'clustering'))}${result.linkage ? ` (${String(result.linkage)})` : ''} · ${String(result.n_clusters ?? clusters.length)} cluster(s) across ${String(result.n_items ?? labels.length)} items`,
+    metrics: [
+      metric('Clusters', result.n_clusters ?? clusters.length),
+      metric('Items', result.n_items ?? labels.length),
+      metric('Silhouette mean', silhouette, silhouette !== null && silhouette >= 0.5 ? 'positive' : 'neutral'),
+      metric('Noise items', noiseCount, noiseCount > 0 ? 'warning' : 'neutral'),
+      ...(mdsVar.length > 0 ? [metric('MDS 1+2 variance', formatPercent(var12))] : []),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function pcaVisualization(result: JsonObject): VisualizationModel {
+  const evr = numberArray(result.explained_variance_ratio)
+  const cum = numberArray(result.cumulative_explained_variance_ratio)
+  const sv = numberArray(result.singular_values)
+  const featureNames = Array.isArray(result.feature_names) ? result.feature_names.map(String) : []
+  const loadings = Array.isArray(result.loadings) ? result.loadings.map((row) => numberArray(row)) : []
+  const nSamples = finiteNumber(result.n_samples) ?? 0
+  const nFeatures = finiteNumber(result.n_features) ?? featureNames.length
+  const nComponents = finiteNumber(result.n_components) ?? evr.length
+  const hasPlotScores = Array.isArray(result.plot_scores) && result.plot_scores.length > 0
+  const rawScores = hasPlotScores
+    ? (result.plot_scores as unknown[])
+    : Array.isArray(result.scores) ? (result.scores as unknown[]) : []
+  const panels: VisualizationPanel[] = []
+  const notes = warningsFrom(result)
+
+  if (rawScores.length > 0) {
+    const maxPoints = 1000
+    const stride = Math.max(1, Math.ceil(rawScores.length / maxPoints))
+    const points: Array<{ x: number; y: number; group: string; label: string }> = []
+    for (let index = 0; index < rawScores.length; index += stride) {
+      const entry = rawScores[index]
+      let pc1: number | null = null
+      let pc2: number | null = null
+      if (Array.isArray(entry)) {
+        pc1 = finiteNumber(entry[0])
+        pc2 = entry.length >= 2 ? finiteNumber(entry[1]) : index + 1
+      } else if (entry !== null && typeof entry === 'object') {
+        const obj = objectValue(entry)
+        pc1 = finiteNumber(obj.pc1 ?? obj.x ?? obj.PC1)
+        pc2 = finiteNumber(obj.pc2 ?? obj.y ?? obj.PC2) ?? index + 1
+      }
+      if (pc1 !== null && pc2 !== null) {
+        points.push({ x: pc1, y: pc2, group: 'Samples', label: `Sample ${index + 1}` })
+      }
+    }
+    if (hasPlotScores || rawScores.length > maxPoints) {
+      notes.push(`PCA score scatter displays ${points.length} sampled points out of ${nSamples || rawScores.length} total samples.`)
+    }
+    if (points.length > 0) {
+      panels.push({
+        kind: 'cluster-scatter',
+        title: nComponents >= 2 ? 'PC1 vs PC2 score scatter' : 'PC1 score profile',
+        purpose: 'Projects observations onto leading principal components to expose clusters, gradients, and outliers using server-computed or bounded sampled scores.',
+        xLabel: evr[0] !== undefined ? `PC1 (${formatPercent(evr[0])})` : 'PC1',
+        yLabel: nComponents >= 2 ? (evr[1] !== undefined ? `PC2 (${formatPercent(evr[1])})` : 'PC2') : 'Sample index',
+        points,
+      })
+    }
+  }
+
+  if (evr.length > 0) {
+    panels.push({
+      kind: 'scree-chart',
+      title: 'Explained and cumulative variance (scree)',
+      purpose: 'Shows variance captured by each principal component alongside cumulative variance to evaluate effective dimensionality.',
+      components: evr.map((ratio, index) => ({
+        label: `PC${index + 1}`,
+        ratio,
+        cumulative: cum[index] ?? ratio,
+        singularValue: sv[index] ?? null,
+      })),
+    })
+  }
+
+  if (loadings.length > 0 && loadings[0].length > 0) {
+    const pc1Loadings = loadings[0]
+    const pc2Loadings = loadings[1] ?? []
+    const hasPc2 = pc2Loadings.length === pc1Loadings.length
+    const rankedFeatures = pc1Loadings.map((v1, index) => ({
+      name: featureNames[index] ?? `feature_${index}`,
+      pc1: v1,
+      pc2: hasPc2 ? pc2Loadings[index] : null,
+      magnitude: Math.max(Math.abs(v1), hasPc2 ? Math.abs(pc2Loadings[index]) : 0),
+    })).sort((a, b) => b.magnitude - a.magnitude).slice(0, 20)
+    panels.push({
+      kind: 'summary-table',
+      title: 'Top feature loadings',
+      purpose: 'Lists the highest-magnitude feature loadings on leading principal components so the physical meaning of each axis is transparent.',
+      columns: hasPc2 ? ['Feature', 'PC1 loading', 'PC2 loading', 'Max |loading|'] : ['Feature', 'PC1 loading', '|PC1|'],
+      rows: rankedFeatures.map((item) => (
+        hasPc2 ? [item.name, item.pc1, item.pc2, item.magnitude] : [item.name, item.pc1, item.magnitude]
+      )),
+    })
+  }
+
+  const lastCum = cum.length > 0 ? cum[cum.length - 1] : null
+  return {
+    family: 'multivariate',
+    title: 'Principal component analysis',
+    subtitle: `${nSamples} samples × ${nFeatures} features · ${nComponents} component(s) · ${result.standardize ? 'standardized' : 'unstandardized'}`,
+    metrics: [
+      metric('PC1 variance', formatPercent(evr[0]), 'positive'),
+      ...(evr[1] !== undefined ? [metric('PC2 variance', formatPercent(evr[1]))] : []),
+      metric('Cumulative variance', formatPercent(lastCum)),
+      metric('Components', nComponents),
+      metric('Samples', nSamples),
+    ],
+    panels,
+    notes,
+  }
+}
+
+function classificationMetricsVisualization(result: JsonObject): VisualizationModel {
+  const rocAuc = finiteNumber(result.roc_auc)
+  const rocLow = finiteNumber(result.roc_auc_ci_low)
+  const rocHigh = finiteNumber(result.roc_auc_ci_high)
+  const prAuc = finiteNumber(result.pr_auc)
+  const baseRate = finiteNumber(result.base_rate)
+  const rawRoc = Array.isArray(result.roc_curve) ? result.roc_curve.map(objectValue) : []
+  const rawPr = Array.isArray(result.pr_curve) ? result.pr_curve.map(objectValue) : []
+  const rocPoints = rawRoc
+    .map((pt) => ({ x: finiteNumber(pt.fpr), y: finiteNumber(pt.tpr) }))
+    .filter((pt): pt is { x: number; y: number } => pt.x !== null && pt.y !== null)
+  const prPoints = rawPr
+    .map((pt) => ({ x: finiteNumber(pt.recall), y: finiteNumber(pt.precision) }))
+    .filter((pt): pt is { x: number; y: number } => pt.x !== null && pt.y !== null)
+  const panels: VisualizationPanel[] = []
+
+  if (rocPoints.length >= 2) {
+    panels.push({
+      kind: 'roc-curve',
+      title: 'ROC curve',
+      purpose: 'Plots true positive rate against false positive rate from server-sampled thresholds against the chance diagonal to diagnose global ranking discrimination.',
+      xLabel: 'False positive rate (FPR)',
+      yLabel: 'True positive rate (TPR)',
+      points: rocPoints,
+      aucLabel: rocAuc !== null ? `ROC-AUC ${displayNumber(rocAuc, 3)}` : 'ROC curve',
+    })
+  }
+  if (prPoints.length >= 2) {
+    panels.push({
+      kind: 'pr-curve',
+      title: 'Precision–recall curve',
+      purpose: 'Tracks positive predictive precision across recall levels relative to the base rate so minority-class screening performance is clear.',
+      xLabel: 'Recall',
+      yLabel: 'Precision',
+      points: prPoints,
+      baseRate,
+      aucLabel: prAuc !== null ? `PR-AUC ${displayNumber(prAuc, 3)}` : 'PR curve',
+    })
+  }
+  if (rocPoints.length < 2 && prPoints.length < 2 && (rocAuc !== null || prAuc !== null)) {
+    panels.push({
+      kind: 'range-intervals',
+      title: 'Discrimination summary (ROC-AUC & PR-AUC)',
+      purpose: 'Displays server-computed ROC-AUC with its DeLong confidence interval and PR-AUC against the 0.5 chance baseline when full curve arrays are omitted.',
+      xLabel: 'Area under curve',
+      reference: 0.5,
+      referenceLabel: 'Chance (0.5)',
+      items: [
+        ...(rocAuc !== null ? [{
+          label: 'ROC-AUC (DeLong CI)',
+          estimate: rocAuc,
+          low: rocLow,
+          high: rocHigh,
+          significant: rocLow !== null ? rocLow > 0.5 : rocAuc > 0.5,
+        }] : []),
+        ...(prAuc !== null ? [{
+          label: 'PR-AUC',
+          estimate: prAuc,
+          low: null,
+          high: null,
+          badge: baseRate !== null ? `base ${formatPercent(baseRate)}` : undefined,
+        }] : []),
+      ],
+    })
+  }
+
+  const ef = Array.isArray(result.enrichment_factors) ? result.enrichment_factors.map(objectValue) : []
+  if (ef.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Enrichment factors by screening fraction',
+      purpose: 'Quantifies hit enrichment over random selection at each library budget fraction to guide experimental follow-up depth.',
+      columns: ['Fraction', 'Top N', 'Hits', 'Enrichment factor', 'Recall'],
+      rows: ef.map((row) => [
+        formatPercent(row.fraction),
+        finiteNumber(row.top_n),
+        finiteNumber(row.hits),
+        finiteNumber(row.ef),
+        formatPercent(row.recall),
+      ]),
+    })
+  }
+  const topK = Array.isArray(result.top_k_metrics) ? result.top_k_metrics.map(objectValue) : []
+  if (topK.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Top-k precision and recall',
+      purpose: 'Reports exact hit counts, precision, and recall among the top-k highest-scoring candidates.',
+      columns: ['k', 'Effective k', 'Hits', 'Precision', 'Recall'],
+      rows: topK.map((row) => [
+        finiteNumber(row.k),
+        finiteNumber(row.effective_k),
+        finiteNumber(row.hits),
+        formatPercent(row.precision),
+        formatPercent(row.recall),
+      ]),
+    })
+  }
+
+  return {
+    family: 'ranking & screening',
+    title: 'Classification & screening metrics',
+    subtitle: `n = ${String(result.n ?? '—')} (${String(result.n_positive ?? '—')} positives, base rate ${formatPercent(baseRate)})`,
+    metrics: [
+      metric(
+        'ROC-AUC',
+        rocAuc,
+        rocAuc !== null && rocAuc >= 0.7 ? 'positive' : 'neutral',
+        rocLow !== null && rocHigh !== null ? `DeLong CI [${displayNumber(rocLow, 3)}, ${displayNumber(rocHigh, 3)}]` : undefined,
+      ),
+      metric('PR-AUC', prAuc, 'neutral', baseRate !== null ? `Base rate ${formatPercent(baseRate)}` : undefined),
+      metric('Youden J', result.youden_j, 'neutral', finiteNumber(result.youden_threshold) !== null ? `Threshold ${displayNumber(result.youden_threshold, 3)}` : undefined),
+      metric('Positives / Total', `${String(result.n_positive ?? '—')} / ${String(result.n ?? '—')}`),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+const PARETO_META_KEYS = new Set([
+  'index', 'row_index', 'is_pareto_front', 'front_rank', 'rank',
+  'crowding_distance', 'desirability', 'desirability_score',
+])
+
+function paretoFrontVisualization(request: JsonObject, result: JsonObject): VisualizationModel {
+  const nRows = finiteNumber(result.n_rows) ?? 0
+  const paretoCount = finiteNumber(result.pareto_count) ?? 0
+  const objectives = Array.isArray(request.objectives) ? request.objectives.map(objectValue) : []
+  let xKey = typeof objectives[0]?.key === 'string' ? objectives[0].key : ''
+  let yKey = typeof objectives[1]?.key === 'string' ? objectives[1].key : ''
+  const xDir = typeof objectives[0]?.direction === 'string' ? objectives[0].direction : ''
+  const yDir = typeof objectives[1]?.direction === 'string' ? objectives[1].direction : ''
+
+  const frontierPoints: Array<{ x: number; y: number; index?: number }> = []
+  const dominatedPoints: Array<{ x: number; y: number; index?: number }> = []
+  const plotPoints = Array.isArray(result.plot_points) ? result.plot_points.map(objectValue) : []
+
+  if (plotPoints.length > 0) {
+    for (let idx = 0; idx < plotPoints.length; idx += 1) {
+      const pt = plotPoints[idx]
+      let x: number | null = null
+      let y: number | null = null
+      if (Array.isArray(pt.coords) && pt.coords.length >= 2) {
+        x = finiteNumber(pt.coords[0])
+        y = finiteNumber(pt.coords[1])
+      } else if (pt.objectives !== null && typeof pt.objectives === 'object' && !Array.isArray(pt.objectives)) {
+        const obj = objectValue(pt.objectives)
+        const objKeys = Object.keys(obj)
+        if (!xKey && objKeys[0]) xKey = objKeys[0]
+        if (!yKey && objKeys[1]) yKey = objKeys[1]
+        x = finiteNumber(obj[xKey])
+        y = finiteNumber(obj[yKey])
+      } else if (pt.values !== null && typeof pt.values === 'object' && !Array.isArray(pt.values)) {
+        const vals = objectValue(pt.values)
+        const valKeys = Object.keys(vals)
+        if (!xKey && valKeys[0]) xKey = valKeys[0]
+        if (!yKey && valKeys[1]) yKey = valKeys[1]
+        x = finiteNumber(vals[xKey])
+        y = finiteNumber(vals[yKey])
+      } else {
+        if (!xKey || !yKey) {
+          const numericKeys = Object.keys(pt).filter((k) => !PARETO_META_KEYS.has(k) && finiteNumber(pt[k]) !== null)
+          if (!xKey && numericKeys[0]) xKey = numericKeys[0]
+          if (!yKey && numericKeys[1]) yKey = numericKeys[1]
+        }
+        x = finiteNumber(pt[xKey])
+        y = finiteNumber(pt[yKey])
+      }
+      if (x === null || y === null) continue
+      const rowIdx = finiteNumber(pt.index ?? pt.row_index) ?? idx
+      const onFront = pt.is_pareto_front === true || finiteNumber(pt.front_rank ?? pt.rank) === 1
+      if (onFront) frontierPoints.push({ x, y, index: rowIdx })
+      else dominatedPoints.push({ x, y, index: rowIdx })
+    }
+  } else if (Array.isArray(request.rows) && request.rows.length > 0) {
+    const rows = request.rows.map(objectValue)
+    const isFront = Array.isArray(result.is_pareto_front) ? result.is_pareto_front : []
+    if (!xKey || !yKey) {
+      const rowKeys = Object.keys(rows[0]).filter((k) => finiteNumber(rows[0][k]) !== null)
+      if (!xKey && rowKeys[0]) xKey = rowKeys[0]
+      if (!yKey && rowKeys[1]) yKey = rowKeys[1]
+    }
+    if (xKey && yKey) {
+      const maxTotal = 500
+      const stride = Math.max(1, Math.ceil(rows.length / maxTotal))
+      for (let idx = 0; idx < rows.length; idx += 1) {
+        const onFront = isFront[idx] === true
+        if (!onFront && idx % stride !== 0) continue
+        const x = finiteNumber(rows[idx][xKey])
+        const y = finiteNumber(rows[idx][yKey])
+        if (x === null || y === null) continue
+        if (onFront && frontierPoints.length < maxTotal) frontierPoints.push({ x, y, index: idx })
+        else if (!onFront && dominatedPoints.length < maxTotal) dominatedPoints.push({ x, y, index: idx })
+      }
+    }
+  }
+
+  const panels: VisualizationPanel[] = []
+  if (frontierPoints.length > 0 || dominatedPoints.length > 0) {
+    panels.push({
+      kind: 'pareto-scatter',
+      title: '2D objective space and Pareto frontier',
+      purpose: 'Highlights non-dominated Pareto-optimal candidates along the frontier against dominated alternatives so multi-objective tradeoffs are immediately visible.',
+      xLabel: `${xKey || 'Objective 1'}${xDir ? ` (${xDir})` : ''}`,
+      yLabel: `${yKey || 'Objective 2'}${yDir ? ` (${yDir})` : ''}`,
+      frontierPoints,
+      dominatedPoints,
+    })
+  }
+
+  const paretoIndices = Array.isArray(result.pareto_indices) ? numberArray(result.pareto_indices) : []
+  const isFrontArr = Array.isArray(result.is_pareto_front) ? result.is_pareto_front : []
+  const ranks = Array.isArray(result.front_ranks) ? result.front_ranks : []
+  const crowding = Array.isArray(result.crowding_distances) ? result.crowding_distances : []
+  const desirability = Array.isArray(result.desirability_scores) ? result.desirability_scores : []
+  let maxDesirability: number | null = null
+  for (const score of desirability) {
+    const num = finiteNumber(score)
+    if (num !== null && (maxDesirability === null || num > maxDesirability)) maxDesirability = num
+  }
+
+  const candidateRows: Array<Array<string | number | boolean | null>> = []
+  if (isFrontArr.length > 0) {
+    const frontIdxList = paretoIndices.length > 0
+      ? paretoIndices
+      : isFrontArr.map((flag, i) => (flag === true ? i : -1)).filter((i) => i >= 0)
+    const nonFrontIdxList: number[] = []
+    for (let i = 0; i < isFrontArr.length && frontIdxList.length + nonFrontIdxList.length < 30; i += 1) {
+      if (isFrontArr[i] !== true) nonFrontIdxList.push(i)
+    }
+    for (const idx of [...frontIdxList.slice(0, 25), ...nonFrontIdxList].slice(0, 30)) {
+      candidateRows.push([
+        idx,
+        isFrontArr[idx] === true ? 'Pareto front' : 'Dominated',
+        finiteNumber(ranks[idx]),
+        crowding[idx] === null ? '∞ (boundary)' : finiteNumber(crowding[idx]),
+        finiteNumber(desirability[idx]),
+      ])
+    }
+  } else if (plotPoints.length > 0) {
+    for (let idx = 0; idx < Math.min(plotPoints.length, 30); idx += 1) {
+      const pt = plotPoints[idx]
+      candidateRows.push([
+        finiteNumber(pt.index ?? pt.row_index) ?? idx,
+        pt.is_pareto_front === true ? 'Pareto front' : 'Dominated',
+        finiteNumber(pt.front_rank ?? pt.rank),
+        finiteNumber(pt.crowding_distance),
+        finiteNumber(pt.desirability ?? pt.desirability_score),
+      ])
+    }
+  }
+  if (candidateRows.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Frontier candidates and desirability',
+      purpose: 'Lists non-dominated and top-ranked candidates with front rank, crowding distance, and composite desirability score.',
+      columns: ['Row index', 'Status', 'Front rank', 'Crowding distance', 'Desirability'],
+      rows: candidateRows,
+    })
+  }
+
+  return {
+    family: 'ranking & screening',
+    title: 'Pareto front ranking',
+    subtitle: `${paretoCount} Pareto-optimal candidate(s) out of ${nRows} (${nRows > 0 ? formatPercent(paretoCount / nRows) : '—'})`,
+    metrics: [
+      metric('Pareto optimal', paretoCount, 'positive'),
+      metric('Total candidates', nRows),
+      metric('Frontier fraction', nRows > 0 ? formatPercent(paretoCount / nRows) : '—'),
+      ...(maxDesirability !== null ? [metric('Max desirability', maxDesirability)] : []),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function convergenceDiagnosticsVisualization(result: JsonObject): VisualizationModel {
+  const converged = result.converged === true
+  const alpha = finiteNumber(result.alpha) ?? 0.05
+  const n = finiteNumber(result.n) ?? 0
+  const blockCurve = Array.isArray(result.block_curve) ? result.block_curve.map(objectValue) : []
+  const acfLags = numberArray(result.acf_lags)
+  const gewekeP = finiteNumber(result.geweke_p_value)
+  const driftP = finiteNumber(result.drift_p_value)
+  const panels: VisualizationPanel[] = []
+
+  if (blockCurve.length > 0) {
+    panels.push({
+      kind: 'block-sem',
+      title: 'Flyvbjerg–Petersen block-SEM curve',
+      purpose: 'Tracks blocked standard error of the mean across increasing block sizes with error bars; a plateau indicates converged correlated error estimates.',
+      xLabel: 'Block size',
+      yLabel: 'Block SEM',
+      points: blockCurve.map((row) => ({
+        x: finiteNumber(row.block_size) ?? 1,
+        y: finiteNumber(row.block_sem) ?? 0,
+        err: finiteNumber(row.sem_error) ?? 0,
+        nBlocks: finiteNumber(row.n_blocks) ?? 0,
+      })),
+      naiveSem: finiteNumber(result.naive_sem),
+    })
+  }
+  if (acfLags.length > 0) {
+    panels.push({
+      kind: 'acf-bars',
+      title: 'Autocorrelation function (ACF) by lag',
+      purpose: 'Displays lag autocorrelations against ±1.96/√n bounds to diagnose serial dependence and mixing speed.',
+      xLabel: 'Lag',
+      yLabel: 'Autocorrelation',
+      lags: acfLags.map((value, lag) => ({ lag, value })),
+      bound: n > 0 ? 1.96 / Math.sqrt(n) : null,
+    })
+  }
+  panels.push({
+    kind: 'summary-table',
+    title: 'Convergence, Geweke, changepoint, and drift summary',
+    purpose: 'Consolidates autocorrelation time, effective sample size, Geweke stationarity test, changepoint split, and linear drift diagnostics.',
+    columns: ['Diagnostic', 'Value', 'Detail'],
+    rows: [
+      ['Series mean ± SD', `${displayNumber(result.mean)} ± ${displayNumber(result.std)}`, `n = ${n}`],
+      ['Block SEM / Naive SEM', finiteNumber(result.block_sem), `Naive SEM = ${displayNumber(result.naive_sem)}`],
+      ['Integrated autocorrelation (τ_int)', finiteNumber(result.tau_int), `Inefficiency g = ${displayNumber(result.statistical_inefficiency, 2)}`],
+      ['Effective sample size (ESS)', finiteNumber(result.effective_sample_size), n > 0 && finiteNumber(result.effective_sample_size) !== null ? formatPercent((result.effective_sample_size as number) / n) : '—'],
+      ['Geweke z-score', finiteNumber(result.geweke_z), `p = ${displayNumber(gewekeP)}`],
+      ['Changepoint (index / time)', finiteNumber(result.changepoint_time ?? result.changepoint_index), `Pre ${displayNumber(result.pre_mean)} → Post ${displayNumber(result.post_mean)}`],
+      ['Equilibrated after index', finiteNumber(result.equilibrated_after_index), 'Recommended burn-in cutoff'],
+      ['Linear drift slope', finiteNumber(result.drift_slope), `R² = ${displayNumber(result.drift_r_squared)}, p = ${displayNumber(driftP)}`],
+    ],
+  })
+  return {
+    family: 'time series',
+    title: converged ? 'Series satisfies convergence diagnostics' : 'Convergence not established',
+    subtitle: `n = ${n} · ESS = ${displayNumber(result.effective_sample_size, 1)} · τ_int = ${displayNumber(result.tau_int, 2)} · α = ${displayNumber(alpha, 3)}`,
+    metrics: [
+      metric('Converged', converged ? 'Yes' : 'No', converged ? 'positive' : 'warning'),
+      metric('ESS', result.effective_sample_size, 'neutral', `g = ${displayNumber(result.statistical_inefficiency, 2)}`),
+      metric('Block SEM', result.block_sem, 'neutral', `Naive ${displayNumber(result.naive_sem)}`),
+      metric('Geweke z', result.geweke_z, gewekeP !== null && gewekeP < alpha ? 'warning' : 'positive', `p = ${displayNumber(gewekeP)}`),
+      metric('Drift slope', result.drift_slope, driftP !== null && driftP < alpha ? 'warning' : 'neutral', `p = ${displayNumber(driftP)}`),
+      metric('Changepoint', result.changepoint_time ?? result.changepoint_index, 'neutral', `idx ${String(result.changepoint_index ?? '—')}`),
+    ],
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
 export function buildVisualization(
   toolId: string,
   request: JsonObject,
   executionResponse: unknown,
 ): VisualizationModel {
-  const response = objectValue(executionResponse)
-  const result = objectValue(response.result)
+  const result = extractResult(executionResponse)
+  if (toolId === 'descriptive.summary') return descriptiveSummaryVisualization(result)
+  if (toolId === 'descriptive.hierarchical_summary') return hierarchicalSummaryVisualization(result)
+  if (toolId === 'inference.correlation_matrix') return correlationMatrixVisualization(result)
+  if (toolId === 'inference.distribution_comparison') return distributionComparisonVisualization(request, result)
+  if (toolId === 'inference.binomial_exact') return binomialExactVisualization(result)
+  if (toolId === 'inference.hypergeometric_enrichment') return hypergeometricEnrichmentVisualization(result)
+  if (toolId === 'inference.two_proportion_test') return twoProportionTestVisualization(result)
+  if (toolId === 'models.logistic_regression') return logisticRegressionVisualization(result)
+  if (toolId === 'multivariate.distance_clustering') return distanceClusteringVisualization(result)
+  if (toolId === 'multivariate.pca') return pcaVisualization(result)
+  if (toolId === 'ranking.classification_metrics') return classificationMetricsVisualization(result)
+  if (toolId === 'ranking.pareto_front') return paretoFrontVisualization(request, result)
+  if (toolId === 'timeseries.convergence_diagnostics') return convergenceDiagnosticsVisualization(result)
   if (toolId.startsWith('inference.') && !LEGACY_INFERENCE_IDS.has(toolId)) {
     return expandedInferenceVisualization(toolId, request, result)
   }

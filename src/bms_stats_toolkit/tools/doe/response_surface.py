@@ -58,29 +58,79 @@ def _design_terms(
 
 
 def fit_quadratic_response_surface(
-    design_rows: Sequence[Mapping[str, float]],
-    response: Sequence[float],
+    design_rows: Sequence[Mapping[str, float]]
+    | Mapping[str, Sequence[float] | np.ndarray]
+    | np.ndarray,
+    response: Sequence[float] | np.ndarray,
 ) -> ResponseSurfaceResult:
-    if not design_rows or len(design_rows) != len(response):
-        raise ValueError("design matrix rows must match response values")
-    factor_names = tuple(design_rows[0].keys())
-    if not factor_names or any(
-        not isinstance(name, str) or not name for name in factor_names
-    ):
-        raise ValueError("design matrix must contain named factors")
-    for row in design_rows:
-        if tuple(row.keys()) != factor_names:
-            raise ValueError("all design rows must contain the same ordered factors")
-        if any(isinstance(row[name], (bool, np.bool_)) for name in factor_names):
+    if isinstance(design_rows, Mapping):
+        factor_names = tuple(design_rows.keys())
+        if not factor_names or any(
+            not isinstance(name, str) or not name for name in factor_names
+        ):
+            raise ValueError("design matrix must contain named factors")
+        cols: list[np.ndarray] = []
+        for name in factor_names:
+            col = design_rows[name]
+            if len(col) != len(response):
+                raise ValueError("design matrix rows must match response values")
+            if isinstance(col, np.ndarray):
+                if col.dtype == np.bool_:
+                    raise ValueError(
+                        "design matrix factors must be numeric, not booleans"
+                    )
+                if not np.issubdtype(col.dtype, np.number):
+                    raise ValueError("design matrix factors must be numeric")
+                cols.append(np.asarray(col, dtype=np.float64))
+            else:
+                raw = tuple(col)
+                if any(isinstance(v, (bool, np.bool_)) for v in raw):
+                    raise ValueError(
+                        "design matrix factors must be numeric, not booleans"
+                    )
+                try:
+                    cols.append(np.asarray(raw, dtype=float))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("design matrix factors must be numeric") from exc
+        matrix = np.column_stack(cols)
+    elif isinstance(design_rows, np.ndarray):
+        if (
+            design_rows.ndim != 2
+            or design_rows.shape[0] != len(response)
+            or design_rows.shape[0] == 0
+        ):
+            raise ValueError("design matrix rows must match response values")
+        if design_rows.shape[1] < 1:
+            raise ValueError("design matrix must contain named factors")
+        if design_rows.dtype == np.bool_:
             raise ValueError("design matrix factors must be numeric, not booleans")
+        if not np.issubdtype(design_rows.dtype, np.number):
+            raise ValueError("design matrix factors must be numeric")
+        factor_names = tuple(f"x{i + 1}" for i in range(design_rows.shape[1]))
+        matrix = np.asarray(design_rows, dtype=np.float64)
+    else:
+        if not design_rows or len(design_rows) != len(response):
+            raise ValueError("design matrix rows must match response values")
+        factor_names = tuple(design_rows[0].keys())
+        if not factor_names or any(
+            not isinstance(name, str) or not name for name in factor_names
+        ):
+            raise ValueError("design matrix must contain named factors")
+        for row in design_rows:
+            if tuple(row.keys()) != factor_names:
+                raise ValueError(
+                    "all design rows must contain the same ordered factors"
+                )
+            if any(isinstance(row[name], (bool, np.bool_)) for name in factor_names):
+                raise ValueError("design matrix factors must be numeric, not booleans")
 
-    try:
-        matrix = np.asarray(
-            [[float(row[name]) for name in factor_names] for row in design_rows],
-            dtype=float,
-        )
-    except (TypeError, ValueError) as exc:
-        raise ValueError("design matrix factors must be numeric") from exc
+        try:
+            matrix = np.asarray(
+                [[float(row[name]) for name in factor_names] for row in design_rows],
+                dtype=float,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("design matrix factors must be numeric") from exc
     if not np.all(np.isfinite(matrix)):
         raise ValueError("design matrix factors must contain only finite values")
     outcome = finite_vector(response, name="response", minimum_size=2)

@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from numbers import Number
+import os
 from pathlib import Path
+import re
+import stat
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.csv as pa_csv
 import pyarrow.parquet as pq
 
 from bms_stats_toolkit.config import Settings
@@ -26,10 +33,57 @@ from bms_stats_toolkit.persistence.metadata import (
 from bms_stats_toolkit.services.import_validation import BoundedImportReader
 from bms_stats_toolkit.services.coordination import MutationGate
 
-MAX_IMPORT_ROWS = 250_000
+MAX_IMPORT_ROWS = 5_000_000
 MAX_IMPORT_COLUMNS = 1_024
 MAX_CELL_CHARACTERS = 1_000_000
 RECORD_VARIABLE_ROLES = frozenset({"numeric_predictors", "categorical_predictors"})
+_LOCAL_PARQUET_PREFIX = "local_parquet:"
+_SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
+_MULTI_COLUMN_DICT_ROLES = frozenset(
+    {
+        "columns",
+        "objectives",
+        "numeric_predictors",
+        "categorical_predictors",
+        "random_slope_predictors",
+    }
+)
+_TOOL_DICT_ROLES = frozenset(
+    {
+        ("descriptive.summary", "columns"),
+        ("inference.correlation_matrix", "columns"),
+        ("ranking.pareto_front", "rows"),
+        ("ranking.pareto_front", "objectives"),
+    }
+)
+_TOOL_MATRIX_2D_ROLES = frozenset(
+    {
+        ("multivariate.pca", "matrix"),
+        ("models.logistic_regression", "x"),
+        ("models.logistic_regression", "X"),
+        ("multivariate.distance_clustering", "distance_matrix"),
+        ("multivariate.distance_clustering", "matrix"),
+        ("doe.fit_quadratic_response_surface", "design_rows"),
+    }
+)
+_STRING_VECTOR_ROLES = frozenset(
+    {
+        "groups",
+        "subject_ids",
+        "within_levels",
+        "factor_a",
+        "factor_b",
+        "group_ids",
+    }
+)
+_TOOL_STRING_VECTOR_ROLES = frozenset({("inference.adjust_p_values", "labels")})
+_TOOL_INT_VECTOR_ROLES = frozenset(
+    {
+        ("ranking.classification_metrics", "labels"),
+        ("ranking.classification_metrics", "y_true"),
+        ("models.logistic_regression", "y"),
+    }
+)
 
 
 class DatasetService:
@@ -84,6 +138,27 @@ class DatasetService:
                 stage="source",
             )
             kind = self._sniff_kind(payload)
+            if kind == "parquet":
+                return self._import_parquet_bytes(
+                    workspace_id=workspace_id,
+                    name=name,
+                    filename=filename,
+                    payload=payload,
+                    dataset_id=dataset_id,
+                    import_operation=operation,
+                    source=source,
+                )
+            if kind in {"csv", "tsv"}:
+                return self._import_delimited_bytes(
+                    workspace_id=workspace_id,
+                    name=name,
+                    filename=filename,
+                    payload=payload,
+                    kind=kind,
+                    dataset_id=dataset_id,
+                    import_operation=operation,
+                    source=source,
+                )
             frame, media_type = self._parse(payload, kind)
             source_record = self.metadata.register_source(
                 {
@@ -153,6 +228,1110 @@ class DatasetService:
                     detail={"exception_type": type(exc).__name__},
                 )
             raise
+
+    @staticmethod
+    def _validate_column_names(
+        names: Sequence[str], *, allow_internal_row_locator: bool = False
+    ) -> None:
+        if len(set(names)) != len(names):
+            raise ValueError("dataset column names must be unique")
+        if "row_locator" in names and not allow_internal_row_locator:
+            raise ValueError("row_locator is a reserved column name")
+        for col_name in names:
+            if not col_name or len(col_name) > 500 or "\x00" in col_name:
+                raise ValueError("dataset column name is invalid")
+
+    @staticmethod
+    def _semantic_type_arrow(data_type: pa.DataType) -> str:
+        if pa.types.is_boolean(data_type):
+            return "boolean"
+        if (
+            pa.types.is_integer(data_type)
+            or pa.types.is_floating(data_type)
+            or pa.types.is_decimal(data_type)
+        ):
+            return "continuous"
+        if (
+            pa.types.is_timestamp(data_type)
+            or pa.types.is_date(data_type)
+            or pa.types.is_time(data_type)
+        ):
+            return "datetime"
+        return "categorical"
+
+    def _guard_arrow_string_lengths(self, batch: pa.RecordBatch) -> None:
+        max_chars = self.settings.max_cell_characters
+        for col_idx in range(batch.num_columns):
+            col = batch.column(col_idx)
+            col_type = col.type
+            if pa.types.is_dictionary(col_type):
+                val_type = col_type.value_type
+                if pa.types.is_string(val_type) or pa.types.is_large_string(val_type):
+                    lengths = pc.utf8_length(col.dictionary)
+                    max_len = pc.max(lengths).as_py()
+                    if max_len is not None and int(max_len) > max_chars:
+                        raise ValueError("dataset cell exceeds character limit")
+            elif pa.types.is_string(col_type) or pa.types.is_large_string(col_type):
+                lengths = pc.utf8_length(col)
+                max_len = pc.max(lengths).as_py()
+                if max_len is not None and int(max_len) > max_chars:
+                    raise ValueError("dataset cell exceeds character limit")
+            elif max_chars < 64 and col.null_count < len(col):
+                lengths = pc.utf8_length(pc.cast(col, pa.string()))
+                max_len = pc.max(lengths).as_py()
+                if max_len is not None and int(max_len) > max_chars:
+                    raise ValueError("dataset cell exceeds character limit")
+
+    def _import_delimited_bytes(
+        self,
+        *,
+        workspace_id: str,
+        name: str,
+        filename: str,
+        payload: bytes,
+        kind: str,
+        dataset_id: str,
+        import_operation: Mapping[str, Any],
+        source: ArtifactReceipt,
+    ) -> dict[str, Any]:
+        workspace = self.metadata.get_workspace(workspace_id)
+        if workspace is None:
+            raise KeyError("workspace does not exist")
+        operation_id = str(import_operation["import_operation_id"])
+        delimiter = chr(9) if kind == "tsv" else ","
+        media_type = "text/tab-separated-values" if kind == "tsv" else "text/csv"
+        clean_payload = (
+            payload[3:] if payload.startswith(bytes([0xEF, 0xBB, 0xBF])) else payload
+        )
+        if not clean_payload.strip():
+            raise ValueError("delimited dataset is empty")
+        # Parse and validate header row before Arrow allocates column buffers
+        nl_pos = clean_payload.find(b"\n")
+        header_bytes = clean_payload if nl_pos == -1 else clean_payload[:nl_pos]
+        header_bytes = header_bytes.rstrip(b"\r")
+        try:
+            header_text = header_bytes.decode("utf-8")
+            headers = next(
+                csv.reader(StringIO(header_text), delimiter=delimiter, strict=True),
+                None,
+            )
+        except (UnicodeError, csv.Error) as exc:
+            raise ValueError(f"invalid {kind} dataset content") from exc
+        if not headers:
+            raise ValueError("delimited dataset is empty")
+        if len(headers) > self.settings.max_import_columns:
+            raise ValueError("dataset column count is outside supported bounds")
+        for header in headers:
+            if len(header) > self.settings.max_cell_characters:
+                raise ValueError("dataset cell exceeds character limit")
+        self._validate_column_names(headers, allow_internal_row_locator=False)
+
+        def _open_csv_stream(
+            column_types: dict[str, pa.DataType] | None = None,
+        ) -> pa_csv.CSVStreamingReader:
+            return pa_csv.open_csv(
+                pa.BufferReader(clean_payload),
+                read_options=pa_csv.ReadOptions(block_size=4 * 1024 * 1024),
+                parse_options=pa_csv.ParseOptions(delimiter=delimiter),
+                convert_options=pa_csv.ConvertOptions(
+                    column_types=column_types,
+                    null_values=[""],
+                    strings_can_be_null=True,
+                    quoted_strings_can_be_null=False,
+                    include_missing_columns=False,
+                    timestamp_parsers=[],
+                    true_values=[],
+                    false_values=[],
+                ),
+            )
+
+        column_types_override: dict[str, pa.DataType] = {}
+        max_retries = len(headers) + 2
+        for _attempt in range(max_retries):
+            try:
+                reader = _open_csv_stream(column_types_override or None)
+            except pa.ArrowInvalid as exc:
+                msg = str(exc)
+                if "Expected" in msg and "columns" in msg:
+                    raise ValueError(
+                        "delimited row width does not match header"
+                    ) from exc
+                raise ValueError(f"invalid {kind} dataset content") from exc
+            input_schema = reader.schema
+            if len(input_schema) != len(headers):
+                raise ValueError("delimited row width does not match header")
+            promoted_null = False
+            for field in input_schema:
+                if (
+                    pa.types.is_null(field.type)
+                    and field.name not in column_types_override
+                ):
+                    column_types_override[str(field.name)] = pa.string()
+                    promoted_null = True
+            if promoted_null:
+                continue
+            out_fields = [
+                pa.field("row_locator", pa.string(), nullable=False),
+                *list(input_schema),
+            ]
+            out_schema = pa.schema(out_fields)
+            null_counts = [0] * len(out_fields)
+            row_count = 0
+            prefix = f"row_{source.sha256[:20]}_"
+            sink = pa.BufferOutputStream()
+            retry_promoted = False
+            try:
+                with pq.ParquetWriter(sink, out_schema, compression="zstd") as writer:
+                    wrote_any = False
+                    while True:
+                        try:
+                            batch = reader.read_next_batch()
+                        except StopIteration:
+                            break
+                        batch_rows = batch.num_rows
+                        if batch_rows == 0:
+                            continue
+                        if row_count + batch_rows > self.settings.max_import_rows:
+                            raise ValueError("dataset exceeds configured row limit")
+                        if (row_count + batch_rows) * len(
+                            headers
+                        ) > self.settings.max_import_cells:
+                            raise ValueError(
+                                "dataset exceeds configured cell allocation limit"
+                            )
+                        self._guard_arrow_string_lengths(batch)
+                        indices = pa.array(
+                            np.arange(row_count, row_count + batch_rows, dtype=np.int64)
+                        )
+                        padded = pc.utf8_lpad(
+                            pc.cast(indices, pa.string()), 12, padding="0"
+                        )
+                        locators = pc.binary_join_element_wise(prefix, padded, "")
+                        arrays = [
+                            locators,
+                            *[batch.column(i) for i in range(batch.num_columns)],
+                        ]
+                        for idx, arr in enumerate(arrays):
+                            null_counts[idx] += int(arr.null_count)
+                        writer.write_batch(
+                            pa.RecordBatch.from_arrays(arrays, schema=out_schema)
+                        )
+                        row_count += batch_rows
+                        wrote_any = True
+                    if not wrote_any:
+                        empty_arrays = [
+                            pa.array([], type=field.type) for field in out_schema
+                        ]
+                        writer.write_table(
+                            pa.Table.from_arrays(empty_arrays, schema=out_schema)
+                        )
+            except pa.ArrowInvalid as exc:
+                msg = str(exc)
+                if "Expected" in msg and "columns" in msg:
+                    raise ValueError(
+                        "delimited row width does not match header"
+                    ) from exc
+                m = re.search(r"In CSV column #([0-9]+):", msg)
+                if m is not None:
+                    col_idx = int(m.group(1))
+                    if 0 <= col_idx < len(headers):
+                        cname = headers[col_idx]
+                        cur_type = column_types_override.get(
+                            cname, input_schema.field(col_idx).type
+                        )
+                        if pa.types.is_integer(cur_type):
+                            column_types_override[cname] = pa.float64()
+                            retry_promoted = True
+                        elif not pa.types.is_string(cur_type):
+                            column_types_override[cname] = pa.string()
+                            retry_promoted = True
+                if retry_promoted:
+                    continue
+                raise ValueError(f"invalid {kind} dataset content") from exc
+            break
+        else:
+            raise ValueError(f"invalid {kind} dataset content")
+
+        source_record = self.metadata.register_source(
+            {
+                "workspace_id": workspace_id,
+                "kind": kind,
+                "original_filename": filename,
+                "media_type": media_type,
+                "detected_format": kind,
+                "size_bytes": len(payload),
+                "sha256": source.sha256,
+                "artifact_id": source.artifact_id,
+                "import_operation_id": operation_id,
+            }
+        )
+        source_manifest = self.artifacts.put_json(
+            {
+                "schema_version": "1.0",
+                "manifest_type": "source",
+                "workspace_id": workspace_id,
+                "source_id": source_record["source_id"],
+                "kind": kind,
+                "filename": filename,
+                "media_type": media_type,
+                "size_bytes": len(payload),
+                "sha256": source.sha256,
+                "artifact_id": source.artifact_id,
+            },
+            kind="manifest",
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            source_manifest.as_record(workspace_id=workspace_id),
+            stage="source_manifest",
+        )
+        self.metadata.set_source_manifest(
+            str(source_record["source_id"]), source_manifest.artifact_id
+        )
+        self.metadata.transition_import_operation(
+            operation_id, expected_status="accepted", new_status="validating"
+        )
+        parquet_bytes = sink.getvalue().to_pybytes()
+        parquet = self.artifacts.put_bytes(
+            parquet_bytes,
+            kind="dataset_parquet",
+            media_type="application/vnd.apache.parquet",
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            parquet.as_record(workspace_id=workspace_id),
+            stage="normalized",
+        )
+        column_records: list[dict[str, Any]] = []
+        for ordinal, field in enumerate(out_schema):
+            col_name = str(field.name)
+            physical = str(field.type)
+            fingerprint = hashlib.sha256(
+                f"{source.sha256}\x00{ordinal}\x00{col_name}\x00{physical}".encode()
+            ).hexdigest()
+            deterministic_id = (
+                "col_"
+                + hashlib.sha256(
+                    f"{source.sha256}\x00{ordinal}\x00{col_name}".encode()
+                ).hexdigest()[:32]
+            )
+            column_records.append(
+                {
+                    "column_id": deterministic_id,
+                    "source_ordinal": ordinal,
+                    "source_name": col_name,
+                    "display_name": col_name,
+                    "physical_type": physical,
+                    "semantic_type": self._semantic_type_arrow(field.type),
+                    "nullable": bool(null_counts[ordinal] > 0),
+                    "missing_count": int(null_counts[ordinal]),
+                    "column_fingerprint": fingerprint,
+                }
+            )
+        schema_payload = {"schema_version": "1.0", "columns": column_records}
+        schema_artifact = self.artifacts.put_json(schema_payload, kind="manifest")
+        self.metadata.register_import_artifact(
+            operation_id,
+            schema_artifact.as_record(workspace_id=workspace_id),
+            stage="schema",
+        )
+        self.metadata.transition_import_operation(
+            operation_id, expected_status="validating", new_status="prepared"
+        )
+        dataset_version_id = new_id("dsv")
+        created_at = utc_now()
+        source_payload = {
+            "source_id": source_record["source_id"],
+            "kind": kind,
+            "filename": filename,
+            "size_bytes": len(payload),
+            "sha256": source.sha256,
+        }
+        operation = {"type": "import", "parameters": {}}
+        dataset_manifest = self.artifacts.put_json(
+            {
+                "schema_version": "1.0",
+                "manifest_type": "dataset_version",
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "dataset_version_id": dataset_version_id,
+                "name": name.strip() or "Dataset",
+                "source": source_payload,
+                "shape": {"rows": row_count, "columns": len(out_schema)},
+                "columns": column_records,
+                "parent_version_id": None,
+                "operation": operation,
+                "parquet": {
+                    "artifact_id": parquet.artifact_id,
+                    "sha256": parquet.sha256,
+                    "size_bytes": parquet.byte_size,
+                },
+                "schema": {
+                    "artifact_id": schema_artifact.artifact_id,
+                    "sha256": schema_artifact.sha256,
+                },
+                "created_at": created_at,
+            },
+            kind="manifest",
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            dataset_manifest.as_record(workspace_id=workspace_id),
+            stage="dataset_manifest",
+        )
+        workspace_manifest = self.artifacts.put_json(
+            {
+                "schema_version": "1.0",
+                "manifest_type": "workspace",
+                "workspace_id": workspace_id,
+                "workspace_revision": int(workspace["revision"]) + 1,
+                "dataset_id": dataset_id,
+                "current_dataset_version_id": dataset_version_id,
+                "dataset_manifest_artifact_id": dataset_manifest.artifact_id,
+                "import_operation_id": operation_id,
+                "created_at": created_at,
+            },
+            kind="manifest",
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            workspace_manifest.as_record(workspace_id=workspace_id),
+            stage="workspace_manifest",
+        )
+        self.metadata.transition_import_operation(
+            operation_id, expected_status="prepared", new_status="materializing"
+        )
+        relation: str | None = None
+        try:
+            relation = self.analytics.register_dataset(
+                dataset_version_id=dataset_version_id,
+                workspace_id=workspace_id,
+                artifact_store=self.artifacts,
+                artifact=parquet,
+            )
+            version = self.metadata.publish_dataset_version(
+                dataset={
+                    "dataset_id": dataset_id,
+                    "workspace_id": workspace_id,
+                    "name": name.strip() or "Dataset",
+                },
+                version={
+                    "dataset_version_id": dataset_version_id,
+                    "parent_version_id": None,
+                    "source_id": source_record["source_id"],
+                    "operation_type": "import",
+                    "operation": operation,
+                    "row_count": row_count,
+                    "schema_artifact_id": schema_artifact.artifact_id,
+                    "parquet_artifact_id": parquet.artifact_id,
+                    "parquet_sha256": parquet.sha256,
+                    "duckdb_relation_key": relation,
+                    "dataset_fingerprint": hashlib.sha256(
+                        (parquet.sha256 + canonical_json(schema_payload)).encode()
+                    ).hexdigest(),
+                    "manifest_artifact_id": dataset_manifest.artifact_id,
+                    "workspace_manifest_artifact_id": workspace_manifest.artifact_id,
+                    "created_at": created_at,
+                },
+                columns=column_records,
+                column_lineage=[],
+                row_lineage=[],
+                artifacts=[],
+                import_operation_id=operation_id,
+                expected_dataset_revision=1,
+                expected_workspace_revision=int(
+                    import_operation["expected_workspace_revision"]
+                ),
+            )
+        except Exception as exc:
+            if self.metadata.get_dataset_version(dataset_version_id) is None:
+                try:
+                    self.analytics.quarantine_dataset(
+                        dataset_version_id, relation=relation
+                    )
+                except Exception as cleanup_exc:
+                    self.metadata.fail_import_operation(
+                        operation_id,
+                        error_code="dataset_publication_recovery_required",
+                        detail={
+                            "exception_type": type(exc).__name__,
+                            "cleanup_exception_type": type(cleanup_exc).__name__,
+                            "dataset_version_id": dataset_version_id,
+                            "duckdb_relation_key": relation,
+                        },
+                        recovery_required=True,
+                    )
+                else:
+                    current = self.metadata.get_import_operation(operation_id)
+                    if current is not None and current["status"] not in {
+                        "failed",
+                        "recovery_required",
+                    }:
+                        self.metadata.fail_import_operation(
+                            operation_id,
+                            error_code="dataset_publication_failed",
+                            detail={
+                                "exception_type": type(exc).__name__,
+                                "dataset_version_id": dataset_version_id,
+                                "duckdb_compensated": True,
+                            },
+                        )
+            raise
+        manifest = self._manifest(version)
+        manifest["source"] = source_payload
+        manifest["source_artifact"] = source
+        manifest["source_manifest_artifact"] = source_manifest
+        manifest["parquet_artifact"] = parquet
+        manifest["schema_artifact"] = schema_artifact
+        manifest["dataset_manifest_artifact"] = dataset_manifest
+        manifest["workspace_manifest_artifact"] = workspace_manifest
+        return manifest
+
+    def _import_parquet_bytes(
+        self,
+        *,
+        workspace_id: str,
+        name: str,
+        filename: str,
+        payload: bytes,
+        dataset_id: str,
+        import_operation: Mapping[str, Any],
+        source: ArtifactReceipt,
+    ) -> dict[str, Any]:
+        workspace = self.metadata.get_workspace(workspace_id)
+        if workspace is None:
+            raise KeyError("workspace does not exist")
+        operation_id = str(import_operation["import_operation_id"])
+        media_type = "application/vnd.apache.parquet"
+        parquet_file = BoundedImportReader(self.settings).read_parquet_file(payload)
+        input_schema = parquet_file.schema_arrow
+        col_names = [str(field.name) for field in input_schema]
+        self._validate_column_names(col_names, allow_internal_row_locator=False)
+        source_record = self.metadata.register_source(
+            {
+                "workspace_id": workspace_id,
+                "kind": "parquet",
+                "original_filename": filename,
+                "media_type": media_type,
+                "detected_format": "parquet",
+                "size_bytes": len(payload),
+                "sha256": source.sha256,
+                "artifact_id": source.artifact_id,
+                "import_operation_id": operation_id,
+            }
+        )
+        source_manifest = self.artifacts.put_json(
+            {
+                "schema_version": "1.0",
+                "manifest_type": "source",
+                "workspace_id": workspace_id,
+                "source_id": source_record["source_id"],
+                "kind": "parquet",
+                "filename": filename,
+                "media_type": media_type,
+                "size_bytes": len(payload),
+                "sha256": source.sha256,
+                "artifact_id": source.artifact_id,
+            },
+            kind="manifest",
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            source_manifest.as_record(workspace_id=workspace_id),
+            stage="source_manifest",
+        )
+        self.metadata.set_source_manifest(
+            str(source_record["source_id"]), source_manifest.artifact_id
+        )
+        self.metadata.transition_import_operation(
+            operation_id, expected_status="accepted", new_status="validating"
+        )
+        out_fields = [
+            pa.field("row_locator", pa.string(), nullable=False),
+            *list(input_schema),
+        ]
+        out_schema = pa.schema(out_fields)
+        null_counts = [0] * len(out_fields)
+        row_count = 0
+        prefix = f"row_{source.sha256[:20]}_"
+        sink = pa.BufferOutputStream()
+        with pq.ParquetWriter(sink, out_schema, compression="zstd") as writer:
+            wrote_any = False
+            for batch in parquet_file.iter_batches(batch_size=65_536):
+                self._guard_arrow_string_lengths(batch)
+                batch_rows = batch.num_rows
+                if batch_rows == 0:
+                    continue
+                indices = pa.array(
+                    np.arange(row_count, row_count + batch_rows, dtype=np.int64)
+                )
+                padded = pc.utf8_lpad(pc.cast(indices, pa.string()), 12, padding="0")
+                locators = pc.binary_join_element_wise(prefix, padded, "")
+                arrays = [
+                    locators,
+                    *[batch.column(i) for i in range(batch.num_columns)],
+                ]
+                for idx, arr in enumerate(arrays):
+                    null_counts[idx] += int(arr.null_count)
+                writer.write_batch(
+                    pa.RecordBatch.from_arrays(arrays, schema=out_schema)
+                )
+                row_count += batch_rows
+                wrote_any = True
+            if not wrote_any:
+                empty_arrays = [pa.array([], type=field.type) for field in out_schema]
+                writer.write_table(
+                    pa.Table.from_arrays(empty_arrays, schema=out_schema)
+                )
+        parquet_bytes = sink.getvalue().to_pybytes()
+        parquet = self.artifacts.put_bytes(
+            parquet_bytes,
+            kind="dataset_parquet",
+            media_type=media_type,
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            parquet.as_record(workspace_id=workspace_id),
+            stage="normalized",
+        )
+        column_records: list[dict[str, Any]] = []
+        for ordinal, field in enumerate(out_schema):
+            col_name = str(field.name)
+            physical = str(field.type)
+            fingerprint = hashlib.sha256(
+                f"{source.sha256}\x00{ordinal}\x00{col_name}\x00{physical}".encode()
+            ).hexdigest()
+            deterministic_id = (
+                "col_"
+                + hashlib.sha256(
+                    f"{source.sha256}\x00{ordinal}\x00{col_name}".encode()
+                ).hexdigest()[:32]
+            )
+            column_records.append(
+                {
+                    "column_id": deterministic_id,
+                    "source_ordinal": ordinal,
+                    "source_name": col_name,
+                    "display_name": col_name,
+                    "physical_type": physical,
+                    "semantic_type": self._semantic_type_arrow(field.type),
+                    "nullable": bool(null_counts[ordinal] > 0),
+                    "missing_count": int(null_counts[ordinal]),
+                    "column_fingerprint": fingerprint,
+                }
+            )
+        schema_payload = {"schema_version": "1.0", "columns": column_records}
+        schema_artifact = self.artifacts.put_json(schema_payload, kind="manifest")
+        self.metadata.register_import_artifact(
+            operation_id,
+            schema_artifact.as_record(workspace_id=workspace_id),
+            stage="schema",
+        )
+        self.metadata.transition_import_operation(
+            operation_id, expected_status="validating", new_status="prepared"
+        )
+        dataset_version_id = new_id("dsv")
+        created_at = utc_now()
+        source_payload = {
+            "source_id": source_record["source_id"],
+            "kind": "parquet",
+            "filename": filename,
+            "size_bytes": len(payload),
+            "sha256": source.sha256,
+        }
+        operation = {"type": "import", "parameters": {}}
+        dataset_manifest = self.artifacts.put_json(
+            {
+                "schema_version": "1.0",
+                "manifest_type": "dataset_version",
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "dataset_version_id": dataset_version_id,
+                "name": name.strip() or "Dataset",
+                "source": source_payload,
+                "shape": {"rows": row_count, "columns": len(out_schema)},
+                "columns": column_records,
+                "parent_version_id": None,
+                "operation": operation,
+                "parquet": {
+                    "artifact_id": parquet.artifact_id,
+                    "sha256": parquet.sha256,
+                    "size_bytes": parquet.byte_size,
+                },
+                "schema": {
+                    "artifact_id": schema_artifact.artifact_id,
+                    "sha256": schema_artifact.sha256,
+                },
+                "created_at": created_at,
+            },
+            kind="manifest",
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            dataset_manifest.as_record(workspace_id=workspace_id),
+            stage="dataset_manifest",
+        )
+        workspace_manifest = self.artifacts.put_json(
+            {
+                "schema_version": "1.0",
+                "manifest_type": "workspace",
+                "workspace_id": workspace_id,
+                "workspace_revision": int(workspace["revision"]) + 1,
+                "dataset_id": dataset_id,
+                "current_dataset_version_id": dataset_version_id,
+                "dataset_manifest_artifact_id": dataset_manifest.artifact_id,
+                "import_operation_id": operation_id,
+                "created_at": created_at,
+            },
+            kind="manifest",
+        )
+        self.metadata.register_import_artifact(
+            operation_id,
+            workspace_manifest.as_record(workspace_id=workspace_id),
+            stage="workspace_manifest",
+        )
+        self.metadata.transition_import_operation(
+            operation_id, expected_status="prepared", new_status="materializing"
+        )
+        relation: str | None = None
+        try:
+            relation = self.analytics.register_dataset(
+                dataset_version_id=dataset_version_id,
+                workspace_id=workspace_id,
+                artifact_store=self.artifacts,
+                artifact=parquet,
+            )
+            version = self.metadata.publish_dataset_version(
+                dataset={
+                    "dataset_id": dataset_id,
+                    "workspace_id": workspace_id,
+                    "name": name.strip() or "Dataset",
+                },
+                version={
+                    "dataset_version_id": dataset_version_id,
+                    "parent_version_id": None,
+                    "source_id": source_record["source_id"],
+                    "operation_type": "import",
+                    "operation": operation,
+                    "row_count": row_count,
+                    "schema_artifact_id": schema_artifact.artifact_id,
+                    "parquet_artifact_id": parquet.artifact_id,
+                    "parquet_sha256": parquet.sha256,
+                    "duckdb_relation_key": relation,
+                    "dataset_fingerprint": hashlib.sha256(
+                        (parquet.sha256 + canonical_json(schema_payload)).encode()
+                    ).hexdigest(),
+                    "manifest_artifact_id": dataset_manifest.artifact_id,
+                    "workspace_manifest_artifact_id": workspace_manifest.artifact_id,
+                    "created_at": created_at,
+                },
+                columns=column_records,
+                column_lineage=[],
+                row_lineage=[],
+                artifacts=[],
+                import_operation_id=operation_id,
+                expected_dataset_revision=int(
+                    import_operation.get("expected_dataset_revision") or 1
+                ),
+                expected_workspace_revision=int(
+                    import_operation["expected_workspace_revision"]
+                ),
+            )
+        except Exception as exc:
+            if self.metadata.get_dataset_version(dataset_version_id) is None:
+                try:
+                    self.analytics.quarantine_dataset(
+                        dataset_version_id, relation=relation
+                    )
+                except Exception as cleanup_exc:
+                    self.metadata.fail_import_operation(
+                        operation_id,
+                        error_code="dataset_publication_recovery_required",
+                        detail={
+                            "exception_type": type(exc).__name__,
+                            "cleanup_exception_type": type(cleanup_exc).__name__,
+                            "dataset_version_id": dataset_version_id,
+                            "duckdb_relation_key": relation,
+                        },
+                        recovery_required=True,
+                    )
+                else:
+                    current = self.metadata.get_import_operation(operation_id)
+                    if current is not None and current["status"] not in {
+                        "failed",
+                        "recovery_required",
+                    }:
+                        self.metadata.fail_import_operation(
+                            operation_id,
+                            error_code="dataset_publication_failed",
+                            detail={
+                                "exception_type": type(exc).__name__,
+                                "dataset_version_id": dataset_version_id,
+                                "duckdb_compensated": True,
+                            },
+                        )
+            raise
+        manifest = self._manifest(version)
+        manifest["source"] = source_payload
+        manifest["source_artifact"] = source
+        manifest["source_manifest_artifact"] = source_manifest
+        manifest["parquet_artifact"] = parquet
+        manifest["schema_artifact"] = schema_artifact
+        manifest["dataset_manifest_artifact"] = dataset_manifest
+        manifest["workspace_manifest_artifact"] = workspace_manifest
+        return manifest
+
+    def _resolve_allowed_local_parquet(self, local_path: str) -> Path:
+        if not self.settings.allowed_local_parquet_roots:
+            raise ValueError(
+                "local parquet registration is disabled; BMS_STATS_ALLOWED_PARQUET_ROOTS is empty"
+            )
+        if not isinstance(local_path, str) or not local_path or "\x00" in local_path:
+            raise ValueError("local_path must be a non-empty file path")
+        raw_path = Path(local_path)
+        if not raw_path.is_absolute():
+            raise ValueError("local_path must be an absolute path")
+        allowed_roots: list[Path] = []
+        for raw_root in self.settings.allowed_local_parquet_roots:
+            if not raw_root or "\x00" in raw_root:
+                continue
+            root_real = Path(os.path.realpath(raw_root))
+            if root_real.is_dir():
+                allowed_roots.append(root_real)
+        if not allowed_roots:
+            raise ValueError("no configured allowed local parquet roots exist")
+        resolved = Path(os.path.realpath(raw_path))
+        if not any(
+            resolved != root and resolved.is_relative_to(root) for root in allowed_roots
+        ):
+            raise ValueError("local_path resolves outside allowed parquet roots")
+        if resolved.suffix.lower() != ".parquet":
+            raise ValueError("local_path must reference a .parquet file")
+        if not resolved.exists() or not resolved.is_file():
+            raise ValueError("local_path does not reference a readable file")
+        return resolved
+
+    @staticmethod
+    def _hash_and_verify_parquet_file(resolved: Path) -> tuple[str, int]:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(resolved, flags)
+        except OSError as exc:
+            raise ValueError("local_path is not a readable regular file") from exc
+        try:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode):
+                raise ValueError("local_path must reference a regular file")
+            file_size = int(meta.st_size)
+            if file_size < 8:
+                raise ValueError("invalid Parquet content signature")
+            hasher = hashlib.sha256()
+            head = b""
+            tail = b""
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                if len(head) < 4:
+                    head += chunk[: 4 - len(head)]
+                tail = (tail + chunk)[-4:]
+                hasher.update(chunk)
+        finally:
+            os.close(fd)
+        if head != b"PAR1" or tail != b"PAR1":
+            raise ValueError("invalid Parquet content signature")
+        return hasher.hexdigest(), file_size
+
+    def register_local_parquet(self, **kwargs: Any) -> dict[str, Any]:
+        with self.coordination.mutation():
+            return self._register_local_parquet(**kwargs)
+
+    def _register_local_parquet(
+        self,
+        *,
+        workspace_id: str,
+        name: str,
+        local_path: str,
+        expected_sha256: str,
+    ) -> dict[str, Any]:
+        workspace = self.metadata.get_workspace(workspace_id)
+        if workspace is None:
+            raise KeyError("workspace does not exist")
+        if (
+            not isinstance(expected_sha256, str)
+            or _SHA256_HEX.fullmatch(expected_sha256) is None
+        ):
+            raise ValueError("expected_sha256 must be a 64-character hex string")
+        resolved = self._resolve_allowed_local_parquet(local_path)
+        actual_sha256, file_size = self._hash_and_verify_parquet_file(resolved)
+        if actual_sha256 != expected_sha256.lower():
+            raise ValueError("local parquet SHA-256 checksum mismatch")
+        try:
+            pf = pq.ParquetFile(resolved)
+        except Exception as exc:
+            raise ValueError("local_path is not a readable Parquet file") from exc
+        metadata = BoundedImportReader(self.settings).validate_parquet_file(
+            pf, check_decompressed_bytes=False
+        )
+        schema_arrow = pf.schema_arrow
+        col_names = [str(field.name) for field in schema_arrow]
+        self._validate_column_names(col_names, allow_internal_row_locator=False)
+        row_count = int(metadata.num_rows)
+
+        dataset_id = new_id("ds")
+        operation = self.metadata.create_import_operation(
+            workspace_id=workspace_id,
+            operation_type="import",
+            dataset_id=dataset_id,
+            expected_dataset_revision=1,
+        )
+        operation_id = str(operation["import_operation_id"])
+        try:
+            source_receipt_payload = {
+                "schema_version": "1.0",
+                "kind": "local_parquet",
+                "local_path": str(resolved),
+                "sha256": actual_sha256,
+                "size_bytes": file_size,
+            }
+            source = self.artifacts.put_json(source_receipt_payload, kind="source")
+            self.metadata.register_import_artifact(
+                operation_id,
+                source.as_record(workspace_id=workspace_id),
+                stage="source",
+            )
+            media_type = "application/vnd.apache.parquet"
+            source_record = self.metadata.register_source(
+                {
+                    "workspace_id": workspace_id,
+                    "kind": "parquet",
+                    "original_filename": resolved.name,
+                    "media_type": media_type,
+                    "detected_format": "local_parquet",
+                    "size_bytes": file_size,
+                    "sha256": actual_sha256,
+                    "artifact_id": source.artifact_id,
+                    "import_operation_id": operation_id,
+                }
+            )
+            source_manifest = self.artifacts.put_json(
+                {
+                    "schema_version": "1.0",
+                    "manifest_type": "source",
+                    "workspace_id": workspace_id,
+                    "source_id": source_record["source_id"],
+                    "kind": "local_parquet",
+                    "filename": resolved.name,
+                    "local_path": str(resolved),
+                    "media_type": media_type,
+                    "size_bytes": file_size,
+                    "sha256": actual_sha256,
+                    "artifact_id": source.artifact_id,
+                },
+                kind="manifest",
+            )
+            self.metadata.register_import_artifact(
+                operation_id,
+                source_manifest.as_record(workspace_id=workspace_id),
+                stage="source_manifest",
+            )
+            self.metadata.set_source_manifest(
+                str(source_record["source_id"]), source_manifest.artifact_id
+            )
+            self.metadata.transition_import_operation(
+                operation_id, expected_status="accepted", new_status="validating"
+            )
+            column_records: list[dict[str, Any]] = []
+            for ordinal, field in enumerate(schema_arrow):
+                col_name = str(field.name)
+                physical = str(field.type)
+                missing_count = 0
+                stats_seen = False
+                for rg_idx in range(metadata.num_row_groups):
+                    rg_col = metadata.row_group(rg_idx).column(ordinal)
+                    if rg_col.is_stats_set and rg_col.statistics is not None:
+                        if rg_col.statistics.has_null_count:
+                            missing_count += int(rg_col.statistics.null_count)
+                            stats_seen = True
+                nullable = (
+                    bool(missing_count > 0) if stats_seen else bool(field.nullable)
+                )
+                fingerprint = hashlib.sha256(
+                    f"{actual_sha256}\x00{ordinal}\x00{col_name}\x00{physical}".encode()
+                ).hexdigest()
+                deterministic_id = (
+                    "col_"
+                    + hashlib.sha256(
+                        f"{actual_sha256}\x00{ordinal}\x00{col_name}".encode()
+                    ).hexdigest()[:32]
+                )
+                column_records.append(
+                    {
+                        "column_id": deterministic_id,
+                        "source_ordinal": ordinal,
+                        "source_name": col_name,
+                        "display_name": col_name,
+                        "physical_type": physical,
+                        "semantic_type": self._semantic_type_arrow(field.type),
+                        "nullable": nullable,
+                        "missing_count": missing_count,
+                        "column_fingerprint": fingerprint,
+                    }
+                )
+            parquet_ref = self.artifacts.put_json(
+                {
+                    "schema_version": "1.0",
+                    "kind": "local_parquet",
+                    "local_path": str(resolved),
+                    "sha256": actual_sha256,
+                    "size_bytes": file_size,
+                    "row_count": row_count,
+                    "column_count": len(column_records),
+                },
+                kind="dataset_parquet_ref",
+            )
+            self.metadata.register_import_artifact(
+                operation_id,
+                parquet_ref.as_record(workspace_id=workspace_id),
+                stage="normalized",
+            )
+            schema_payload = {"schema_version": "1.0", "columns": column_records}
+            schema_artifact = self.artifacts.put_json(schema_payload, kind="manifest")
+            self.metadata.register_import_artifact(
+                operation_id,
+                schema_artifact.as_record(workspace_id=workspace_id),
+                stage="schema",
+            )
+            self.metadata.transition_import_operation(
+                operation_id, expected_status="validating", new_status="prepared"
+            )
+            dataset_version_id = new_id("dsv")
+            created_at = utc_now()
+            dataset_operation = {
+                "type": "import",
+                "parameters": {
+                    "source": "local_parquet",
+                    "local_path": str(resolved),
+                    "sha256": actual_sha256,
+                },
+            }
+            source_payload = {
+                "source_id": source_record["source_id"],
+                "kind": "local_parquet",
+                "filename": resolved.name,
+                "size_bytes": file_size,
+                "sha256": actual_sha256,
+            }
+            dataset_manifest = self.artifacts.put_json(
+                {
+                    "schema_version": "1.0",
+                    "manifest_type": "dataset_version",
+                    "workspace_id": workspace_id,
+                    "dataset_id": dataset_id,
+                    "dataset_version_id": dataset_version_id,
+                    "name": name.strip() or resolved.stem or "Dataset",
+                    "source": source_payload,
+                    "shape": {"rows": row_count, "columns": len(column_records)},
+                    "columns": column_records,
+                    "parent_version_id": None,
+                    "operation": dataset_operation,
+                    "parquet": {
+                        "artifact_id": parquet_ref.artifact_id,
+                        "sha256": actual_sha256,
+                        "size_bytes": file_size,
+                    },
+                    "schema": {
+                        "artifact_id": schema_artifact.artifact_id,
+                        "sha256": schema_artifact.sha256,
+                    },
+                    "created_at": created_at,
+                },
+                kind="manifest",
+            )
+            self.metadata.register_import_artifact(
+                operation_id,
+                dataset_manifest.as_record(workspace_id=workspace_id),
+                stage="dataset_manifest",
+            )
+            workspace_manifest = self.artifacts.put_json(
+                {
+                    "schema_version": "1.0",
+                    "manifest_type": "workspace",
+                    "workspace_id": workspace_id,
+                    "workspace_revision": int(workspace["revision"]) + 1,
+                    "dataset_id": dataset_id,
+                    "current_dataset_version_id": dataset_version_id,
+                    "dataset_manifest_artifact_id": dataset_manifest.artifact_id,
+                    "import_operation_id": operation_id,
+                    "created_at": created_at,
+                },
+                kind="manifest",
+            )
+            self.metadata.register_import_artifact(
+                operation_id,
+                workspace_manifest.as_record(workspace_id=workspace_id),
+                stage="workspace_manifest",
+            )
+            self.metadata.transition_import_operation(
+                operation_id, expected_status="prepared", new_status="materializing"
+            )
+            relation_key = f"{_LOCAL_PARQUET_PREFIX}{dataset_version_id}"
+            version = self.metadata.publish_dataset_version(
+                dataset={
+                    "dataset_id": dataset_id,
+                    "workspace_id": workspace_id,
+                    "name": name.strip() or resolved.stem or "Dataset",
+                },
+                version={
+                    "dataset_version_id": dataset_version_id,
+                    "parent_version_id": None,
+                    "source_id": source_record["source_id"],
+                    "operation_type": "import",
+                    "operation": dataset_operation,
+                    "row_count": row_count,
+                    "schema_artifact_id": schema_artifact.artifact_id,
+                    "parquet_artifact_id": parquet_ref.artifact_id,
+                    "parquet_sha256": actual_sha256,
+                    "duckdb_relation_key": relation_key,
+                    "dataset_fingerprint": hashlib.sha256(
+                        (actual_sha256 + canonical_json(schema_payload)).encode()
+                    ).hexdigest(),
+                    "manifest_artifact_id": dataset_manifest.artifact_id,
+                    "workspace_manifest_artifact_id": workspace_manifest.artifact_id,
+                    "created_at": created_at,
+                },
+                columns=column_records,
+                column_lineage=[],
+                row_lineage=[],
+                artifacts=[],
+                import_operation_id=operation_id,
+                expected_dataset_revision=1,
+                expected_workspace_revision=int(
+                    operation["expected_workspace_revision"]
+                ),
+            )
+        except Exception as exc:
+            current = self.metadata.get_import_operation(operation_id)
+            if current is not None and current["status"] not in {
+                "completed",
+                "failed",
+                "recovery_required",
+            }:
+                self.metadata.fail_import_operation(
+                    operation_id,
+                    error_code="dataset_import_failed",
+                    detail={"exception_type": type(exc).__name__},
+                )
+            raise
+        manifest = self._manifest(version)
+        manifest["source"] = source_payload
+        manifest["source_artifact"] = source
+        manifest["source_manifest_artifact"] = source_manifest
+        manifest["parquet_artifact"] = parquet_ref
+        manifest["schema_artifact"] = schema_artifact
+        manifest["dataset_manifest_artifact"] = dataset_manifest
+        manifest["workspace_manifest_artifact"] = workspace_manifest
+        return manifest
 
     def _sniff_kind(self, payload: bytes) -> str:
         return BoundedImportReader(self.settings).sniff(payload)
@@ -634,23 +1813,135 @@ class DatasetService:
             manifests.append(self._manifest(detail))
         return manifests
 
+    def _local_parquet_path(self, version: Mapping[str, Any]) -> Path | None:
+        relation_key = str(version.get("duckdb_relation_key") or "")
+        if not relation_key.startswith(_LOCAL_PARQUET_PREFIX):
+            return None
+        operation = json.loads(str(version["operation_json"]))
+        parameters = operation.get("parameters", {})
+        raw_path = (
+            parameters.get("local_path") if isinstance(parameters, Mapping) else None
+        )
+        if not isinstance(raw_path, str) or not raw_path:
+            raise ValueError("local parquet metadata is incomplete")
+        return self._resolve_allowed_local_parquet(raw_path)
+
+    def _read_columns_arrow(
+        self, version: Mapping[str, Any], source_names: Sequence[str]
+    ) -> pa.Table:
+        unique_names = list(dict.fromkeys(source_names))
+        local_path = self._local_parquet_path(version)
+        if local_path is not None:
+            return pq.read_table(local_path, columns=unique_names)
+        return self.analytics.read_columns_arrow(
+            str(version["duckdb_relation_key"]), unique_names
+        )
+
     def _frame(self, version_id: str) -> tuple[dict[str, Any], pd.DataFrame]:
         version = self.metadata.get_dataset_version(version_id)
         if version is None:
             raise KeyError("dataset version does not exist")
+        local_path = self._local_parquet_path(version)
+        if local_path is not None:
+            frame = pq.read_table(local_path).to_pandas()
+            if "row_locator" not in frame:
+                sha_prefix = str(version["parquet_sha256"])[:20]
+                frame.insert(
+                    0,
+                    "row_locator",
+                    [f"row_{sha_prefix}_{index:012d}" for index in range(len(frame))],
+                )
+            return version, frame
         parquet_bytes = self.analytics.export_relation_parquet(
             version["duckdb_relation_key"]
         )
         return version, pq.read_table(BytesIO(parquet_bytes)).to_pandas()
 
-    def resolve_variables(
+    @staticmethod
+    def _column_output_keys(
+        version: Mapping[str, Any], column_ids: Sequence[str]
+    ) -> list[str]:
+        by_id = {str(col["column_id"]): col for col in version["columns"]}
+        raw_names: list[str] = []
+        for cid in column_ids:
+            col = by_id.get(cid)
+            if col is None:
+                raise ValueError("unknown column ID")
+            raw_names.append(str(col.get("display_name") or col["source_name"]))
+        counts: dict[str, int] = {}
+        for display in raw_names:
+            counts[display] = counts.get(display, 0) + 1
+        return [
+            display if display and counts[display] == 1 else cid
+            for cid, display in zip(column_ids, raw_names, strict=True)
+        ]
+
+    def column_display_names(
+        self, version_id: str, column_ids: Sequence[str]
+    ) -> list[str]:
+        version = self.metadata.get_dataset_version(version_id)
+        if version is None:
+            raise KeyError("dataset version does not exist")
+        return self._column_output_keys(version, column_ids)
+
+    @staticmethod
+    def _arrow_col_to_float64(column: pa.ChunkedArray, *, name: str) -> np.ndarray:
+        if pa.types.is_boolean(column.type):
+            raise ValueError(f"{name} must contain numeric values, not booleans")
+        if not (
+            pa.types.is_integer(column.type)
+            or pa.types.is_floating(column.type)
+            or pa.types.is_decimal(column.type)
+        ):
+            raise ValueError(f"{name} must contain numeric values")
+        casted = (
+            pc.cast(column, pa.float64()) if column.type != pa.float64() else column
+        )
+        return np.ascontiguousarray(
+            casted.to_numpy(zero_copy_only=False), dtype=np.float64
+        )
+
+    @staticmethod
+    def _arrow_col_to_int64(column: pa.ChunkedArray, *, name: str) -> np.ndarray:
+        if pa.types.is_boolean(column.type):
+            raise ValueError(f"{name} must contain integer values, not booleans")
+        if column.null_count > 0:
+            raise ValueError(f"{name} must not contain null values")
+        if pa.types.is_integer(column.type):
+            casted = (
+                pc.cast(column, pa.int64()) if column.type != pa.int64() else column
+            )
+            return np.ascontiguousarray(
+                casted.to_numpy(zero_copy_only=False), dtype=np.int64
+            )
+        if pa.types.is_floating(column.type):
+            arr = np.asarray(column.to_numpy(zero_copy_only=False), dtype=np.float64)
+            if not np.all(np.isfinite(arr)) or not np.all(arr == np.floor(arr)):
+                raise ValueError(f"{name} must contain integer values")
+            return np.ascontiguousarray(arr, dtype=np.int64)
+        raise ValueError(f"{name} must contain integer values")
+
+    @staticmethod
+    def _arrow_col_is_string(data_type: pa.DataType) -> bool:
+        if pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
+            return True
+        if pa.types.is_dictionary(data_type):
+            vt = data_type.value_type
+            return pa.types.is_string(vt) or pa.types.is_large_string(vt)
+        return False
+
+    def resolve_variables_columnar(
         self,
         version_id: str,
         variables: Mapping[str, Any],
+        tool_id: str | None = None,
     ) -> dict[str, Any]:
-        """Resolve allowlisted role-to-column bindings without dynamic SQL."""
-        version, frame = self._frame(version_id)
-        resolved: dict[str, Any] = {}
+        """Resolve role-to-column bindings directly from Arrow/Parquet into contiguous NumPy arrays."""
+        version = self.metadata.get_dataset_version(version_id)
+        if version is None:
+            raise KeyError("dataset version does not exist")
+        role_bindings: list[tuple[str, list[str], list[str]]] = []
+        needed_names: list[str] = []
         for role, raw_ids in variables.items():
             if not isinstance(role, str) or not role:
                 raise ValueError("variable role names must be non-empty strings")
@@ -664,17 +1955,156 @@ class DatasetService:
             names = [self._column_name(version, item) for item in column_ids]
             if "row_locator" in names:
                 raise ValueError("row locator cannot be used as an analysis variable")
+            role_bindings.append((role, column_ids, names))
+            needed_names.extend(names)
+        table = self._read_columns_arrow(version, needed_names)
+        resolved: dict[str, Any] = {}
+        for role, column_ids, names in role_bindings:
+            pair = (tool_id, role) if tool_id is not None else (None, role)
+            if pair in _TOOL_MATRIX_2D_ROLES or (
+                tool_id is None
+                and role in {"matrix", "X", "design_rows"}
+                and len(names) >= 1
+            ):
+                cols = [
+                    self._arrow_col_to_float64(table[src], name=f"{role}.{cid}")
+                    for cid, src in zip(column_ids, names, strict=True)
+                ]
+                resolved[role] = np.ascontiguousarray(
+                    np.column_stack(cols), dtype=np.float64
+                )
+            elif pair in _TOOL_DICT_ROLES or role in _MULTI_COLUMN_DICT_ROLES:
+                keys = self._column_output_keys(version, column_ids)
+                if role == "categorical_predictors":
+                    resolved[role] = {
+                        key: table[src].to_pylist()
+                        for key, src in zip(keys, names, strict=True)
+                    }
+                else:
+                    resolved[role] = {
+                        key: self._arrow_col_to_float64(
+                            table[src], name=f"{role}.{key}"
+                        )
+                        for key, src in zip(keys, names, strict=True)
+                    }
+            elif len(names) == 1:
+                col = table[names[0]]
+                if pair in _TOOL_STRING_VECTOR_ROLES or role in _STRING_VECTOR_ROLES:
+                    resolved[role] = col.to_pylist()
+                elif pair in _TOOL_INT_VECTOR_ROLES or role == "y_true":
+                    resolved[role] = self._arrow_col_to_int64(col, name=role)
+                elif self._arrow_col_is_string(col.type):
+                    resolved[role] = col.to_pylist()
+                else:
+                    resolved[role] = self._arrow_col_to_float64(col, name=role)
+            else:
+                keys = self._column_output_keys(version, column_ids)
+                resolved[role] = {
+                    key: (
+                        table[src].to_pylist()
+                        if self._arrow_col_is_string(table[src].type)
+                        else self._arrow_col_to_float64(
+                            table[src], name=f"{role}.{key}"
+                        )
+                    )
+                    for key, src in zip(keys, names, strict=True)
+                }
+        return resolved
+
+    def resolve_variables(
+        self,
+        version_id: str,
+        variables: Mapping[str, Any],
+        *,
+        tool_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve allowlisted role-to-column bindings without dynamic SQL."""
+        if tool_id is not None:
+            return self.resolve_variables_columnar(
+                version_id, variables, tool_id=tool_id
+            )
+        version = self.metadata.get_dataset_version(version_id)
+        if version is None:
+            raise KeyError("dataset version does not exist")
+        role_bindings: list[tuple[str, list[str], list[str]]] = []
+        needed_names: list[str] = []
+        for role, raw_ids in variables.items():
+            if not isinstance(role, str) or not role:
+                raise ValueError("variable role names must be non-empty strings")
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise ValueError("each variable binding must contain column IDs")
+            column_ids = [str(item) for item in raw_ids]
+            if any(not item for item in column_ids) or len(set(column_ids)) != len(
+                column_ids
+            ):
+                raise ValueError("column IDs in each variable binding must be unique")
+            names = [self._column_name(version, item) for item in column_ids]
+            if "row_locator" in names:
+                raise ValueError("row locator cannot be used as an analysis variable")
+            role_bindings.append((role, column_ids, names))
+            needed_names.extend(names)
+        table = self._read_columns_arrow(version, needed_names)
+        resolved: dict[str, Any] = {}
+        for role, column_ids, names in role_bindings:
             if len(names) == 1 and role not in RECORD_VARIABLE_ROLES:
                 resolved[role] = [
                     self._json_row({"v": value})["v"]
-                    for value in frame[names[0]].tolist()
+                    for value in table[names[0]].to_pylist()
                 ]
             else:
+                col_lists = [table[src].to_pylist() for src in names]
+                n_rows = table.num_rows
                 resolved[role] = [
-                    self._json_row(dict(zip(column_ids, row, strict=True)))
-                    for row in frame[names].itertuples(index=False, name=None)
+                    self._json_row(
+                        {
+                            cid: col_lists[col_idx][row_idx]
+                            for col_idx, cid in enumerate(column_ids)
+                        }
+                    )
+                    for row_idx in range(n_rows)
                 ]
         return resolved
+
+    def _preview_local_parquet(
+        self,
+        local_path: Path,
+        *,
+        offset: int,
+        limit: int,
+        sort_column: str | None,
+        descending: bool,
+    ) -> list[dict[str, Any]]:
+        pf = pq.ParquetFile(local_path)
+        total_rows = int(pf.metadata.num_rows)
+        if offset >= total_rows or total_rows == 0:
+            return []
+        if sort_column is None:
+            end = min(total_rows, offset + limit)
+            cursor = 0
+            tables: list[pa.Table] = []
+            for rg_idx in range(pf.metadata.num_row_groups):
+                rg_rows = int(pf.metadata.row_group(rg_idx).num_rows)
+                rg_end = cursor + rg_rows
+                if rg_end > offset and cursor < end:
+                    rg_table = pf.read_row_group(rg_idx)
+                    sl_start = max(0, offset - cursor)
+                    sl_len = min(rg_end, end) - max(cursor, offset)
+                    tables.append(rg_table.slice(sl_start, sl_len))
+                cursor = rg_end
+                if cursor >= end:
+                    break
+            if not tables:
+                return []
+            sliced = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+            return [self._json_row(row) for row in sliced.to_pylist()]
+        sort_table = pq.read_table(local_path, columns=[sort_column])
+        order = pc.sort_indices(
+            sort_table,
+            sort_keys=[(sort_column, "descending" if descending else "ascending")],
+        )
+        take_indices = order.slice(offset, limit)
+        sliced = pq.read_table(local_path).take(take_indices)
+        return [self._json_row(row) for row in sliced.to_pylist()]
 
     def preview(
         self,
@@ -693,6 +2123,22 @@ class DatasetService:
         sort_name = None
         if sort_column_id:
             sort_name = self._column_name(version, sort_column_id)
+        local_path = self._local_parquet_path(version)
+        if local_path is not None:
+            rows = self._preview_local_parquet(
+                local_path,
+                offset=offset,
+                limit=limit,
+                sort_column=sort_name,
+                descending=descending,
+            )
+            return {
+                "dataset_version_id": version_id,
+                "offset": offset,
+                "limit": limit,
+                "total": version["row_count"],
+                "rows": rows,
+            }
         rows = self.analytics.query_relation(
             version["duckdb_relation_key"],
             offset=offset,
@@ -708,10 +2154,99 @@ class DatasetService:
             "rows": [self._json_row(row) for row in rows],
         }
 
+    def _profile_local_parquet(
+        self, local_path: Path, version: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        pf = pq.ParquetFile(local_path)
+        row_count = int(pf.metadata.num_rows)
+        columns = list(version["columns"])
+        max_columns = min(
+            self.settings.max_import_columns, self.settings.max_profile_columns
+        )
+        max_top_values = min(
+            self.settings.max_response_surface_rows,
+            self.settings.max_profile_top_values,
+        )
+        if len(columns) > max_columns:
+            raise ValueError("profile exceeds configured column limit")
+        if row_count > self.settings.max_import_rows:
+            raise ValueError("profile exceeds configured row limit")
+        if (
+            len(columns) * (7 + 2 * max_top_values)
+            > self.settings.max_profile_output_cells
+        ):
+            raise ValueError("profile exceeds configured output limit")
+        profile_columns: list[dict[str, Any]] = []
+        for column in columns:
+            name = str(column["source_name"])
+            col_table = pq.read_table(local_path, columns=[name])
+            arr = col_table.column(0).combine_chunks()
+            missing = int(arr.null_count)
+            distinct = int(pc.count_distinct(arr).as_py() or 0)
+            item: dict[str, Any] = {
+                "column_id": str(column["column_id"]),
+                "name": name,
+                "physical_type": str(column["physical_type"]),
+                "missing_count": missing,
+                "distinct_count": distinct,
+            }
+            if (
+                pa.types.is_integer(arr.type)
+                or pa.types.is_floating(arr.type)
+                or pa.types.is_decimal(arr.type)
+            ):
+                non_null = pc.drop_null(arr)
+                if len(non_null) == 0:
+                    item["summary"] = {}
+                else:
+                    f_arr = pc.cast(non_null, pa.float64()).to_numpy(
+                        zero_copy_only=False
+                    )
+                    finite = f_arr[np.isfinite(f_arr)]
+                    if finite.size == 0:
+                        item["summary"] = {}
+                    else:
+                        item["summary"] = {
+                            "min": float(np.min(finite)),
+                            "max": float(np.max(finite)),
+                            "mean": float(np.mean(finite)),
+                            "stddev": (
+                                float(np.std(finite, ddof=1))
+                                if finite.size >= 2
+                                else None
+                            ),
+                        }
+            else:
+                non_null = pc.drop_null(arr)
+                if len(non_null) == 0:
+                    item["top_values"] = []
+                else:
+                    as_str = pc.cast(non_null, pa.string())
+                    vc = pc.value_counts(as_str)
+                    pairs = [
+                        (str(entry["values"]), int(entry["counts"]))
+                        for entry in vc.to_pylist()
+                    ]
+                    pairs.sort(key=lambda pair: (-pair[1], pair[0]))
+                    item["top_values"] = [
+                        {"value": value, "count": count}
+                        for value, count in pairs[:max_top_values]
+                    ]
+            profile_columns.append(item)
+        return {"row_count": row_count, "columns": profile_columns}
+
     def profile(self, version_id: str) -> dict[str, Any]:
         version = self.metadata.get_dataset_version(version_id)
         if version is None:
             raise KeyError("dataset version does not exist")
+        local_path = self._local_parquet_path(version)
+        if local_path is not None:
+            bounded = self._profile_local_parquet(local_path, version)
+            return {
+                "dataset_version_id": version_id,
+                "row_count": bounded["row_count"],
+                "columns": bounded["columns"],
+            }
         bounded = self.analytics.profile_relation(
             str(version["duckdb_relation_key"]),
             columns=list(version["columns"]),
