@@ -398,3 +398,39 @@ def test_integrity_status_verifies_receipts_for_every_registry_relation(
             assert store.verify_relation(relation, expected_rows=1)["ok"] is False
     finally:
         store.close()
+
+def test_nullable_relation_fingerprint_matches_historical_all_column_rebuild(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / 'nullable.duckdb'
+    store = analytics_class()(path)
+    try:
+        relation = store.materialize_run_output(
+            run_id='run_nullable_compat',
+            name='pairs',
+            output_type='table',
+            frame=pa.table(
+                {
+                    'left_group': ['alpha', 'alpha'],
+                    'right_group': ['beta', 'gamma'],
+                    'p_value': [0.04, 0.12],
+                    'note': pa.array([None, 7], type=pa.int64()),
+                    'flag': [True, False],
+                }
+            ),
+        )
+        live = store._live_relation_table(relation).combine_chunks()
+        rebuilt = pa.Table.from_arrays(
+            [pa.array(col.to_pylist(), type=col.type) for col in live.columns],
+            schema=live.schema,
+        )
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, rebuilt.schema) as writer:
+            writer.write_table(rebuilt)
+        expected = hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
+        receipt = store.verify_relation(relation, expected_rows=2)
+        assert receipt['ok'] is True
+        assert receipt['content_fingerprint'] == expected
+        assert store.integrity_status()['ok'] is True
+    finally:
+        store.close()

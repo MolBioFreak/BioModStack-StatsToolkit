@@ -275,8 +275,6 @@ class AnalyticsStore:
             table = pa.Table.from_arrays(
                 [
                     pa.array(column.to_pylist(), type=column.type)
-                    if column.null_count
-                    else column
                     for column in table.columns
                 ],
                 schema=table.schema,
