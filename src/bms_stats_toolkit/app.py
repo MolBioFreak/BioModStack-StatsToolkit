@@ -72,6 +72,7 @@ async def _bounded_upload_form(request: Request, maximum_bytes: int) -> Any:
         max_part_size=min(maximum_bytes, MAX_MULTIPART_FIELD_BYTES),
     )
     if set(form) - {"workspace_id", "name", "file"}:
+        await form.close()
         raise HTTPException(status_code=422, detail="unexpected multipart field")
     return form
 
@@ -548,18 +549,23 @@ def create_app(
                 }
                 return result
             form = await _bounded_upload_form(request, configured.max_upload_bytes)
-            upload: Any = form.get("file")
-            if upload is None or not hasattr(upload, "read"):
-                raise ValueError("multipart import requires a file")
-            filename = str(getattr(upload, "filename", "dataset"))
-            if len(filename) > MAX_UPLOAD_FILENAME_CHARS:
-                raise ValueError("upload filename is too long")
-            data = await upload.read(configured.max_upload_bytes + 1)
-            result = current.datasets.import_bytes(
-                workspace_id=str(form.get("workspace_id", "ws_default")),
-                name=str(
+            try:
+                upload: Any = form.get("file")
+                if upload is None or not hasattr(upload, "read"):
+                    raise ValueError("multipart import requires a file")
+                filename = str(getattr(upload, "filename", "dataset"))
+                if len(filename) > MAX_UPLOAD_FILENAME_CHARS:
+                    raise ValueError("upload filename is too long")
+                workspace_id = str(form.get("workspace_id", "ws_default"))
+                dataset_name = str(
                     form.get("name", getattr(upload, "filename", "Imported dataset"))
-                ),
+                )
+                data = await upload.read(configured.max_upload_bytes + 1)
+            finally:
+                await form.close()
+            result = current.datasets.import_bytes(
+                workspace_id=workspace_id,
+                name=dataset_name,
                 filename=filename,
                 payload=data,
             )

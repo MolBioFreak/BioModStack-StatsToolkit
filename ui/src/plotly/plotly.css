@@ -1,0 +1,280 @@
+/* Interactive Plotly and Prism-style Figure Inspector styles (owned by Lane A) */
+
+.visual-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.45rem;
+  flex: none;
+}
+
+.render-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem;
+  border: 1px solid var(--border-secondary);
+  border-radius: 999px;
+  background: var(--bg-secondary);
+  gap: 0.14rem;
+}
+
+.render-mode-btn {
+  padding: 0.24rem 0.58rem;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.render-mode-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  filter: none;
+}
+
+.render-mode-btn.active {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 16%, var(--bg-primary));
+  color: var(--accent-primary);
+}
+
+.plotly-panel-shell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.figure-inspector {
+  border-bottom: 1px solid var(--border-primary);
+  background: color-mix(in srgb, var(--bg-secondary) 75%, var(--bg-primary));
+}
+
+.figure-inspector-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.52rem 0.78rem;
+}
+
+.figure-inspector-bar-left,
+.figure-inspector-exports {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.38rem;
+}
+
+.inspector-toggle-button,
+.inspector-export-btn,
+.inspector-reset-btn {
+  padding: 0.3rem 0.62rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.inspector-toggle-button:hover:not(:disabled),
+.inspector-export-btn:hover:not(:disabled),
+.inspector-reset-btn:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+  filter: none;
+}
+
+.inspector-toggle-button.active {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 14%, var(--bg-primary));
+  color: var(--accent-primary);
+}
+
+.inspector-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.48rem;
+  border-radius: 999px;
+  font-size: 0.64rem;
+  font-weight: 760;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.inspector-badge.modified {
+  color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 42%, transparent);
+}
+
+.inspector-badge.webgl {
+  color: var(--accent-secondary);
+  background: color-mix(in srgb, var(--accent-secondary) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-secondary) 42%, transparent);
+}
+
+.inspector-status {
+  color: var(--success);
+  font-size: 0.68rem;
+  font-weight: 650;
+}
+
+.figure-inspector-drawer {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.75rem 0.85rem 0.85rem;
+  border-top: 1px solid var(--border-primary);
+  background: color-mix(in srgb, var(--card-bg) 92%, var(--bg-primary));
+}
+
+.inspector-section {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.inspector-section-title {
+  color: var(--accent-primary);
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 0.55rem 0.68rem;
+  align-items: end;
+}
+
+.inspector-field {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.inspector-field > span:first-child {
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  font-weight: 650;
+}
+
+.inspector-field input[type='text'],
+.inspector-field input[type='number'],
+.inspector-field select {
+  width: 100%;
+  min-height: 2rem;
+  padding: 0.34rem 0.55rem;
+  border: 1px solid var(--border-secondary);
+  border-radius: 0.48rem;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 0.74rem;
+  outline: none;
+}
+
+.inspector-field input[type='text']:focus,
+.inspector-field input[type='number']:focus,
+.inspector-field select:focus {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 16%, transparent);
+}
+
+.inspector-field input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent-primary);
+}
+
+.inspector-swatches {
+  display: flex;
+  align-items: center;
+  gap: 0.22rem;
+  margin-top: 0.12rem;
+}
+
+.inspector-swatches i {
+  display: inline-block;
+  width: 14px;
+  height: 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+}
+
+.inspector-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2rem;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--border-primary);
+  border-radius: 0.48rem;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inspector-checkbox input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent-primary);
+}
+
+.inspector-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 0.3rem;
+  border-top: 1px solid var(--border-primary);
+}
+
+.plotly-warning-banner {
+  padding: 0.42rem 0.78rem;
+  border-top: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border-primary));
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-primary));
+  color: var(--warning);
+  font-size: 0.71rem;
+  line-height: 1.4;
+}
+
+.plotly-chart-host,
+.plotly-chart-fallback {
+  width: 100%;
+  min-width: 0;
+  padding: 0.25rem 0.35rem 0.4rem;
+}
+
+.plotly-chart-host .modebar {
+  background: color-mix(in srgb, var(--bg-secondary) 82%, transparent) !important;
+  border-radius: 0.45rem;
+  padding: 2px 4px;
+}
+
+.plotly-chart-host .modebar-btn path {
+  fill: var(--text-secondary) !important;
+}
+
+.plotly-chart-host .modebar-btn:hover path,
+.plotly-chart-host .modebar-btn.active path {
+  fill: var(--accent-primary) !important;
+}
+
+@media (max-width: 960px) {
+  .figure-inspector-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .figure-inspector-exports {
+    justify-content: flex-start;
+  }
+  .inspector-grid {
+    grid-template-columns: 1fr;
+  }
+}

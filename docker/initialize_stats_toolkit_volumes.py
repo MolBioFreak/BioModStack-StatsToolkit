@@ -13,6 +13,8 @@ from typing import Iterable
 SERVICE_UID = 10001
 SERVICE_GID = 10001
 ROOT_MODE = 0o700
+TMP_SUBDIR = ".tmp"
+TMP_MODE = 0o700
 ROOTS = (
     Path("/var/lib/bms-stats-toolkit"),
     Path("/var/backups/bms-stats-toolkit"),
@@ -79,6 +81,65 @@ def _open_existing_directory(path: Path) -> tuple[int, os.stat_result]:
     return descriptor, opened_metadata
 
 
+def _initialize_tmp_subdir(
+    active_root: Path,
+    active_descriptor: int,
+    *,
+    active_dev: int,
+    uid: int,
+    gid: int,
+) -> None:
+    """Create and restrict active_root/.tmp without following symlinks."""
+    tmp_path = active_root / TMP_SUBDIR
+    try:
+        os.mkdir(TMP_SUBDIR, mode=TMP_MODE, dir_fd=active_descriptor)
+    except FileExistsError:
+        pass
+
+    try:
+        metadata = os.lstat(TMP_SUBDIR, dir_fd=active_descriptor)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"upload spool directory is missing: {tmp_path}") from exc
+    if stat.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"upload spool directory must not be a symlink: {tmp_path}")
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise RuntimeError(f"upload spool path must be a directory: {tmp_path}")
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        tmp_fd = os.open(TMP_SUBDIR, flags, dir_fd=active_descriptor)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise RuntimeError(
+                f"upload spool directory changed or is not a directory: {tmp_path}"
+            ) from exc
+        raise
+    try:
+        opened_meta = os.fstat(tmp_fd)
+        if not stat.S_ISDIR(opened_meta.st_mode):
+            raise RuntimeError(
+                f"opened upload spool path is not a directory: {tmp_path}"
+            )
+        if opened_meta.st_dev != active_dev:
+            raise RuntimeError(
+                f"upload spool directory must stay on the active volume device: {tmp_path}"
+            )
+        os.fchown(tmp_fd, uid, gid)
+        os.fchmod(tmp_fd, TMP_MODE)
+        verified = os.fstat(tmp_fd)
+        if (verified.st_uid, verified.st_gid) != (uid, gid):
+            raise RuntimeError(
+                f"upload spool directory ownership verification failed: {tmp_path}"
+            )
+        if stat.S_IMODE(verified.st_mode) != TMP_MODE:
+            raise RuntimeError(
+                f"upload spool directory mode verification failed: {tmp_path}"
+            )
+    finally:
+        os.close(tmp_fd)
+
+
 def initialize_roots(
     roots: Iterable[str | os.PathLike[str]] = ROOTS,
     *,
@@ -121,6 +182,15 @@ def initialize_roots(
                 raise RuntimeError(f"volume root ownership verification failed: {root}")
             if stat.S_IMODE(verified.st_mode) != ROOT_MODE:
                 raise RuntimeError(f"volume root mode verification failed: {root}")
+
+        active_root, active_descriptor, active_metadata = opened[0]
+        _initialize_tmp_subdir(
+            active_root,
+            active_descriptor,
+            active_dev=active_metadata.st_dev,
+            uid=uid,
+            gid=gid,
+        )
     finally:
         for _, descriptor, _ in opened:
             os.close(descriptor)

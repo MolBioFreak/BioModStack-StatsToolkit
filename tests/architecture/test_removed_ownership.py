@@ -50,8 +50,7 @@ REMOVED_DOMAIN = re.compile(
     r"bms_analy"
     r"tical_data|moc"
     r"ca2|qs"
-    r"lib|plot"
-    r"ly",
+    r"lib",
     re.IGNORECASE,
 )
 RUNTIME_SECURITY = re.compile(
@@ -132,6 +131,8 @@ ALLOWED_TAILNET_MOUNT_LINES = {
         "location = /stats/embed/health/ready {",
         "location = /stats/embed/api/v1/admin {",
         "location ^~ /stats/embed/api/v1/admin/ {",
+        "location = /stats/embed/api/v1/datasets/import {",
+        "location = /stats/embed/api/v1/runs {",
         "location ^~ /stats/embed/api/v1/ {",
         "rewrite ^/stats/embed(/api/v1/.*)$ $1 break;",
         "location ^~ /stats/embed/assets/ {",
@@ -638,7 +639,11 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     assert "location /api/" not in nginx
     assert "location /stats/api/" not in nginx
     assert "location /stats/embed/api/" not in nginx
-    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 9
+    for path in ("/api/v1/datasets/import", "/stats/api/v1/datasets/import", "/stats/embed/api/v1/datasets/import"):
+        assert f"location = {path} {{" in nginx
+    for path in ("/api/v1/runs", "/stats/api/v1/runs", "/stats/embed/api/v1/runs"):
+        assert f"location = {path} {{" in nginx
+    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 15
 
 
 def _compose_service_block(compose: str, service: str) -> str:

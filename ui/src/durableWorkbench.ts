@@ -4,6 +4,8 @@ import {
   type CreateRunRequest,
   type Dataset,
   type DatasetPreview,
+  type DatasetProfile,
+  type DatasetTransformSpec,
   type DurableApi,
   type JsonObject,
   type RunArtifacts,
@@ -16,6 +18,12 @@ import {
 
 export type LoadStatus = 'idle' | 'loading' | 'ready' | 'error'
 export type LoadCollection<T> = { status: LoadStatus; items: T[]; error: string | null }
+export type DatasetPreviewQuery = {
+  offset: number
+  limit: number
+  sortColumnId: string | null
+  descending: boolean
+}
 export type HistoryFilters = {
   workspaceId: string | undefined
   toolId: string
@@ -35,8 +43,15 @@ export type DurableWorkbenchState = {
   selectedDatasetVersionId: string | null
   datasetDetail: Dataset | null
   datasetPreview: DatasetPreview | null
+  datasetProfile: DatasetProfile | null
+  datasetProfileStatus: LoadStatus
+  datasetProfileError: string | null
+  datasetPreviewQuery: DatasetPreviewQuery
+  datasetPreviewStatus: LoadStatus
   datasetDetailStatus: LoadStatus
   datasetActionStatus: LoadStatus
+  datasetTransformStatus: LoadStatus
+  datasetTransformError: string | null
   datasetError: string | null
   history: LoadCollection<RunSummary> & { filters: HistoryFilters; hasNext: boolean }
   selectedRun: RunDetail | null
@@ -61,7 +76,7 @@ type ApiPort = Pick<DurableApi,
   | 'rerunRun'
   | 'listRunArtifacts'
   | 'artifactUrl'
->
+> & Partial<Pick<DurableApi, 'getDatasetProfile' | 'transformDataset'>>
 type Listener = (state: DurableWorkbenchState) => void
 
 class RequestLane {
@@ -106,6 +121,8 @@ export class DurableWorkbenchController {
   private readonly datasetsLane = new RequestLane()
   private readonly datasetImportLane = new RequestLane()
   private readonly datasetDetailLane = new RequestLane()
+  private readonly datasetPreviewLane = new RequestLane()
+  private readonly datasetTransformLane = new RequestLane()
   private readonly historyLane = new RequestLane()
   private readonly runLane = new RequestLane()
   private readonly executionLane = new RequestLane()
@@ -127,8 +144,15 @@ export class DurableWorkbenchController {
       selectedDatasetVersionId: null,
       datasetDetail: null,
       datasetPreview: null,
+      datasetProfile: null,
+      datasetProfileStatus: 'idle',
+      datasetProfileError: null,
+      datasetPreviewQuery: { offset: 0, limit: 100, sortColumnId: null, descending: false },
+      datasetPreviewStatus: 'idle',
       datasetDetailStatus: 'idle',
       datasetActionStatus: 'idle',
+      datasetTransformStatus: 'idle',
+      datasetTransformError: null,
       datasetError: null,
       history: {
         ...emptyCollection<RunSummary>(),
@@ -167,6 +191,8 @@ export class DurableWorkbenchController {
     this.datasetsLane.invalidate()
     this.datasetImportLane.invalidate()
     this.datasetDetailLane.invalidate()
+    this.datasetPreviewLane.invalidate()
+    this.datasetTransformLane.invalidate()
     this.historyLane.invalidate()
     this.runLane.invalidate()
     this.executionLane.invalidate()
@@ -248,6 +274,8 @@ export class DurableWorkbenchController {
     this.datasetsLane.invalidate()
     this.datasetImportLane.invalidate()
     this.datasetDetailLane.invalidate()
+    this.datasetPreviewLane.invalidate()
+    this.datasetTransformLane.invalidate()
     this.historyLane.invalidate()
     this.runLane.invalidate()
     this.executionLane.invalidate()
@@ -258,8 +286,15 @@ export class DurableWorkbenchController {
       selectedDatasetVersionId: null,
       datasetDetail: null,
       datasetPreview: null,
+      datasetProfile: null,
+      datasetProfileStatus: 'idle',
+      datasetProfileError: null,
+      datasetPreviewQuery: { offset: 0, limit: 100, sortColumnId: null, descending: false },
+      datasetPreviewStatus: 'idle',
       datasetDetailStatus: 'idle',
       datasetActionStatus: 'idle',
+      datasetTransformStatus: 'idle',
+      datasetTransformError: null,
       datasetError: null,
       history: {
         ...this.state.history,
@@ -281,6 +316,8 @@ export class DurableWorkbenchController {
     this.datasetsLane.invalidate()
     this.datasetImportLane.invalidate()
     this.datasetDetailLane.invalidate()
+    this.datasetPreviewLane.invalidate()
+    this.datasetTransformLane.invalidate()
     this.historyLane.invalidate()
     this.runLane.invalidate()
     this.executionLane.invalidate()
@@ -291,8 +328,15 @@ export class DurableWorkbenchController {
       selectedDatasetVersionId: null,
       datasetDetail: null,
       datasetPreview: null,
+      datasetProfile: null,
+      datasetProfileStatus: 'idle',
+      datasetProfileError: null,
+      datasetPreviewQuery: { offset: 0, limit: 100, sortColumnId: null, descending: false },
+      datasetPreviewStatus: 'idle',
       datasetDetailStatus: 'idle',
       datasetActionStatus: 'idle',
+      datasetTransformStatus: 'idle',
+      datasetTransformError: null,
       datasetError: null,
       history: {
         ...emptyCollection<RunSummary>(),
@@ -348,13 +392,21 @@ export class DurableWorkbenchController {
   }
 
   async selectDataset(datasetVersionId: string | null): Promise<void> {
+    this.datasetPreviewLane.invalidate()
     if (datasetVersionId === null) {
       this.datasetDetailLane.invalidate()
       this.update({
         selectedDatasetVersionId: null,
         datasetDetail: null,
         datasetPreview: null,
+        datasetProfile: null,
+        datasetProfileStatus: 'idle',
+        datasetProfileError: null,
+        datasetPreviewQuery: { offset: 0, limit: 100, sortColumnId: null, descending: false },
+        datasetPreviewStatus: 'idle',
         datasetDetailStatus: 'idle',
+        datasetTransformStatus: 'idle',
+        datasetTransformError: null,
         datasetError: null,
       })
       return
@@ -362,23 +414,146 @@ export class DurableWorkbenchController {
     const listed = this.state.datasets.items.find((item) => item.dataset_version_id === datasetVersionId)
     if (!listed) throw new Error('Select a dataset returned for the active workspace.')
     const request = this.datasetDetailLane.begin()
+    const initialPreviewQuery: DatasetPreviewQuery = {
+      offset: 0,
+      limit: 100,
+      sortColumnId: null,
+      descending: false,
+    }
+    const hasProfileApi = typeof this.api.getDatasetProfile === 'function'
     this.update({
       selectedDatasetVersionId: datasetVersionId,
       datasetDetail: null,
       datasetPreview: null,
+      datasetProfile: null,
+      datasetProfileStatus: hasProfileApi ? 'loading' : 'idle',
+      datasetProfileError: null,
+      datasetPreviewQuery: initialPreviewQuery,
+      datasetPreviewStatus: 'loading',
       datasetDetailStatus: 'loading',
+      datasetTransformStatus: 'idle',
+      datasetTransformError: null,
       datasetError: null,
     })
     try {
-      const [detail, preview] = await Promise.all([
+      const profilePromise = hasProfileApi && this.api.getDatasetProfile
+        ? this.api.getDatasetProfile(datasetVersionId, request.signal).then(
+            (profile) => ({ ok: true as const, profile }),
+            (error: unknown) => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(null)
+      const [detail, preview, profileOutcome] = await Promise.all([
         this.api.getDataset(datasetVersionId, request.signal),
-        this.api.getDatasetPreview(datasetVersionId, { limit: 10, signal: request.signal }),
+        this.api.getDatasetPreview(datasetVersionId, {
+          offset: initialPreviewQuery.offset,
+          limit: initialPreviewQuery.limit,
+          signal: request.signal,
+        }),
+        profilePromise,
       ])
       if (!request.isCurrent() || this.state.selectedDatasetVersionId !== datasetVersionId) return
-      this.update({ datasetDetail: detail, datasetPreview: preview, datasetDetailStatus: 'ready' })
+      let datasetProfile: DatasetProfile | null = null
+      let datasetProfileStatus: LoadStatus = 'idle'
+      let datasetProfileError: string | null = null
+      if (profileOutcome !== null) {
+        if (profileOutcome.ok) {
+          datasetProfile = profileOutcome.profile
+          datasetProfileStatus = 'ready'
+        } else if (!isAbort(profileOutcome.error)) {
+          datasetProfileStatus = 'error'
+          datasetProfileError = errorMessage(profileOutcome.error)
+        }
+      }
+      this.update({
+        datasetDetail: detail,
+        datasetPreview: preview,
+        datasetProfile,
+        datasetProfileStatus,
+        datasetProfileError,
+        datasetPreviewStatus: 'ready',
+        datasetDetailStatus: 'ready',
+      })
     } catch (error) {
       if (!request.isCurrent() || isAbort(error)) return
-      this.update({ datasetDetailStatus: 'error', datasetError: errorMessage(error) })
+      this.update({
+        datasetDetailStatus: 'error',
+        datasetPreviewStatus: 'error',
+        datasetProfileStatus: hasProfileApi ? 'error' : 'idle',
+        datasetError: errorMessage(error),
+      })
+    }
+  }
+
+  async loadDatasetPreview(options: {
+    offset?: number
+    limit?: number
+    sortColumnId?: string | null
+    descending?: boolean
+  } = {}): Promise<DatasetPreview | null> {
+    const versionId = this.state.selectedDatasetVersionId
+    if (!versionId) throw new Error('Select a dataset before paging or sorting preview rows.')
+    const prev = this.state.datasetPreviewQuery
+    const sortChanged = (options.sortColumnId !== undefined && options.sortColumnId !== prev.sortColumnId)
+      || (options.descending !== undefined && options.descending !== prev.descending)
+    const nextQuery: DatasetPreviewQuery = {
+      offset: options.offset !== undefined ? options.offset : (sortChanged ? 0 : prev.offset),
+      limit: options.limit !== undefined ? options.limit : prev.limit,
+      sortColumnId: options.sortColumnId !== undefined ? options.sortColumnId : prev.sortColumnId,
+      descending: options.descending !== undefined ? options.descending : prev.descending,
+    }
+    const request = this.datasetPreviewLane.begin()
+    this.update({
+      datasetPreviewQuery: nextQuery,
+      datasetPreviewStatus: 'loading',
+      datasetError: null,
+    })
+    try {
+      const preview = await this.api.getDatasetPreview(versionId, {
+        offset: nextQuery.offset,
+        limit: nextQuery.limit,
+        sortColumnId: nextQuery.sortColumnId,
+        descending: nextQuery.descending,
+        signal: request.signal,
+      })
+      if (!request.isCurrent() || this.state.selectedDatasetVersionId !== versionId) return null
+      this.update({ datasetPreview: preview, datasetPreviewStatus: 'ready' })
+      return preview
+    } catch (error) {
+      if (!request.isCurrent() || isAbort(error)) return null
+      this.update({ datasetPreviewStatus: 'error', datasetError: errorMessage(error) })
+      return null
+    }
+  }
+
+  async transformSelectedDataset(spec: DatasetTransformSpec): Promise<Dataset | null> {
+    const workspaceId = this.state.activeWorkspaceId
+    const sourceVersionId = this.state.selectedDatasetVersionId
+    if (!workspaceId) throw new Error('Select an active workspace before transforming a dataset.')
+    if (!sourceVersionId) throw new Error('Select a dataset before applying a transform.')
+    if (typeof this.api.transformDataset !== 'function') {
+      throw new Error('Dataset transform API is not available.')
+    }
+    const request = this.datasetTransformLane.begin()
+    this.update({ datasetTransformStatus: 'loading', datasetTransformError: null, datasetError: null })
+    try {
+      const derived = await this.api.transformDataset(sourceVersionId, spec, request.signal)
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+      await this.refreshDatasets()
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+      const derivedIsSelectable = this.state.datasets.items.some(
+        (item) => item.workspace_id === workspaceId
+          && item.dataset_version_id === derived.dataset_version_id,
+      )
+      if (derivedIsSelectable) {
+        await this.selectDataset(derived.dataset_version_id)
+        if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId) return null
+      }
+      this.update({ datasetTransformStatus: 'ready', datasetTransformError: null })
+      return derived
+    } catch (error) {
+      if (!request.isCurrent() || this.state.activeWorkspaceId !== workspaceId || isAbort(error)) return null
+      this.update({ datasetTransformStatus: 'error', datasetTransformError: errorMessage(error) })
+      throw error
     }
   }
 

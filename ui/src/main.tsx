@@ -1,6 +1,8 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
+import './plotly/plotly.css'
+import './eda/eda.css'
 import {
   buildAnalysisCsv,
   buildVisualization,
@@ -10,6 +12,7 @@ import {
 import { DatasetBindingForm, GuidedToolForm } from './GuidedToolForm'
 import { DurableApi, type RunStatus } from './durableApi'
 import { DurableWorkbenchController, readInitialRunIdFromLocation } from './durableWorkbench'
+import { DatasetEdaExplorer } from './eda/DatasetEdaExplorer'
 import { nextPlatformStateAfterFailure } from './platformState'
 import { RunProvenanceReceipt } from './RunProvenanceReceipt'
 import { ScientificVisualization } from './ScientificVisualization'
@@ -376,9 +379,6 @@ function App() {
     ? selectedRun.error.message
     : null
   const receiptMessage = durable.executionFailure?.message ?? persistedError
-  const previewColumns = durable.datasetPreview?.rows[0]
-    ? Object.keys(durable.datasetPreview.rows[0])
-    : durable.datasetDetail?.columns.map((column) => column.column_id) ?? []
 
   return (
     <main className="shell compact">
@@ -512,20 +512,21 @@ function App() {
                 </details>
               </>
             ) : !durable.selectedDatasetVersionId ? <p className="empty-inline">Direct guided inputs are active. Select an imported dataset above to bind columns directly to analysis variables.</p> : null}
-            {durable.datasetPreview ? (
-              <div className="table-scroll dataset-preview">
-                <table>
-                  <caption>Dataset preview: {durable.datasetPreview.rows.length} of {durable.datasetPreview.total} rows</caption>
-                  <thead><tr>{previewColumns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead>
-                  <tbody>
-                    {durable.datasetPreview.rows.map((row, index) => (
-                      <tr key={`${durable.datasetPreview?.dataset_version_id}-${index}`}>
-                        {previewColumns.map((column) => <td key={column}>{displayValue(row[column])}</td>)}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+            {durable.datasetDetail ? (
+              <DatasetEdaExplorer
+                key={durable.datasetDetail.dataset_version_id}
+                dataset={durable.datasetDetail}
+                preview={durable.datasetPreview}
+                profile={durable.datasetProfile}
+                previewStatus={durable.datasetPreviewStatus}
+                profileStatus={durable.datasetProfileStatus}
+                profileError={durable.datasetProfileError}
+                previewQuery={durable.datasetPreviewQuery}
+                transformStatus={durable.datasetTransformStatus}
+                transformError={durable.datasetTransformError}
+                onLoadPreview={(options) => durableController.loadDatasetPreview(options)}
+                onTransform={(spec) => durableController.transformSelectedDataset(spec)}
+              />
             ) : null}
           </div>
         </div>

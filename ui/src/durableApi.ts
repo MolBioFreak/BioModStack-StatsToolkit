@@ -16,6 +16,11 @@ export type DatasetShape = { rows: number; columns: number }
 export type DatasetColumn = {
   column_id: string
   display_name: string
+  source_name?: string
+  physical_type?: string
+  semantic_type?: string
+  nullable?: boolean
+  missing_count?: number
   [key: string]: unknown
 }
 export type Dataset = {
@@ -27,6 +32,7 @@ export type Dataset = {
   columns: DatasetColumn[]
   created_at: string
   parent_version_id?: string | null
+  operation?: Record<string, unknown>
   source?: Record<string, unknown>
   [key: string]: unknown
 }
@@ -38,6 +44,71 @@ export type DatasetPreview = {
   total: number
   rows: JsonObject[]
 }
+export type DatasetPreviewOptions = {
+  offset?: number
+  limit?: number
+  sortColumnId?: string | null
+  descending?: boolean
+  signal?: AbortSignal
+}
+export type DatasetProfileNumericSummary = {
+  min?: number | null
+  max?: number | null
+  mean?: number | null
+  median?: number | null
+  stddev?: number | null
+}
+export type DatasetProfileTopValue = {
+  value: string
+  count: number
+}
+export type DatasetProfileColumn = {
+  column_id: string
+  name: string
+  physical_type: string
+  missing_count: number
+  distinct_count: number
+  summary?: DatasetProfileNumericSummary
+  top_values?: DatasetProfileTopValue[]
+}
+export type DatasetProfile = {
+  dataset_version_id: string
+  row_count: number
+  columns: DatasetProfileColumn[]
+}
+export type DatasetFilterComparisonOperator = 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'
+export type DatasetFilterNullOperator = 'is_null' | 'not_null'
+export type DatasetTransformFilterSpec =
+  | {
+      type: 'filter'
+      column_id: string
+      operator: DatasetFilterComparisonOperator
+      value: string | number | boolean
+    }
+  | {
+      type: 'filter'
+      column_id: string
+      operator: 'in'
+      value: Array<string | number | boolean>
+    }
+  | {
+      type: 'filter'
+      column_id: string
+      operator: DatasetFilterNullOperator
+    }
+export type DatasetTransformSelectSpec = {
+  type: 'select'
+  column_ids: string[]
+}
+export type DatasetTransformSortSpec = {
+  type: 'sort'
+  column_ids: string[]
+  descending?: boolean
+}
+export type DatasetTransformSpec =
+  | DatasetTransformFilterSpec
+  | DatasetTransformSelectSpec
+  | DatasetTransformSortSpec
 
 export type RunStatus =
   | 'accepted'
@@ -392,6 +463,123 @@ function parseDatasetPreview(value: unknown): DatasetPreview {
     total: finiteNumber(value, 'total', 'dataset preview'),
     rows: value.rows as JsonObject[],
   }
+}
+
+function optionalNullableFiniteNumber(
+  record: Record<string, unknown>,
+  key: string,
+  context: string,
+): number | null | undefined {
+  if (!Object.prototype.hasOwnProperty.call(record, key)) return undefined
+  const value = record[key]
+  if (value === null || value === undefined) return null
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`Malformed ${context} response`)
+  }
+  return value
+}
+
+export function parseDatasetProfile(value: unknown): DatasetProfile {
+  if (!isRecord(value) || !Array.isArray(value.columns)) {
+    throw new Error('Malformed dataset profile response')
+  }
+  const rowCount = finiteNumber(value, 'row_count', 'dataset profile')
+  if (rowCount < 0) throw new Error('Malformed dataset profile response')
+  const columns: DatasetProfileColumn[] = value.columns.map((entry) => {
+    if (!isRecord(entry)) throw new Error('Malformed dataset profile response')
+    const missingCount = finiteNumber(entry, 'missing_count', 'dataset profile')
+    const distinctCount = finiteNumber(entry, 'distinct_count', 'dataset profile')
+    if (missingCount < 0 || distinctCount < 0) {
+      throw new Error('Malformed dataset profile response')
+    }
+    const column: DatasetProfileColumn = {
+      column_id: requiredString(entry, 'column_id', 'dataset profile'),
+      name: requiredString(entry, 'name', 'dataset profile'),
+      physical_type: requiredString(entry, 'physical_type', 'dataset profile'),
+      missing_count: missingCount,
+      distinct_count: distinctCount,
+    }
+    if (entry.summary !== undefined) {
+      if (!isRecord(entry.summary)) throw new Error('Malformed dataset profile response')
+      const summary: DatasetProfileNumericSummary = {}
+      const min = optionalNullableFiniteNumber(entry.summary, 'min', 'dataset profile')
+      const max = optionalNullableFiniteNumber(entry.summary, 'max', 'dataset profile')
+      const mean = optionalNullableFiniteNumber(entry.summary, 'mean', 'dataset profile')
+      const median = optionalNullableFiniteNumber(entry.summary, 'median', 'dataset profile')
+      const stddev = optionalNullableFiniteNumber(entry.summary, 'stddev', 'dataset profile')
+      if (min !== undefined) summary.min = min
+      if (max !== undefined) summary.max = max
+      if (mean !== undefined) summary.mean = mean
+      if (median !== undefined) summary.median = median
+      if (stddev !== undefined) summary.stddev = stddev
+      column.summary = summary
+    }
+    if (entry.top_values !== undefined) {
+      if (!Array.isArray(entry.top_values)) throw new Error('Malformed dataset profile response')
+      column.top_values = entry.top_values.map((item) => {
+        if (!isRecord(item) || typeof item.value !== 'string') {
+          throw new Error('Malformed dataset profile response')
+        }
+        const count = finiteNumber(item, 'count', 'dataset profile')
+        if (count < 0) throw new Error('Malformed dataset profile response')
+        return { value: item.value, count }
+      })
+    }
+    return column
+  })
+  return {
+    dataset_version_id: requiredString(value, 'dataset_version_id', 'dataset profile'),
+    row_count: rowCount,
+    columns,
+  }
+}
+
+function serializeTransformSpec(spec: DatasetTransformSpec): JsonObject {
+  if (spec.type === 'filter') {
+    const columnId = boundedId(spec.column_id, 'column')
+    switch (spec.operator) {
+      case 'is_null':
+      case 'not_null':
+        return { type: 'filter', column_id: columnId, operator: spec.operator }
+      case 'in': {
+        if (!Array.isArray(spec.value) || spec.value.length === 0 || spec.value.length > 10000) {
+          throw new Error('in filter requires between 1 and 10000 values')
+        }
+        return { type: 'filter', column_id: columnId, operator: 'in', value: [...spec.value] }
+      }
+      case 'eq':
+      case 'ne':
+      case 'gt':
+      case 'gte':
+      case 'lt':
+      case 'lte': {
+        if (spec.value === undefined || spec.value === null) {
+          throw new Error('filter comparison requires a value')
+        }
+        if (typeof spec.value === 'number' && !Number.isFinite(spec.value)) {
+          throw new Error('filter comparison numeric value must be finite')
+        }
+        return { type: 'filter', column_id: columnId, operator: spec.operator, value: spec.value }
+      }
+      default:
+        throw new Error('unsupported filter operator')
+    }
+  }
+  if (spec.type === 'select') {
+    if (!Array.isArray(spec.column_ids) || spec.column_ids.length === 0) {
+      throw new Error('select transform requires at least one column')
+    }
+    const columnIds = spec.column_ids.map((id) => boundedId(id, 'column'))
+    return { type: 'select', column_ids: columnIds }
+  }
+  if (spec.type === 'sort') {
+    if (!Array.isArray(spec.column_ids) || spec.column_ids.length === 0) {
+      throw new Error('sort transform requires at least one column')
+    }
+    const columnIds = spec.column_ids.map((id) => boundedId(id, 'column'))
+    return { type: 'sort', column_ids: columnIds, descending: Boolean(spec.descending) }
+  }
+  throw new Error('unsupported dataset transform type')
 }
 
 function parseRunSummary(value: unknown): RunSummary {
@@ -807,11 +995,27 @@ export class DurableApi {
     return this.get(`api/v1/datasets/${encodeURIComponent(id)}`, parseDataset, signal)
   }
 
-  getDatasetPreview(datasetVersionId: string, options: { offset?: number; limit?: number; signal?: AbortSignal } = {}): Promise<DatasetPreview> {
+  getDatasetPreview(datasetVersionId: string, options: DatasetPreviewOptions = {}): Promise<DatasetPreview> {
     const id = boundedId(datasetVersionId, 'dataset version')
-    const offset = boundedInteger(options.offset, 0, 0, 100000, 'offset')
-    const limit = boundedInteger(options.limit, 10, 1, 100, 'limit')
-    return this.get(`api/v1/datasets/${encodeURIComponent(id)}/preview?offset=${offset}&limit=${limit}`, parseDatasetPreview, options.signal)
+    const offset = boundedInteger(options.offset, 0, 0, 5000000, 'offset')
+    const limit = boundedInteger(options.limit, 10, 1, 500, 'limit')
+    const params = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+    if (options.sortColumnId) {
+      params.set('sort_column_id', boundedId(options.sortColumnId, 'column'))
+      params.set('descending', options.descending ? 'true' : 'false')
+    }
+    return this.get(`api/v1/datasets/${encodeURIComponent(id)}/preview?${params.toString()}`, parseDatasetPreview, options.signal)
+  }
+
+  getDatasetProfile(datasetVersionId: string, signal?: AbortSignal): Promise<DatasetProfile> {
+    const id = boundedId(datasetVersionId, 'dataset version')
+    return this.get(`api/v1/datasets/${encodeURIComponent(id)}/profile`, parseDatasetProfile, signal)
+  }
+
+  transformDataset(datasetVersionId: string, spec: DatasetTransformSpec, signal?: AbortSignal): Promise<Dataset> {
+    const id = boundedId(datasetVersionId, 'dataset version')
+    const body = serializeTransformSpec(spec)
+    return this.postJson(`api/v1/datasets/${encodeURIComponent(id)}/transform`, body, parseDataset, signal)
   }
 
   createRun(input: CreateRunRequest, signal?: AbortSignal): Promise<RunDetail> {

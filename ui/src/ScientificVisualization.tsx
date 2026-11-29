@@ -1,4 +1,15 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { VisualizationMetric, VisualizationModel, VisualizationPanel } from './analysisWorkbench.js'
+import { FigureInspector } from './plotly/FigureInspector.js'
+import { PlotlyChart, type PlotlyChartHandle } from './plotly/PlotlyChart.js'
+import {
+  defaultInspectorState,
+  parseMetricPValue,
+  parseSubtitleAlpha,
+  type FigureInspectorState,
+  type FigureModelContext,
+} from './plotly/figureInspector.js'
+import { isGraphicalPanelKind, panelToPlotly } from './plotly/panelToPlotly.js'
 
 type Point = { x: number; y: number; flagged?: boolean; run?: number; index?: number }
 type ReferenceLine = { axis?: string; value: number; label: string }
@@ -976,14 +987,111 @@ function MetricCard({ metric }: { metric: VisualizationMetric }) {
   return <article className={`metric-card ${metric.tone ?? 'neutral'}`}><span>{metric.label}</span><strong>{metric.value}</strong>{metric.detail ? <small>{metric.detail}</small> : null}</article>
 }
 
+function VisualizationPanelCard({
+  panel,
+  modelContext,
+}: {
+  panel: VisualizationPanel
+  modelContext: FigureModelContext
+}) {
+  const graphical = isGraphicalPanelKind(panel.kind)
+  const baseline = useMemo(() => defaultInspectorState(panel, modelContext), [panel, modelContext])
+  const [renderMode, setRenderMode] = useState<'interactive' | 'static'>('interactive')
+  const [inspectorOpen, setInspectorOpen] = useState(false)
+  const [inspectorState, setInspectorState] = useState<FigureInspectorState>(baseline)
+  const chartRef = useRef<PlotlyChartHandle | null>(null)
+
+  useEffect(() => {
+    setInspectorState(baseline)
+  }, [baseline])
+
+  const plotlySpec = useMemo(
+    () => (graphical ? panelToPlotly(panel, inspectorState, modelContext) : null),
+    [graphical, panel, inspectorState, modelContext],
+  )
+
+  const staticContent = useMemo(() => renderPanel(panel), [panel])
+
+  return (
+    <article className={`visual-card visual-${panel.kind}`}>
+      <div className='visual-card-heading'>
+        <div>
+          <h5>{panel.title}</h5>
+          <p className='chart-purpose'><strong>Purpose:</strong> {panel.purpose}</p>
+        </div>
+        <div className='visual-card-actions'>
+          {graphical ? (
+            <div className='render-mode-toggle' role='group' aria-label='Chart rendering mode'>
+              <button
+                type='button'
+                className={renderMode === 'interactive' ? 'render-mode-btn active' : 'render-mode-btn'}
+                aria-pressed={renderMode === 'interactive'}
+                onClick={() => setRenderMode('interactive')}
+              >
+                Interactive (Plotly)
+              </button>
+              <button
+                type='button'
+                className={renderMode === 'static' ? 'render-mode-btn active' : 'render-mode-btn'}
+                aria-pressed={renderMode === 'static'}
+                onClick={() => setRenderMode('static')}
+              >
+                Static SVG
+              </button>
+            </div>
+          ) : null}
+          <span>{panel.kind.replaceAll('-', ' ')}</span>
+        </div>
+      </div>
+      {graphical && renderMode === 'interactive' && plotlySpec ? (
+        <div className='plotly-panel-shell'>
+          <FigureInspector
+            panelKind={panel.kind}
+            state={inspectorState}
+            baseline={baseline}
+            onChange={setInspectorState}
+            onReset={() => setInspectorState(baseline)}
+            chartRef={chartRef}
+            open={inspectorOpen}
+            onToggleOpen={() => setInspectorOpen((prev) => !prev)}
+            usesWebGL={plotlySpec.usesWebGL}
+            warnings={plotlySpec.warnings}
+          />
+          <PlotlyChart
+            ref={chartRef}
+            data={plotlySpec.data}
+            layout={plotlySpec.layout}
+            config={plotlySpec.config}
+            height={plotlySpec.height}
+            ariaLabel={inspectorState.title || panel.title}
+            fallback={staticContent}
+          />
+        </div>
+      ) : (
+        staticContent
+      )}
+    </article>
+  )
+}
+
 export function ScientificVisualization({ model }: { model: VisualizationModel }) {
-  return <section className="visualization" aria-labelledby="visualization-heading">
-    <div className="visualization-heading">
-      <div><p className="eyebrow">Scientific result</p><h4 id="visualization-heading">{model.title}</h4><p>{model.subtitle}</p></div>
-      <span className="family-chip">{model.family}</span>
+  const modelContext = useMemo<FigureModelContext>(
+    () => ({
+      pValue: parseMetricPValue(model.metrics),
+      alpha: parseSubtitleAlpha(model.subtitle),
+      modelTitle: model.title,
+      modelSubtitle: model.subtitle,
+    }),
+    [model.metrics, model.subtitle, model.title],
+  )
+
+  return <section className='visualization' aria-labelledby='visualization-heading'>
+    <div className='visualization-heading'>
+      <div><p className='eyebrow'>Scientific result</p><h4 id='visualization-heading'>{model.title}</h4><p>{model.subtitle}</p></div>
+      <span className='family-chip'>{model.family}</span>
     </div>
-    <div className="metric-grid">{model.metrics.map((item) => <MetricCard metric={item} key={item.label} />)}</div>
-    <div className="visual-grid">{model.panels.map((panel, index) => <article className={`visual-card visual-${panel.kind}`} key={`${panel.kind}-${index}`}><div className="visual-card-heading"><div><h5>{panel.title}</h5><p className="chart-purpose"><strong>Purpose:</strong> {panel.purpose}</p></div><span>{panel.kind.replaceAll('-', ' ')}</span></div>{renderPanel(panel)}</article>)}</div>
-    {model.notes.length > 0 ? <div className="result-notes"><strong>Method notes</strong><ul>{model.notes.map((note) => <li key={note}>{note.replaceAll('_', ' ')}</li>)}</ul></div> : null}
+    <div className='metric-grid'>{model.metrics.map((item) => <MetricCard metric={item} key={item.label} />)}</div>
+    <div className='visual-grid'>{model.panels.map((panel, index) => <VisualizationPanelCard panel={panel} modelContext={modelContext} key={`${panel.kind}-${index}`} />)}</div>
+    {model.notes.length > 0 ? <div className='result-notes'><strong>Method notes</strong><ul>{model.notes.map((note) => <li key={note}>{note.replaceAll('_', ' ')}</li>)}</ul></div> : null}
   </section>
 }

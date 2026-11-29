@@ -24,6 +24,8 @@ EXPECTED_ENVIRONMENT = {
     "BMS_STATS_DUCKDB_PATH": f"{ACTIVE_ROOT}/stats-analytics.duckdb",
     "BMS_STATS_ARTIFACT_ROOT": f"{ACTIVE_ROOT}/artifacts",
     "BMS_STATS_BACKUP_ROOT": BACKUP_ROOT,
+    "BMS_STATS_ALLOWED_PARQUET_ROOTS": "",
+    "TMPDIR": f"{ACTIVE_ROOT}/.tmp",
     "BMS_STATS_SOURCE_REVISION": "0123456789abcdef0123456789abcdef01234567",
     "BMS_STATS_IMAGE_DIGEST": "sha256:" + "89abcdef" * 8,
 }
@@ -31,7 +33,11 @@ SOURCE_REVISION = EXPECTED_ENVIRONMENT["BMS_STATS_SOURCE_REVISION"]
 IMAGE_DIGEST = EXPECTED_ENVIRONMENT["BMS_STATS_IMAGE_DIGEST"]
 
 
-def _render_compose(*, api_port: str | None = None) -> dict[str, object]:
+def _render_compose(
+    *,
+    api_port: str | None = None,
+    allowed_parquet_roots: str | None = None,
+) -> dict[str, object]:
     environment = os.environ.copy()
     environment["BMS_STATS_SOURCE_REVISION"] = SOURCE_REVISION
     environment["BMS_STATS_IMAGE_DIGEST"] = IMAGE_DIGEST
@@ -39,6 +45,10 @@ def _render_compose(*, api_port: str | None = None) -> dict[str, object]:
         environment.pop("BMS_STATS_API_PORT", None)
     else:
         environment["BMS_STATS_API_PORT"] = api_port
+    if allowed_parquet_roots is None:
+        environment.pop("BMS_STATS_ALLOWED_PARQUET_ROOTS", None)
+    else:
+        environment["BMS_STATS_ALLOWED_PARQUET_ROOTS"] = allowed_parquet_roots
     completed = subprocess.run(
         [
             "docker",
@@ -324,7 +334,8 @@ def test_initializer_sets_restrictive_mode_and_requested_owner_in_temp_roots(
         require_mounts=False,
     )
 
-    for root in (active, backup):
+    for root in (active, backup, active / ".tmp"):
+        assert root.is_dir()
         metadata = root.stat()
         assert stat.S_IMODE(metadata.st_mode) == 0o700
         assert metadata.st_uid == os.getuid()
@@ -409,3 +420,69 @@ def test_operator_runbook_covers_durable_first_boot_and_isolated_recovery() -> N
     assert "not-a-commit" in runbook
     assert "latest" in runbook
     assert "up -d --build" not in runbook
+
+
+def test_compose_forwards_parquet_roots_and_api_spool_tmpdir() -> None:
+    default_env = _render_compose()["services"]["bms-stats-toolkit-api"]["environment"]
+    assert default_env["TMPDIR"] == f"{ACTIVE_ROOT}/.tmp"
+    assert default_env["BMS_STATS_ALLOWED_PARQUET_ROOTS"] == ""
+
+    configured_env = _render_compose(
+        allowed_parquet_roots="/srv/parquet/a:/srv/parquet/b"
+    )["services"]["bms-stats-toolkit-api"]["environment"]
+    assert configured_env["TMPDIR"] == f"{ACTIVE_ROOT}/.tmp"
+    assert (
+        configured_env["BMS_STATS_ALLOWED_PARQUET_ROOTS"]
+        == "/srv/parquet/a:/srv/parquet/b"
+    )
+
+
+def test_initializer_rejects_symlink_and_file_tmp_spool_subdir(tmp_path: Path) -> None:
+    module = _load_init_module()
+    target = tmp_path / "external-tmp"
+    target.mkdir(mode=0o755)
+    active = tmp_path / "active"
+    backup = tmp_path / "backup"
+    active.mkdir(mode=0o755)
+    backup.mkdir(mode=0o755)
+    (active / ".tmp").symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="symlink"):
+        module.initialize_roots(
+            (active, backup),
+            uid=os.getuid(),
+            gid=os.getgid(),
+            require_mounts=False,
+        )
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
+    (active / ".tmp").unlink()
+    (active / ".tmp").write_text("not a dir\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="directory"):
+        module.initialize_roots(
+            (active, backup),
+            uid=os.getuid(),
+            gid=os.getgid(),
+            require_mounts=False,
+        )
+
+
+def test_nginx_exact_import_and_runs_limits_preserve_default_one_mebibyte_cap() -> None:
+    nginx = (ROOT / "docker/stats-toolkit-web.nginx.conf").read_text(encoding="utf-8")
+    assert "client_max_body_size 1m;" in nginx
+
+    def block(location_header: str) -> str:
+        assert nginx.count(location_header) == 1, location_header
+        after = nginx.split(location_header, maxsplit=1)[1]
+        return after.split("\n    }", maxsplit=1)[0]
+
+    for prefix in ("", "/stats", "/stats/embed"):
+        import_block = block(f"location = {prefix}/api/v1/datasets/import {{")
+        assert "client_max_body_size 512m;" in import_block
+        assert "proxy_request_buffering off;" in import_block
+        assert "proxy_read_timeout 300s;" in import_block
+        assert "proxy_pass http://127.0.0.1:18181;" in import_block
+
+        runs_block = block(f"location = {prefix}/api/v1/runs {{")
+        assert "client_max_body_size 16m;" in runs_block
+        assert "proxy_pass http://127.0.0.1:18181;" in runs_block
