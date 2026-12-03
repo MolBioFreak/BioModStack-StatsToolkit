@@ -11,7 +11,7 @@ import {
 } from './analysisWorkbench'
 import { DatasetBindingForm, GuidedToolForm } from './GuidedToolForm'
 import { DurableApi, type RunStatus } from './durableApi'
-import { DurableWorkbenchController, readInitialRunIdFromLocation } from './durableWorkbench'
+import { DurableWorkbenchController, readInitialRunIdFromLocation, readInitialViewModeFromLocation, type InitialViewMode } from './durableWorkbench'
 import { DatasetEdaExplorer } from './eda/DatasetEdaExplorer'
 import { nextPlatformStateAfterFailure } from './platformState'
 import { RunProvenanceReceipt } from './RunProvenanceReceipt'
@@ -152,14 +152,19 @@ function App() {
 
   useEffect(() => installBmsThemeBridge(), [])
 
+  const initialRunId = useMemo(() => readInitialRunIdFromLocation(), [])
+  const [viewMode, setViewMode] = useState<InitialViewMode>(() => readInitialViewModeFromLocation())
+  const linkedRunSectionRef = useRef<HTMLElement | null>(null)
+  const didAutoFocusLinkedRunRef = useRef(false)
+
   useEffect(() => {
     const unsubscribe = durableController.subscribe(setDurable)
-    void durableController.initialize(readInitialRunIdFromLocation())
+    void durableController.initialize(initialRunId)
     return () => {
       unsubscribe()
       durableController.dispose()
     }
-  }, [durableController])
+  }, [durableController, initialRunId])
 
   const savedToolId = state?.catalog.tools.find(tool => tool.id === durable.selectedRun?.tool_id)?.id
   useEffect(() => {
@@ -380,6 +385,124 @@ function App() {
     : null
   const receiptMessage = durable.executionFailure?.message ?? persistedError
 
+  useEffect(() => {
+    if (viewMode !== 'workbench' || !initialRunId || didAutoFocusLinkedRunRef.current) return
+    if (selectedRun?.run_id !== initialRunId) return
+    didAutoFocusLinkedRunRef.current = true
+    const target = linkedRunSectionRef.current
+    if (target && typeof target.scrollIntoView === 'function') {
+      requestAnimationFrame(() => {
+        target.scrollIntoView({ block: 'start' })
+      })
+    }
+  }, [initialRunId, selectedRun?.run_id, viewMode])
+
+  const runReceiptSection = selectedRun ? (
+    <section ref={linkedRunSectionRef} className={`run-receipt ${receiptFailure ? 'failure' : ''}`} aria-labelledby="receipt-heading" aria-live="polite">
+      <div className="receipt-heading">
+        <div><p className="eyebrow">Durable execution</p><h4 id="receipt-heading">Saved run receipt</h4></div>
+        <span className={`status-pill ${receiptFailure ? 'failed' : selectedRun.status === 'completed' ? 'ok' : 'waiting'}`}>{selectedRun.status}</span>
+      </div>
+      {receiptFailure && receiptMessage ? <p className="alert" role="alert">{receiptMessage}</p> : null}
+      <dl className="receipt-grid">
+        <div><dt>Run ID</dt><dd><code>{selectedRun.run_id}</code></dd></div>
+        <div><dt>Timestamp</dt><dd>{formatTimestamp(receiptTimestamp)}</dd></div>
+        <div><dt>Tool</dt><dd><code>{selectedRun.tool_id ?? 'unavailable'}</code></dd></div>
+        <div><dt>Tool version</dt><dd>{selectedRun.tool_version ?? selectedRun.tool?.version ?? 'unavailable'}</dd></div>
+        <div><dt>Dataset version</dt><dd><code>{selectedRun.dataset_version_id ?? 'direct inputs'}</code></dd></div>
+        {selectedRun.rerun_of_run_id ? <div><dt>Rerun of</dt><dd><code>{selectedRun.rerun_of_run_id}</code></dd></div> : null}
+      </dl>
+
+      <RunProvenanceReceipt run={selectedRun} />
+
+      <div className="parameter-provenance">
+        <h5>Parameter provenance</h5>
+        {Object.entries(selectedRun.parameters ?? {}).length > 0 ? (
+          <ul>{Object.entries(selectedRun.parameters ?? {}).map(([name, receipt]) => <li key={name}><code>{name}</code><span>{displayValue(receipt.value)}</span><strong className={`origin-label origin-${receipt.source}`}>{receipt.source.replace('_', ' ')}</strong></li>)}</ul>
+        ) : <p className="empty-inline">No parameter receipts were returned for this run.</p>}
+      </div>
+
+      <div className="saved-artifacts">
+        <div><h5>Saved artifacts</h5><p>Primary server-saved outputs with durable metadata.</p></div>
+        {durable.runArtifacts.length > 0 ? (
+          <ul>{durable.runArtifacts.map((artifact) => <li key={artifact.artifact_id}><a href={durableController.artifactUrl(artifact.artifact_id)}><strong>Open saved {artifact.kind} artifact</strong><span>{artifact.media_type} · {artifact.size_bytes} bytes</span><code>{artifact.sha256}</code></a></li>)}</ul>
+        ) : <p className="empty-inline">No saved artifact metadata was returned for this run.</p>}
+      </div>
+      <div className="receipt-actions">
+        <button type="button" onClick={() => void rerunSelected()} disabled={durable.rerunStatus === 'loading'}>{durable.rerunStatus === 'loading' ? 'Starting durable rerun…' : 'Rerun saved request'}</button>
+      </div>
+    </section>
+  ) : null
+
+  if (viewMode === 'run') {
+    const runToolMeta = selectedRun?.tool_id ? TOOL_PRESENTATION[selectedRun.tool_id] : null
+    const runStatusPillClass = !selectedRun
+      ? 'waiting'
+      : receiptFailure
+        ? 'failed'
+        : selectedRun.status === 'completed'
+          ? 'ok'
+          : 'waiting'
+    return (
+      <main className="shell compact run-preview-shell" data-stats-view="run">
+        <header className="run-preview-header">
+          <div className="run-preview-heading">
+            <p className="eyebrow">
+              Saved Stats Toolkit run{durable.activeWorkspace ? ` · ${durable.activeWorkspace.name}` : ''}
+            </p>
+            <div className="run-preview-title-row">
+              <h1>{runToolMeta?.label ?? selectedRun?.tool_id ?? 'Saved run'}</h1>
+              <span className={`status-pill ${runStatusPillClass}`}>
+                {selectedRun?.status ?? (durable.runError ? 'unavailable' : 'loading')}
+              </span>
+            </div>
+            <div className="run-preview-meta">
+              <code>{selectedRun?.run_id ?? initialRunId ?? ''}</code>
+              {receiptTimestamp ? <span>{formatTimestamp(receiptTimestamp)}</span> : null}
+            </div>
+          </div>
+          <div className="runtime-summary">
+            <button className="secondary-button" type="button" onClick={() => setViewMode('workbench')}>Open full workbench</button>
+          </div>
+        </header>
+
+        {durable.runError && !durable.executionFailure ? <p className="alert" role="alert">Saved run unavailable: {durable.runError}</p> : null}
+        {platformError ? <p className="alert">Platform unavailable: {platformError}</p> : null}
+
+        {!selectedRun && !durable.runError && !durable.executionFailure ? (
+          <div className="result-empty" role="status">
+            <div><h4>Loading saved run…</h4><p>Fetching server-saved results and visualization from BioModStack Stats Toolkit.</p></div>
+          </div>
+        ) : null}
+
+        {visualization && visualizableRun ? (
+          <>
+            <ScientificVisualization model={visualization} />
+            <div className="secondary-export">
+              <div><strong>Local visualization export</strong><span>Secondary convenience export generated from the selected saved run; use Saved artifacts below as the durable source.</span></div>
+              <button className="secondary-button" type="button" onClick={() => downloadCsv(
+                `${visualizableRun.tool_id}-visualization.csv`,
+                buildAnalysisCsv(visualizableRun.tool_id, visualizationRequest, visualizableRun.result),
+              )}>Local visualization CSV (secondary)</button>
+            </div>
+            <details className="schema-panel run-preview-receipt-details" open={receiptFailure}>
+              <summary>Saved run receipt, provenance &amp; artifacts ({durable.runArtifacts.length})</summary>
+              <div className="run-preview-receipt-body">
+                {runReceiptSection}
+                <details className="schema-panel"><summary>Raw saved run response</summary><pre>{formatJson(selectedRun)}</pre></details>
+              </div>
+            </details>
+          </>
+        ) : selectedRun ? (
+          <>
+            {runReceiptSection}
+            <details className="schema-panel"><summary>Raw saved run response</summary><pre>{formatJson(selectedRun)}</pre></details>
+          </>
+        ) : null}
+      </main>
+    )
+  }
+
   return (
     <main className="shell compact">
       <header className="hero">
@@ -576,42 +699,7 @@ function App() {
                 </section>
               ) : null}
 
-              {selectedRun ? (
-                <section className={`run-receipt ${receiptFailure ? 'failure' : ''}`} aria-labelledby="receipt-heading" aria-live="polite">
-                  <div className="receipt-heading">
-                    <div><p className="eyebrow">Durable execution</p><h4 id="receipt-heading">Saved run receipt</h4></div>
-                    <span className={`status-pill ${receiptFailure ? 'failed' : selectedRun.status === 'completed' ? 'ok' : 'waiting'}`}>{selectedRun.status}</span>
-                  </div>
-                  {receiptFailure && receiptMessage ? <p className="alert" role="alert">{receiptMessage}</p> : null}
-                  <dl className="receipt-grid">
-                    <div><dt>Run ID</dt><dd><code>{selectedRun.run_id}</code></dd></div>
-                    <div><dt>Timestamp</dt><dd>{formatTimestamp(receiptTimestamp)}</dd></div>
-                    <div><dt>Tool</dt><dd><code>{selectedRun.tool_id ?? 'unavailable'}</code></dd></div>
-                    <div><dt>Tool version</dt><dd>{selectedRun.tool_version ?? selectedRun.tool?.version ?? 'unavailable'}</dd></div>
-                    <div><dt>Dataset version</dt><dd><code>{selectedRun.dataset_version_id ?? 'direct inputs'}</code></dd></div>
-                    {selectedRun.rerun_of_run_id ? <div><dt>Rerun of</dt><dd><code>{selectedRun.rerun_of_run_id}</code></dd></div> : null}
-                  </dl>
-
-                  <RunProvenanceReceipt run={selectedRun} />
-
-                  <div className="parameter-provenance">
-                    <h5>Parameter provenance</h5>
-                    {Object.entries(selectedRun.parameters ?? {}).length > 0 ? (
-                      <ul>{Object.entries(selectedRun.parameters ?? {}).map(([name, receipt]) => <li key={name}><code>{name}</code><span>{displayValue(receipt.value)}</span><strong className={`origin-label origin-${receipt.source}`}>{receipt.source.replace('_', ' ')}</strong></li>)}</ul>
-                    ) : <p className="empty-inline">No parameter receipts were returned for this run.</p>}
-                  </div>
-
-                  <div className="saved-artifacts">
-                    <div><h5>Saved artifacts</h5><p>Primary server-saved outputs with durable metadata.</p></div>
-                    {durable.runArtifacts.length > 0 ? (
-                      <ul>{durable.runArtifacts.map((artifact) => <li key={artifact.artifact_id}><a href={durableController.artifactUrl(artifact.artifact_id)}><strong>Open saved {artifact.kind} artifact</strong><span>{artifact.media_type} · {artifact.size_bytes} bytes</span><code>{artifact.sha256}</code></a></li>)}</ul>
-                    ) : <p className="empty-inline">No saved artifact metadata was returned for this run.</p>}
-                  </div>
-                  <div className="receipt-actions">
-                    <button type="button" onClick={() => void rerunSelected()} disabled={durable.rerunStatus === 'loading'}>{durable.rerunStatus === 'loading' ? 'Starting durable rerun…' : 'Rerun saved request'}</button>
-                  </div>
-                </section>
-              ) : null}
+              {runReceiptSection}
 
               {visualization && visualizableRun ? (
                 <>

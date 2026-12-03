@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import test from 'node:test'
 
 import { ApiError, parseRunResponse } from '../node_modules/.tmp/status-tests/durableApi.js'
-import { DurableWorkbenchController } from '../node_modules/.tmp/status-tests/durableWorkbench.js'
+import {DurableWorkbenchController, readInitialRunIdFromLocation, readInitialViewModeFromLocation} from '../node_modules/.tmp/status-tests/durableWorkbench.js'
 
 const defaultWorkspace = {
   workspace_id: 'ws_default',
@@ -595,5 +595,29 @@ test('controller refresh and remount never access browser persistence', async ()
     else delete globalThis.localStorage
     if (indexedDbDescriptor) Object.defineProperty(globalThis, 'indexedDB', indexedDbDescriptor)
     else delete globalThis.indexedDB
+  }
+})
+
+test('readInitialViewModeFromLocation enables focused run preview only when both run_id and view=run are set', () => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const setSearch = (search) => {
+    Object.defineProperty(globalThis, 'location', { value: { search }, configurable: true })
+  }
+  try {
+    setSearch('?run_id=run_abc123&view=run')
+    assert.equal(readInitialRunIdFromLocation(), 'run_abc123')
+    assert.equal(readInitialViewModeFromLocation(), 'run')
+
+    setSearch('?run_id=run_abc123')
+    assert.equal(readInitialViewModeFromLocation(), 'workbench')
+
+    setSearch('?view=run')
+    assert.equal(readInitialViewModeFromLocation(), 'workbench')
+
+    setSearch('')
+    assert.equal(readInitialViewModeFromLocation(), 'workbench')
+  } finally {
+    if (prior) Object.defineProperty(globalThis, 'location', prior)
+    else delete globalThis.location
   }
 })

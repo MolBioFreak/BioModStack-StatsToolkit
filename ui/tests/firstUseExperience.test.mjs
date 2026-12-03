@@ -70,3 +70,10 @@ test('dataset upload supports Parquet/tabular formats and explicit column bindin
   assert.match(mainSource, /canVisualizeRun/)
   assert.match(mainSource, /Direct guided inputs/)
 })
+
+test('focused run preview mode renders saved run directly without workspace home chrome', () => {
+  assert.match(mainSource, /readInitialViewModeFromLocation/)
+  assert.match(mainSource, /data-stats-view="run"/)
+  assert.match(mainSource, /Open full workbench/)
+  assert.match(cssSource, /\.run-preview-shell/)
+})

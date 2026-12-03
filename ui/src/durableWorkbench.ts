@@ -799,9 +799,20 @@ export class DurableWorkbenchController {
   }
 }
 
+export type InitialViewMode = 'workbench' | 'run'
+
 export function readInitialRunIdFromLocation(): string | null {
   const search = typeof globalThis !== 'undefined' && 'location' in globalThis
     ? (globalThis as { location?: { search?: string } }).location?.search ?? ''
     : ''
   return new URLSearchParams(search).get('run_id')
+}
+
+export function readInitialViewModeFromLocation(): InitialViewMode {
+  const search = typeof globalThis !== 'undefined' && 'location' in globalThis
+    ? (globalThis as { location?: { search?: string } }).location?.search ?? ''
+    : ''
+  const params = new URLSearchParams(search)
+  const runId = params.get('run_id')?.trim()
+  return params.get('view') === 'run' && Boolean(runId) ? 'run' : 'workbench'
 }
