@@ -1,7 +1,11 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "lib": ["DOM", "DOM.Iterable", "ES2022"],
+    "lib": [
+      "DOM",
+      "DOM.Iterable",
+      "ES2022"
+    ],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "outDir": "./node_modules/.tmp/status-tests",
@@ -13,10 +17,16 @@
     "src/platformState.ts",
     "src/toolExecution.ts",
     "src/analysisWorkbench.ts",
+    "src/toolCatalog.ts",
     "src/createRunRequest.type-test.ts",
     "src/durableApi.ts",
     "src/durableWorkbench.ts",
     "src/themeBridge.ts",
-    "src/RunProvenanceReceipt.tsx"
+    "src/RunProvenanceReceipt.tsx",
+    "src/ScientificVisualization.tsx",
+    "src/plotly/*.ts",
+    "src/plotly/*.tsx",
+    "src/eda/*.ts",
+    "src/eda/*.tsx"
   ]
 }

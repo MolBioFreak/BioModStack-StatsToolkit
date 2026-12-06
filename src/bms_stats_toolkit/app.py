@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from starlette.types import Message
 
 from bms_stats_toolkit.config import Settings, get_settings
@@ -22,7 +23,7 @@ from bms_stats_toolkit.persistence.metadata import SCHEMA_VERSION
 from bms_stats_toolkit.services.container import ServiceContainer
 from bms_stats_toolkit.services.runs import IdempotencyConflict
 
-MAX_EXECUTION_BODY_BYTES = 1024 * 1024
+MAX_EXECUTION_BODY_BYTES = 16 * 1024 * 1024
 MAX_MULTIPART_FIELDS = 2
 MAX_MULTIPART_FILES = 1
 MAX_MULTIPART_FIELD_BYTES = 4096
@@ -72,6 +73,7 @@ async def _bounded_upload_form(request: Request, maximum_bytes: int) -> Any:
         max_part_size=min(maximum_bytes, MAX_MULTIPART_FIELD_BYTES),
     )
     if set(form) - {"workspace_id", "name", "file"}:
+        await form.close()
         raise HTTPException(status_code=422, detail="unexpected multipart field")
     return form
 
@@ -114,15 +116,15 @@ def create_app(
     if services is not None and readiness_checks is None:
         checks = {
             "sqlite": lambda: (
-                bool(services.metadata.integrity_status()["ok"]),
+                bool(services.metadata.readiness_status()["ok"]),
                 "metadata schema and read-only integrity verified",
             ),
             "duckdb": lambda: (
-                bool(services.analytics.integrity_status()["ok"]),
+                bool(services.analytics.readiness_status()["ok"]),
                 "analytical schema and query verified",
             ),
             "artifacts": lambda: (
-                bool(services.artifacts.integrity_status()["ok"]),
+                bool(services.artifacts.readiness_status()["ok"]),
                 "immutable artifact write/read/remove probe verified",
             ),
             "reconciliation": lambda: (
@@ -233,7 +235,7 @@ def create_app(
     async def create_backup(request: Request) -> dict[str, Any]:
         await empty_admin_body(request)
         try:
-            return require_services().recovery.create_backup()
+            return await run_in_threadpool(require_services().recovery.create_backup)
         except TimeoutError as exc:
             raise HTTPException(
                 status_code=503, detail="write barrier timed out"
@@ -257,7 +259,7 @@ def create_app(
     async def reconcile(request: Request) -> dict[str, Any]:
         await empty_admin_body(request)
         try:
-            return require_services().reconciler.reconcile()
+            return await run_in_threadpool(require_services().reconciler.reconcile)
         except TimeoutError as exc:
             raise HTTPException(
                 status_code=503, detail="write barrier timed out"
@@ -367,7 +369,8 @@ def create_app(
             request, maximum=configured.max_execution_body_bytes
         )
         try:
-            payload = require_services().runs.execute_legacy(
+            payload = await run_in_threadpool(
+                require_services().runs.execute_legacy,
                 tool_id=tool_id,
                 inputs=inputs,
                 original_bytes=raw,
@@ -388,7 +391,9 @@ def create_app(
         if not isinstance(description, str):
             raise HTTPException(status_code=422, detail="description must be a string")
         try:
-            return require_services().workspaces.create(name, description)
+            return await run_in_threadpool(
+                require_services().workspaces.create, name, description
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -419,7 +424,9 @@ def create_app(
                     status_code=422, detail="body must be an empty object"
                 )
         try:
-            return require_services().portable.export_workspace(workspace_id)
+            return await run_in_threadpool(
+                require_services().portable.export_workspace, workspace_id
+            )
         except KeyError as exc:
             raise HTTPException(
                 status_code=404, detail="workspace does not exist"
@@ -453,8 +460,10 @@ def create_app(
                 )
             body.extend(chunk)
         try:
-            return require_services().portable.import_workspace(
-                bytes(body), idempotency_key=idempotency_key
+            return await run_in_threadpool(
+                require_services().portable.import_workspace,
+                bytes(body),
+                idempotency_key=idempotency_key,
             )
         except ValueError as exc:
             status = 409 if "conflict" in str(exc) else 422
@@ -478,7 +487,9 @@ def create_app(
                 status_code=422, detail="unknown workspace update field"
             )
         try:
-            return require_services().workspaces.update(workspace_id, **body)
+            return await run_in_threadpool(
+                require_services().workspaces.update, workspace_id, **body
+            )
         except KeyError as exc:
             raise HTTPException(
                 status_code=404, detail="workspace does not exist"
@@ -495,12 +506,51 @@ def create_app(
                 body, _ = await json_object(
                     request, maximum=configured.max_upload_bytes
                 )
+                has_records = "records" in body
+                has_local = "local_path" in body or "expected_sha256" in body
+                if has_records and has_local:
+                    raise ValueError("records and local_path are mutually exclusive")
+                if has_local:
+                    if set(body) - {
+                        "workspace_id",
+                        "name",
+                        "local_path",
+                        "expected_sha256",
+                    }:
+                        raise ValueError("unknown local parquet dataset field")
+                    local_path = body.get("local_path")
+                    expected_sha256 = body.get("expected_sha256")
+                    if not isinstance(local_path, str) or not local_path:
+                        raise ValueError("local_path must be a non-empty string")
+                    if not isinstance(expected_sha256, str) or not expected_sha256:
+                        raise ValueError(
+                            "expected_sha256 must be a 64-character hex string"
+                        )
+                    workspace_id = body.get("workspace_id", "ws_default")
+                    if not isinstance(workspace_id, str) or not workspace_id:
+                        raise ValueError("workspace_id must be a non-empty string")
+                    raw_name = body.get("name")
+                    if raw_name is not None and not isinstance(raw_name, str):
+                        raise ValueError("name must be a string")
+                    result = await run_in_threadpool(
+                        current.datasets.register_local_parquet,
+                        workspace_id=workspace_id,
+                        name=raw_name or "Local Parquet dataset",
+                        local_path=local_path,
+                        expected_sha256=expected_sha256,
+                    )
+                    result["source"] = {
+                        "kind": "local_parquet",
+                        "sha256": result["parquet"]["sha256"],
+                    }
+                    return result
                 if set(body) - {"workspace_id", "name", "records"}:
                     raise ValueError("unknown inline dataset field")
                 records = body.get("records")
                 if not isinstance(records, list):
                     raise ValueError("records must be an array")
-                result = current.datasets.import_inline(
+                result = await run_in_threadpool(
+                    current.datasets.import_inline,
                     workspace_id=str(body.get("workspace_id", "ws_default")),
                     name=str(body.get("name", "Imported dataset")),
                     records=records,
@@ -511,18 +561,24 @@ def create_app(
                 }
                 return result
             form = await _bounded_upload_form(request, configured.max_upload_bytes)
-            upload: Any = form.get("file")
-            if upload is None or not hasattr(upload, "read"):
-                raise ValueError("multipart import requires a file")
-            filename = str(getattr(upload, "filename", "dataset"))
-            if len(filename) > MAX_UPLOAD_FILENAME_CHARS:
-                raise ValueError("upload filename is too long")
-            data = await upload.read(configured.max_upload_bytes + 1)
-            result = current.datasets.import_bytes(
-                workspace_id=str(form.get("workspace_id", "ws_default")),
-                name=str(
+            try:
+                upload: Any = form.get("file")
+                if upload is None or not hasattr(upload, "read"):
+                    raise ValueError("multipart import requires a file")
+                filename = str(getattr(upload, "filename", "dataset"))
+                if len(filename) > MAX_UPLOAD_FILENAME_CHARS:
+                    raise ValueError("upload filename is too long")
+                workspace_id = str(form.get("workspace_id", "ws_default"))
+                dataset_name = str(
                     form.get("name", getattr(upload, "filename", "Imported dataset"))
-                ),
+                )
+                data = await upload.read(configured.max_upload_bytes + 1)
+            finally:
+                await form.close()
+            result = await run_in_threadpool(
+                current.datasets.import_bytes,
+                workspace_id=workspace_id,
+                name=dataset_name,
                 filename=filename,
                 payload=data,
             )
@@ -598,12 +654,16 @@ def create_app(
             return require_services().datasets.profile(version_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @application.post("/api/v1/datasets/{version_id}/transform", status_code=201)
     async def transform_dataset(version_id: str, request: Request) -> dict[str, Any]:
         body, _ = await json_object(request, maximum=256 * 1024)
         try:
-            return require_services().datasets.transform(version_id, body)
+            return await run_in_threadpool(
+                require_services().datasets.transform, version_id, body
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
         except (TypeError, ValueError) as exc:
@@ -615,7 +675,7 @@ def create_app(
             request, maximum=configured.max_execution_body_bytes
         )
         try:
-            return require_services().runs.validate(body)
+            return await run_in_threadpool(require_services().runs.validate, body)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
         except (OverflowError, TypeError, ValueError) as exc:
@@ -627,7 +687,8 @@ def create_app(
             request, maximum=configured.max_execution_body_bytes
         )
         try:
-            payload = require_services().runs.execute(
+            payload = await run_in_threadpool(
+                require_services().runs.execute,
                 body,
                 original_bytes=raw,
                 idempotency_key=request.headers.get("Idempotency-Key"),

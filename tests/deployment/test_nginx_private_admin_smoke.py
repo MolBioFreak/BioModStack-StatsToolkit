@@ -122,6 +122,36 @@ class DisposableNginx:
     def request(self, method: str, target: str, body: bytes = b"") -> int:
         return self.response(method, target, body).status
 
+    def request_declared_length(
+        self, method: str, target: str, content_length: int
+    ) -> int:
+        raw = (
+            f"{method} {target} HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            f"Content-Length: {content_length}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        completed = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-i",
+                self.api_container,
+                "nc",
+                "-w",
+                "3",
+                "127.0.0.1",
+                "18180",
+            ],
+            input=raw,
+            check=False,
+            capture_output=True,
+        )
+        status_line = completed.stdout.split(b"\r\n", 1)[0]
+        match = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: .*)?", status_line)
+        assert match is not None, (method, target, completed.stdout, completed.stderr)
+        return int(match.group(1))
+
     def upstream_requests(self) -> int:
         # Nginx writes access records after finishing the response; allow the
         # disposable upstream to complete that write before sampling the file.
@@ -166,6 +196,7 @@ def _running_disposable_nginx(
         stub_config.write_text(
             "server {\n"
             "    listen 127.0.0.1:18181;\n"
+            "    client_max_body_size 512m;\n"
             "    access_log /tmp/api-access.log;\n"
             "    location / { return 418; }\n"
             "}\n",
@@ -185,6 +216,8 @@ def _running_disposable_nginx(
         static_root = root / "stats"
         static_root.mkdir(mode=0o755)
         (static_root / "index.html").write_text("STATIC_OK\n", encoding="utf-8")
+        (static_root / "assets").mkdir()
+        (static_root / "assets/index-a1b2c3d4.js").write_bytes(b"export {};")
         containers = DisposableNginx(api_container, web_container)
         try:
             _run_container(
@@ -281,6 +314,26 @@ def test_ordinary_durable_health_and_static_routes_remain_available(
     assert disposable_nginx.request("GET", "/stats/embed/") == 200
 
 
+@pytest.mark.parametrize("path", ["/stats/assets", "/stats/embed/assets"])
+def test_bundle_paths_never_return_the_spa(
+    disposable_nginx: DisposableNginx, path: str
+) -> None:
+    assert disposable_nginx.request("GET", path + "/missing.js") == 404
+    result = disposable_nginx.response("GET", path + "/index-a1b2c3d4.js")
+    assert result.status == 200 and result.body == b"export {};"
+    assert "javascript" in result.headers["content-type"]
+    assert "immutable" in result.headers["cache-control"]
+
+
+def test_bare_ingress_upstream_stays_inside_embed(
+    disposable_nginx: DisposableNginx,
+) -> None:
+    response = disposable_nginx.response("GET", "/stats")
+    assert response.status == 302
+    assert response.headers["location"] == "/stats/embed/"
+    assert disposable_nginx.request("GET", "/stats/embed/") == 200
+
+
 def test_stripped_ingress_root_serves_only_the_toolkit_entry(
     disposable_nginx: DisposableNginx,
 ) -> None:
@@ -353,7 +406,36 @@ def test_ordinary_api_payloads_remain_bounded_to_one_mebibyte(
 ) -> None:
     before = disposable_nginx.upstream_requests()
     oversized = b"x" * (1024 * 1024 + 1)
-    assert disposable_nginx.request("POST", "/api/v1/runs", oversized) == 413
+    for alias in ALIASES:
+        assert (
+            disposable_nginx.request("POST", f"{alias}/workspaces", oversized) == 413
+        ), alias
+    assert disposable_nginx.upstream_requests() == before
+
+
+def test_runs_and_dataset_import_routes_honor_tiered_body_size_limits(
+    disposable_nginx: DisposableNginx,
+) -> None:
+    two_mib = b"x" * (2 * 1024 * 1024)
+    for alias in ALIASES:
+        assert disposable_nginx.request("POST", f"{alias}/runs", two_mib) == 418, alias
+        assert (
+            disposable_nginx.request("POST", f"{alias}/datasets/import", two_mib) == 418
+        ), alias
+    before = disposable_nginx.upstream_requests()
+    for alias in ALIASES:
+        assert (
+            disposable_nginx.request_declared_length(
+                "POST", f"{alias}/runs", 16 * 1024 * 1024 + 1
+            )
+            == 413
+        ), alias
+        assert (
+            disposable_nginx.request_declared_length(
+                "POST", f"{alias}/datasets/import", 512 * 1024 * 1024 + 1
+            )
+            == 413
+        ), alias
     assert disposable_nginx.upstream_requests() == before
 
 

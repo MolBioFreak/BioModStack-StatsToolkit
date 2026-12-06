@@ -13,6 +13,7 @@ import pytest
 
 from bms_stats_toolkit.config import Settings
 from bms_stats_toolkit.services import container as container_module
+from bms_stats_toolkit.services import upgrade_backup as upgrade_backup_module
 from bms_stats_toolkit.services.container import ServiceContainer
 from bms_stats_toolkit.services.recovery import RecoveryService
 
@@ -780,3 +781,31 @@ def test_pre_migration_backup_failure_halts_before_either_store_is_upgraded(
         )
     finally:
         analytical.close()
+
+
+def test_already_current_store_skips_integrity_check_and_closes_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    services = ServiceContainer.build(settings)
+    services.close()
+
+    executed_sql: list[str] = []
+    opened_connections: list[sqlite3.Connection] = []
+    original_source = upgrade_backup_module._metadata_source
+
+    def traced_source(candidate: Settings) -> sqlite3.Connection:
+        connection = original_source(candidate)
+        connection.set_trace_callback(executed_sql.append)
+        opened_connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(upgrade_backup_module, "_metadata_source", traced_source)
+
+    assert upgrade_backup_module.create_pre_migration_backup(settings) is None
+    assert len(opened_connections) == 1
+    assert any("user_version" in sql.lower() for sql in executed_sql)
+    assert not any("integrity_check" in sql.lower() for sql in executed_sql)
+    assert not any("foreign_key_check" in sql.lower() for sql in executed_sql)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        opened_connections[0].execute("SELECT 1")

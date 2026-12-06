@@ -50,8 +50,7 @@ REMOVED_DOMAIN = re.compile(
     r"bms_analy"
     r"tical_data|moc"
     r"ca2|qs"
-    r"lib|plot"
-    r"ly",
+    r"lib",
     re.IGNORECASE,
 )
 RUNTIME_SECURITY = re.compile(
@@ -132,8 +131,12 @@ ALLOWED_TAILNET_MOUNT_LINES = {
         "location = /stats/embed/health/ready {",
         "location = /stats/embed/api/v1/admin {",
         "location ^~ /stats/embed/api/v1/admin/ {",
+        "location = /stats/embed/api/v1/datasets/import {",
+        "location = /stats/embed/api/v1/runs {",
         "location ^~ /stats/embed/api/v1/ {",
         "rewrite ^/stats/embed(/api/v1/.*)$ $1 break;",
+        "location ^~ /stats/embed/assets/ {",
+        "rewrite ^/stats/embed(/assets/.*)$ /stats$1 break;",
         "location /stats/embed/ {",
         "rewrite ^/stats/embed(/.*)$ /stats$1 break;",
     )
@@ -462,7 +465,7 @@ def test_product_route_is_literal_stats_across_manifest_and_web_runtime() -> Non
     assert "listen 127.0.0.1:18180;" in nginx
     assert "listen 18180;" not in nginx
     assert "absolute_redirect off;" in nginx
-    assert nginx.count("return 302 /stats/;") == 1
+    assert "return 302 /stats/;" not in nginx
     assert "try_files /stats/index.html =404;" in nginx
     assert nginx.count('if ($request_uri != "/") {') == 1
     assert (
@@ -589,7 +592,9 @@ def test_ci_actions_and_pip_audit_are_immutably_pinned() -> None:
 def test_readme_documents_agent_callable_versioned_surface() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "The public API surface is deliberately small and versioned:" in readme
+    assert (
+        "The durable API also owns workspaces, datasets, runs and artifacts" in readme
+    )
     for path in (
         "/health/live",
         "/health/ready",
@@ -634,7 +639,15 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     assert "location /api/" not in nginx
     assert "location /stats/api/" not in nginx
     assert "location /stats/embed/api/" not in nginx
-    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 9
+    for path in (
+        "/api/v1/datasets/import",
+        "/stats/api/v1/datasets/import",
+        "/stats/embed/api/v1/datasets/import",
+    ):
+        assert f"location = {path} {{" in nginx
+    for path in ("/api/v1/runs", "/stats/api/v1/runs", "/stats/embed/api/v1/runs"):
+        assert f"location = {path} {{" in nginx
+    assert nginx.count("proxy_pass http://127.0.0.1:18181;") == 15
 
 
 def _compose_service_block(compose: str, service: str) -> str:

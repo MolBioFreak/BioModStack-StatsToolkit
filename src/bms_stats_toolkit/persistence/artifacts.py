@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import threading
+import time
 import uuid
 from typing import Mapping
 
@@ -66,6 +67,7 @@ class ArtifactStore:
         self.root = requested
         self.staging = self.root / ".staging"
         self._lock = threading.RLock()
+        self._last_ready_probe_at: float | None = None
         self._root_fd = os.open(
             self.root,
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
@@ -78,6 +80,7 @@ class ArtifactStore:
         if lock is None:
             return
         with lock:
+            self._last_ready_probe_at = None
             descriptor = getattr(self, "_root_fd", -1)
             if descriptor >= 0:
                 os.close(descriptor)
@@ -201,8 +204,10 @@ class ArtifactStore:
 
     @staticmethod
     def _validate_digest(sha256: str) -> None:
-        if len(sha256) != 64 or any(
-            character not in "0123456789abcdef" for character in sha256
+        if (
+            not isinstance(sha256, str)
+            or len(sha256) != 64
+            or any(character not in "0123456789abcdef" for character in sha256)
         ):
             raise ValueError("invalid SHA-256 digest")
 
@@ -308,7 +313,11 @@ class ArtifactStore:
             immutable = receipt.immutable
         else:
             expected_hash = str(receipt["sha256"])
-            expected_size = int(receipt.get("byte_size", receipt["size_bytes"]))
+            expected_size = int(
+                receipt["byte_size"]
+                if "byte_size" in receipt
+                else receipt["size_bytes"]
+            )
             relative = str(receipt["relative_path"])
             immutable = bool(receipt.get("immutable", True))
         if not immutable:
@@ -323,46 +332,164 @@ class ArtifactStore:
             raise RuntimeError("artifact integrity verification failed")
         return data
 
+    def read_verified_digest(self, sha256: str) -> bytes:
+        self._validate_digest(sha256)
+        relative = f"sha256/{sha256[:2]}/{sha256}"
+        with self._lock:
+            if self._root_fd < 0:
+                raise RuntimeError("artifact store is closed")
+            data = self._read_relative(relative)
+            if hashlib.sha256(data).hexdigest() != sha256:
+                raise RuntimeError("artifact integrity verification failed")
+            return data
+
+    def _probe_staging_fd(self, staging_fd: int) -> bool:
+        name = f"probe-{uuid.uuid4().hex}.tmp"
+        try:
+            descriptor = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=staging_fd,
+            )
+            try:
+                os.write(descriptor, b"ready")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            descriptor = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=staging_fd,
+            )
+            try:
+                return os.read(descriptor, 6) == b"ready"
+            finally:
+                os.close(descriptor)
+        finally:
+            try:
+                os.unlink(name, dir_fd=staging_fd)
+                os.fsync(staging_fd)
+            except FileNotFoundError:
+                pass
+
+    def readiness_status(
+        self,
+        *,
+        lock_timeout: float = 1.0,
+        probe_ttl_seconds: float = 5.0,
+    ) -> dict[str, object]:
+        """Bounded O(1) readiness check with TTL-gated staging probe."""
+        acquired = self._lock.acquire(timeout=lock_timeout)
+        if not acquired:
+            return {"ok": False, "reason": "lock_timeout"}
+        try:
+            if self._root_fd < 0:
+                return {"ok": False, "reason": "closed"}
+            try:
+                root_meta = os.fstat(self._root_fd)
+                if not stat.S_ISDIR(root_meta.st_mode):
+                    self._last_ready_probe_at = None
+                    return {"ok": False, "reason": "unavailable"}
+                staging_fd = os.open(
+                    ".staging",
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=self._root_fd,
+                )
+            except OSError as exc:
+                self._last_ready_probe_at = None
+                return {"ok": False, "reason": type(exc).__name__}
+            try:
+                now = time.monotonic()
+                if (
+                    self._last_ready_probe_at is None
+                    or (now - self._last_ready_probe_at) >= probe_ttl_seconds
+                ):
+                    ok = self._probe_staging_fd(staging_fd)
+                    if not ok:
+                        self._last_ready_probe_at = None
+                        return {"ok": False, "reason": "probe_failed"}
+                    self._last_ready_probe_at = now
+                return {"ok": True}
+            except OSError as exc:
+                self._last_ready_probe_at = None
+                return {"ok": False, "reason": type(exc).__name__}
+            finally:
+                os.close(staging_fd)
+        finally:
+            self._lock.release()
+
+    def list_relative_paths(self) -> set[str]:
+        with self._lock:
+            if self._root_fd < 0:
+                raise RuntimeError("artifact store is closed")
+            paths: set[str] = set()
+
+            def walk(directory_fd: int, parts: tuple[str, ...]) -> None:
+                for name in sorted(os.listdir(directory_fd)):
+                    if not parts and name == ".staging":
+                        continue
+                    metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    current = (*parts, name)
+                    if stat.S_ISLNK(metadata.st_mode):
+                        raise RuntimeError("artifact inventory contains a symlink")
+                    if stat.S_ISDIR(metadata.st_mode):
+                        try:
+                            child = os.open(
+                                name,
+                                os.O_RDONLY
+                                | getattr(os, "O_DIRECTORY", 0)
+                                | getattr(os, "O_NOFOLLOW", 0),
+                                dir_fd=directory_fd,
+                            )
+                        except OSError as exc:
+                            if exc.errno == errno.ELOOP:
+                                raise RuntimeError(
+                                    "artifact inventory contains a symlink"
+                                ) from exc
+                            raise
+                        try:
+                            walk(child, current)
+                        finally:
+                            os.close(child)
+                        continue
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                        raise RuntimeError(
+                            "artifact inventory contains an unsafe object"
+                        )
+                    paths.add("/".join(current))
+
+            root_fd = os.open(
+                ".",
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=self._root_fd,
+            )
+            try:
+                walk(root_fd, ())
+            finally:
+                os.close(root_fd)
+            return paths
+
     def integrity_status(self) -> dict[str, object]:
         """Bounded live write/read/unlink probe beneath the trusted staging directory."""
         with self._lock:
             if self._root_fd < 0:
                 return {"ok": False, "reason": "closed"}
             staging_fd = self._open_dir_chain((".staging",), create=False)
-            name = f"probe-{uuid.uuid4().hex}.tmp"
             try:
-                descriptor = os.open(
-                    name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                    dir_fd=staging_fd,
-                )
-                try:
-                    os.write(descriptor, b"ready")
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
-                descriptor = os.open(
-                    name,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-                    dir_fd=staging_fd,
-                )
-                try:
-                    ok = os.read(descriptor, 6) == b"ready"
-                finally:
-                    os.close(descriptor)
-                return {"ok": ok}
+                return {"ok": self._probe_staging_fd(staging_fd)}
             finally:
-                try:
-                    os.unlink(name, dir_fd=staging_fd)
-                    os.fsync(staging_fd)
-                except FileNotFoundError:
-                    pass
                 os.close(staging_fd)
 
     def inventory(self) -> dict[str, dict[str, object]]:
         """Inventory regular governed objects through the pinned root descriptor."""
         with self._lock:
+            if self._root_fd < 0:
+                raise RuntimeError("artifact store is closed")
             inventory: dict[str, dict[str, object]] = {}
 
             def walk(directory_fd: int, parts: tuple[str, ...]) -> None:
@@ -398,7 +525,13 @@ class ArtifactStore:
                         "mode": stat.S_IMODE(metadata.st_mode),
                     }
 
-            root_fd = os.dup(self._root_fd)
+            root_fd = os.open(
+                ".",
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=self._root_fd,
+            )
             try:
                 walk(root_fd, ())
             finally:

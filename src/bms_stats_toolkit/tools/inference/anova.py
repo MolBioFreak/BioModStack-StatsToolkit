@@ -11,11 +11,15 @@ import statsmodels
 import statsmodels.api as sm
 from statsmodels.stats.oneway import anova_oneway
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 
 _MAX_OBSERVATIONS = 10_000
 _MAX_GROUPS = 100
-_MAX_DESIGN_COLUMNS = 32
+_MAX_DESIGN_COLUMNS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,8 @@ class CellSummary:
     factor_b_level: str
     n: int
     mean: float
+    std: float | None = None
+    se: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +101,8 @@ class MarginalSummary:
     level: str
     n: int
     mean: float
+    std: float | None = None
+    se: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +365,9 @@ def factorial_anova(
         full_names.extend(names_interaction)
     full_matrix = np.column_stack(full_parts)
     if full_matrix.shape[1] > _MAX_DESIGN_COLUMNS:
-        raise ValueError("factorial design exceeds 32 generated design columns")
+        raise ValueError(
+            f"factorial design exceeds {_MAX_DESIGN_COLUMNS} generated design columns"
+        )
     full_fit = _fit_full_rank(vector, full_matrix, name="factorial design")
     residual_df = int(full_fit.df_resid)
     if residual_df <= 0:
@@ -661,15 +671,17 @@ def _bounded_finite_vector(
     values: Iterable[float], *, name: str, minimum_size: int
 ) -> np.ndarray:
     vector = finite_vector(values, name=name, minimum_size=minimum_size)
-    if vector.size > _MAX_OBSERVATIONS:
-        raise ValueError(f"{name} must contain at most {_MAX_OBSERVATIONS} values")
+    max_obs = effective_max_rows(_MAX_OBSERVATIONS)
+    if vector.size > max_obs:
+        raise ValueError(f"{name} must contain at most {max_obs} values")
     return vector
 
 
 def _categorical_vector(values: Iterable[str], *, name: str) -> tuple[str, ...]:
     normalized = tuple(values)
-    if len(normalized) > _MAX_OBSERVATIONS:
-        raise ValueError(f"{name} must contain at most {_MAX_OBSERVATIONS} values")
+    max_obs = effective_max_rows(_MAX_OBSERVATIONS)
+    if len(normalized) > max_obs:
+        raise ValueError(f"{name} must contain at most {max_obs} values")
     if any(not isinstance(value, str) or value == "" for value in normalized):
         raise ValueError(f"{name} must contain only nonempty strings")
     return normalized
@@ -909,12 +921,17 @@ def _cell_summaries(
     for level_a in levels_a:
         for level_b in levels_b:
             sample = values[(array_a == level_a) & (array_b == level_b)]
+            n = int(sample.size)
+            std = float(np.std(sample, ddof=1)) if n >= 2 else None
+            se = (std / math.sqrt(n)) if std is not None else None
             summaries.append(
                 CellSummary(
                     factor_a_level=level_a,
                     factor_b_level=level_b,
-                    n=int(sample.size),
+                    n=n,
                     mean=float(np.mean(sample)),
+                    std=std,
+                    se=se,
                 )
             )
     return tuple(summaries)
@@ -934,12 +951,17 @@ def _marginal_summaries(
     ):
         for factor_level in levels:
             sample = values[labels == factor_level]
+            n = int(sample.size)
+            std = float(np.std(sample, ddof=1)) if n >= 2 else None
+            se = (std / math.sqrt(n)) if std is not None else None
             summaries.append(
                 MarginalSummary(
                     factor=factor,
                     level=factor_level,
-                    n=int(sample.size),
+                    n=n,
                     mean=float(np.mean(sample)),
+                    std=std,
+                    se=se,
                 )
             )
     return tuple(summaries)

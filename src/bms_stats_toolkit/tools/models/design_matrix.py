@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
+from bms_stats_toolkit.tools._validation import effective_max_rows
+
 MAX_OBSERVATIONS = 10_000
 MAX_DESIGN_COLUMNS = 32
 MAX_CATEGORICAL_FACTORS = 8
@@ -42,8 +44,27 @@ class DesignMatrix:
 
 
 def _validated_keys(
-    rows: Sequence[Mapping[str, object]], *, block_name: str, n_rows: int
+    rows: Sequence[Mapping[str, object]] | Mapping[str, object],
+    *,
+    block_name: str,
+    n_rows: int,
 ) -> tuple[str, ...]:
+    if isinstance(rows, Mapping):
+        if not rows:
+            return ()
+        keys = set(rows.keys())
+        if any(not isinstance(key, str) or not key for key in keys):
+            raise ValueError(
+                f"{block_name} must contain nonempty string predictor names"
+            )
+        for col in rows.values():
+            if (
+                isinstance(col, (str, bytes))
+                or not hasattr(col, "__len__")
+                or len(col) != n_rows
+            ):
+                raise ValueError(f"{block_name} rows must match response length")
+        return tuple(sorted(keys))
     if len(rows) != n_rows:
         raise ValueError(f"{block_name} rows must match response length")
     if not rows:
@@ -58,19 +79,45 @@ def _validated_keys(
 
 
 def _numeric_arrays(
-    rows: Sequence[Mapping[str, object]], names: tuple[str, ...]
+    rows: Sequence[Mapping[str, object]] | Mapping[str, object], names: tuple[str, ...]
 ) -> dict[str, NDArray[np.float64]]:
     arrays: dict[str, NDArray[np.float64]] = {}
+    is_columnar = isinstance(rows, Mapping)
     for name in names:
-        raw = tuple(row[name] for row in rows)
-        if any(isinstance(value, (bool, np.bool_)) for value in raw):
-            raise ValueError(f"numeric predictor {name!r} must not contain booleans")
-        try:
-            values = np.asarray(raw, dtype=float)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"numeric predictor {name!r} must contain numbers"
-            ) from exc
+        if is_columnar:
+            col = rows[name]
+            if isinstance(col, np.ndarray):
+                if col.dtype == np.bool_:
+                    raise ValueError(
+                        f"numeric predictor {name!r} must not contain booleans"
+                    )
+                if not np.issubdtype(col.dtype, np.number):
+                    raise ValueError(f"numeric predictor {name!r} must contain numbers")
+                values = np.asarray(col, dtype=np.float64)
+            else:
+                raw = tuple(col)  # type: ignore[arg-type]
+                if any(isinstance(value, (bool, np.bool_)) for value in raw):
+                    raise ValueError(
+                        f"numeric predictor {name!r} must not contain booleans"
+                    )
+                try:
+                    values = np.asarray(raw, dtype=float)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"numeric predictor {name!r} must contain numbers"
+                    ) from exc
+        else:
+            raw = tuple(row[name] for row in rows)  # type: ignore[index]
+            if any(isinstance(value, (bool, np.bool_)) for value in raw):
+                raise ValueError(
+                    f"numeric predictor {name!r} must not contain booleans"
+                )
+            try:
+                values = np.asarray(raw, dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"numeric predictor {name!r} must contain numbers"
+                ) from exc
         if not np.all(np.isfinite(values)):
             raise ValueError(
                 f"numeric predictor {name!r} must contain only finite values"
@@ -82,11 +129,16 @@ def _numeric_arrays(
 
 
 def _categorical_values(
-    rows: Sequence[Mapping[str, object]], names: tuple[str, ...]
+    rows: Sequence[Mapping[str, object]] | Mapping[str, object], names: tuple[str, ...]
 ) -> dict[str, tuple[str, ...]]:
     values_by_name: dict[str, tuple[str, ...]] = {}
+    is_columnar = isinstance(rows, Mapping)
     for name in names:
-        raw = tuple(row[name] for row in rows)
+        if is_columnar:
+            col = rows[name]
+            raw = tuple(col.tolist()) if isinstance(col, np.ndarray) else tuple(col)  # type: ignore[arg-type]
+        else:
+            raw = tuple(row[name] for row in rows)  # type: ignore[index]
         if any(not isinstance(value, str) or not value for value in raw):
             raise ValueError(
                 f"categorical predictor {name!r} must contain nonempty strings"
@@ -130,8 +182,12 @@ def _validate_option_keys(
 def build_design_matrix(
     *,
     n_rows: int,
-    numeric_predictors: Sequence[Mapping[str, object]] | None = None,
-    categorical_predictors: Sequence[Mapping[str, object]] | None = None,
+    numeric_predictors: Sequence[Mapping[str, object]]
+    | Mapping[str, object]
+    | None = None,
+    categorical_predictors: Sequence[Mapping[str, object]]
+    | Mapping[str, object]
+    | None = None,
     interactions: Sequence[Sequence[str]] = (),
     include_intercept: bool = True,
     level_orders: Mapping[str, Sequence[str]] | None = None,
@@ -141,14 +197,23 @@ def build_design_matrix(
     """Build a bounded treatment-coded matrix without formula or expression evaluation."""
     if isinstance(n_rows, bool) or not isinstance(n_rows, int):
         raise ValueError("n_rows must be an integer")
-    if not 1 <= n_rows <= MAX_OBSERVATIONS:
-        raise ValueError(f"n_rows must be between 1 and {MAX_OBSERVATIONS}")
+    max_obs = effective_max_rows(MAX_OBSERVATIONS)
+    if not 1 <= n_rows <= max_obs:
+        raise ValueError(f"n_rows must be between 1 and {max_obs}")
     if not isinstance(include_intercept, bool):
         raise ValueError("include_intercept must be boolean")
 
-    numeric_rows = tuple(numeric_predictors) if numeric_predictors is not None else ()
-    categorical_rows = (
-        tuple(categorical_predictors) if categorical_predictors is not None else ()
+    numeric_rows: Sequence[Mapping[str, object]] | Mapping[str, object] = (
+        numeric_predictors
+        if isinstance(numeric_predictors, Mapping)
+        else (tuple(numeric_predictors) if numeric_predictors is not None else ())
+    )
+    categorical_rows: Sequence[Mapping[str, object]] | Mapping[str, object] = (
+        categorical_predictors
+        if isinstance(categorical_predictors, Mapping)
+        else (
+            tuple(categorical_predictors) if categorical_predictors is not None else ()
+        )
     )
     numeric_names = (
         _validated_keys(numeric_rows, block_name="numeric predictor", n_rows=n_rows)

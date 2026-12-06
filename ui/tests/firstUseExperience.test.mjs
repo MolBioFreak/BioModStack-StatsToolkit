@@ -24,7 +24,7 @@ test('workflow selection and real-data actions are visually explicit', () => {
 
 test('application layout compacts the oversized standalone hero without route sniffing', () => {
   assert.match(mainSource, /className="shell compact"/)
-  assert.doesNotMatch(mainSource, /window\.location/)
+  assert.doesNotMatch(mainSource, /window\.location\.(pathname|hostname)/)
   assert.match(cssSource, /\.shell\.compact \.hero/)
   assert.match(cssSource, /\.shell\.compact h1/)
 })
@@ -62,8 +62,18 @@ test('browser state is not persisted and local visualization export is clearly s
   assert.doesNotMatch(mainSource, /Download request JSON/)
 })
 
-test('dataset selection is visibly inspection-only while guided execution remains inline', () => {
-  assert.match(mainSource, /inspection and import only/i)
-  assert.match(mainSource, /execution remains inline/i)
-  assert.doesNotMatch(mainSource, /with the selected dataset version/)
+test('dataset upload supports Parquet/tabular formats and explicit column binding alongside direct guided inputs', () => {
+  assert.match(mainSource, /accept="\.parquet,\.csv,\.tsv,\.jsonl,\.xlsx/)
+  assert.match(mainSource, /Parquet, CSV, TSV, JSONL, or XLSX file/)
+  assert.match(mainSource, /DatasetBindingForm/)
+  assert.match(mainSource, /createDatasetRun/)
+  assert.match(mainSource, /canVisualizeRun/)
+  assert.match(mainSource, /Direct guided inputs/)
+})
+
+test('focused run preview mode renders saved run directly without workspace home chrome', () => {
+  assert.match(mainSource, /readInitialViewModeFromLocation/)
+  assert.match(mainSource, /data-stats-view="run"/)
+  assert.match(mainSource, /Open full workbench/)
+  assert.match(cssSource, /\.run-preview-shell/)
 })

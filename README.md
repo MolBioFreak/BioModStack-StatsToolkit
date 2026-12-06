@@ -4,7 +4,7 @@ A standalone, agent-callable service for runtime status, versioned capability di
 
 ## Contract
 
-The public API surface is deliberately small and versioned:
+Discovery and execution entry points are listed below. The durable API also owns workspaces, datasets, runs and artifacts; `/openapi.json` on the loopback API lists the complete contract.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ curl -sS \
   | python -m json.tool
 ```
 
-The default deployment declares no external runtime dependencies. Readiness therefore returns an empty `dependencies` list. A deployment that supplies checks reports each check's actual result and returns HTTP 503 whenever one is not ready.
+The durable deployment checks SQLite, DuckDB, artifact storage, startup reconciliation and the tool registry. `/health/ready` returns 503 if a check fails. Use `/health/live` for process liveness only.
 
 ### Stdio MCP
 
@@ -89,7 +89,7 @@ python3.12 -m venv .venv
 .venv/bin/uvicorn --app-dir src bms_stats_toolkit.app:app --host 127.0.0.1 --port 18181
 ```
 
-`requirements-runtime.lock` and `requirements-dev.lock` are the committed, hash-verified install inputs. A local `uv.lock` is intentionally ignored and is not a build, CI, or audit input.
+`requirements-runtime.lock` and `requirements-dev.lock` are the committed, hash-verified install inputs. `uv.lock` is tracked; the API image and CI install from the two requirements locks. The web image uses `ui/package-lock.json`.
 
 ### UI
 
@@ -99,7 +99,7 @@ npm ci
 npm run dev
 ```
 
-The browser workbench discovers the executable tool catalog, per-tool request schemas, examples, and execution URLs at runtime. Each of the nine tools opens as a guided workflow with labeled numeric controls and paste-ready measurement fields. CSV/TSV import is available for inference, regression, quality, and response-surface data; the imported values are converted into the same validated JSON request used by programmatic clients.
+The browser workbench discovers the executable tool catalog, per-tool request schemas, examples, and execution URLs at runtime. The catalog contains 21 tools. Open a tool to see its current schema and example. CSV/TSV import is available for inference, regression, quality, and response-surface data; the imported values are converted into the same validated JSON request used by programmatic clients.
 
 Completed analyses render tool-specific scientific views rather than a generic response card: sample distributions and paired changes, regression fit and residual diagnostics, individuals/control and capability views, DOE run matrices and factor space, and two-factor response-surface maps with fit, residual, and coefficient diagnostics. Users can download the plotted analysis table as CSV plus the exact request and result as JSON. Advanced JSON and the exact request schema remain available as explicit disclosure panels. Validation and scientific errors are displayed from the API's structured `detail`; the browser invokes the registered API kernels and does not implement a second set of statistical algorithms.
 
@@ -114,6 +114,9 @@ The browser uses document-relative, same-origin URLs so the same bundle works at
 .venv/bin/pip-audit --strict
 npm --prefix ui ci
 npm --prefix ui run build
+# After building the candidate API image, validate with its real identity:
+export BMS_STATS_SOURCE_REVISION="$(git rev-parse HEAD)"
+export BMS_STATS_IMAGE_DIGEST="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:local)"
 docker compose -f compose.stats-toolkit.yml config --quiet
 ```
 
@@ -137,7 +140,7 @@ See [the durable Compose operator runbook](docs/operators/stats-toolkit-durable-
 
 ## Extracted generic numerical kernels
 
-Phase P1 retains only presentation-free numerical kernels under `src/bms_stats_toolkit/tools/`:
+The original release introduced these presentation-free numerical kernels under `src/bms_stats_toolkit/tools/`:
 
 - individuals control limits and capability indices;
 - one-sample, Welch, and paired t-tests with explicit effect sizes;

@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: deploy-stats-toolkit.sh --execute [--project NAME] [--api-port PORT] [--api-only]
+Usage: deploy-stats-toolkit.sh --execute [--project NAME] [--api-port PORT] [--api-only] [--compose-override FILE]
 
 Builds the reviewed clean checkout with its exact source revision embedded in the
 API image, inspects the exact image ID, starts only that immutable image, and
@@ -16,12 +16,14 @@ execute=0
 project=""
 api_port=18181
 api_only=0
+compose_override=""
 while (($#)); do
   case "$1" in
     --execute) execute=1; shift ;;
     --project) project="${2:-}"; shift 2 ;;
     --api-port) api_port="${2:-}"; shift 2 ;;
     --api-only) api_only=1; shift ;;
+    --compose-override) compose_override="${2:?missing override file}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -58,15 +60,20 @@ if [[ -n "$project" ]]; then
   compose+=(-p "$project")
 fi
 compose+=(-f "$compose_file")
+if [[ -n "$compose_override" ]]; then
+  [[ -f "$compose_override" ]] || { echo "missing Compose override" >&2; exit 2; }
+  compose+=(-f "$compose_override")
+fi
 image_tag=bms-stats-toolkit-api:local
 export BMS_STATS_SOURCE_REVISION="$source_revision"
 export BMS_STATS_IMAGE_REFERENCE="$image_tag"
 export BMS_STATS_API_PORT="$api_port"
 
-if ((api_only)); then
-  "${compose[@]}" build bms-stats-toolkit-api
-else
-  "${compose[@]}" build
+# Compose cannot render before the exact runtime digest exists. Build the API
+# directly, then render Compose with the inspected digest (never a placeholder).
+docker build --build-arg BMS_STATS_SOURCE_REVISION -f "$root/docker/stats-toolkit-api.Dockerfile" -t "$image_tag" "$root"
+if ((!api_only)); then
+  docker build -f "$root/docker/stats-toolkit-web.Dockerfile" -t bms-stats-toolkit-web:local "$root"
 fi
 
 image_id=$(docker image inspect --format '{{.Id}}' "$image_tag")

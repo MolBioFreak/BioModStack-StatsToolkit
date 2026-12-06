@@ -10,6 +10,7 @@ import statsmodels.api as sm
 from statsmodels.robust import norms, scale
 
 from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
     finite_scalar,
     finite_vector,
     significance_level,
@@ -66,13 +67,27 @@ class RobustLinearResult:
 
 
 def _ordered_keys(
-    rows: Sequence[Mapping[str, object]] | None,
+    rows: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
     *,
     role: str,
     expected_rows: int,
 ) -> tuple[str, ...]:
     if rows is None or len(rows) == 0:
         return ()
+    if isinstance(rows, Mapping):
+        first_keys = tuple(rows.keys())
+        if not first_keys or any(
+            not isinstance(key, str) or not key for key in first_keys
+        ):
+            raise ValueError(f"{role} must contain named predictor columns")
+        for col in rows.values():
+            if (
+                isinstance(col, (str, bytes))
+                or not hasattr(col, "__len__")
+                or len(col) != expected_rows
+            ):
+                raise ValueError(f"{role} row count must match response")
+        return first_keys
     if len(rows) != expected_rows:
         raise ValueError(f"{role} row count must match response")
     first_keys = tuple(rows[0].keys())
@@ -86,20 +101,49 @@ def _ordered_keys(
 
 
 def _numeric_matrix(
-    rows: Sequence[Mapping[str, object]] | None,
+    rows: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
     keys: tuple[str, ...],
 ) -> np.ndarray:
     if not keys:
         return np.empty((0, 0), dtype=float)
     assert rows is not None
-    if any(isinstance(row[key], (bool, np.bool_)) for row in rows for key in keys):
-        raise ValueError("numeric predictors must contain numeric values, not booleans")
-    try:
-        matrix = np.asarray(
-            [[float(row[key]) for key in keys] for row in rows], dtype=float
-        )
-    except (TypeError, ValueError) as exc:
-        raise ValueError("numeric predictors must contain numeric values") from exc
+    if isinstance(rows, Mapping):
+        cols: list[np.ndarray] = []
+        for key in keys:
+            col = rows[key]
+            if isinstance(col, np.ndarray):
+                if col.dtype == np.bool_:
+                    raise ValueError(
+                        "numeric predictors must contain numeric values, not booleans"
+                    )
+                if not np.issubdtype(col.dtype, np.number):
+                    raise ValueError("numeric predictors must contain numeric values")
+                arr = np.asarray(col, dtype=np.float64)
+            else:
+                raw = tuple(col)  # type: ignore[arg-type]
+                if any(isinstance(v, (bool, np.bool_)) for v in raw):
+                    raise ValueError(
+                        "numeric predictors must contain numeric values, not booleans"
+                    )
+                try:
+                    arr = np.asarray(raw, dtype=float)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "numeric predictors must contain numeric values"
+                    ) from exc
+            cols.append(arr)
+        matrix = np.column_stack(cols)
+    else:
+        if any(isinstance(row[key], (bool, np.bool_)) for row in rows for key in keys):
+            raise ValueError(
+                "numeric predictors must contain numeric values, not booleans"
+            )
+        try:
+            matrix = np.asarray(
+                [[float(row[key]) for key in keys] for row in rows], dtype=float
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("numeric predictors must contain numeric values") from exc
     if not np.all(np.isfinite(matrix)):
         raise ValueError("numeric predictors must contain only finite values")
     for index, key in enumerate(keys):
@@ -109,7 +153,7 @@ def _numeric_matrix(
 
 
 def _categorical_columns(
-    rows: Sequence[Mapping[str, object]] | None,
+    rows: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
     keys: tuple[str, ...],
     *,
     level_order: Mapping[str, Sequence[str]] | None,
@@ -137,7 +181,13 @@ def _categorical_columns(
     ordered_levels: dict[str, tuple[str, ...]] = {}
     resolved_references: dict[str, str] = {}
     for key in keys:
-        raw_values = tuple(row[key] for row in rows)
+        if isinstance(rows, Mapping):
+            col = rows[key]
+            raw_values = (
+                tuple(col.tolist()) if isinstance(col, np.ndarray) else tuple(col)
+            )  # type: ignore[arg-type]
+        else:
+            raw_values = tuple(row[key] for row in rows)
         if any(not isinstance(value, str) or not value for value in raw_values):
             raise ValueError(
                 f"categorical predictor {key!r} must contain nonempty string labels"
@@ -337,8 +387,9 @@ def robust_linear(
     max_iterations: int = 200,
 ) -> RobustLinearResult:
     outcome = finite_vector(response, name="response", minimum_size=3)
-    if outcome.size > _MAX_OBSERVATIONS:
-        raise ValueError(f"response must contain at most {_MAX_OBSERVATIONS} values")
+    max_obs = effective_max_rows(_MAX_OBSERVATIONS)
+    if outcome.size > max_obs:
+        raise ValueError(f"response must contain at most {max_obs} values")
     if float(np.ptp(outcome)) <= 0.0:
         raise ValueError("response must vary")
     level = significance_level(alpha)

@@ -131,15 +131,15 @@ def test_intentionally_undefined_capability_indices_remain_explicit() -> None:
     assert "zero_variation_indices_undefined" in result["warnings"]
 
 
-def test_execution_rejects_request_body_larger_than_one_mibibyte() -> None:
+def test_execution_rejects_request_body_larger_than_sixteen_mibibytes() -> None:
     response = client.post(
         "/api/v1/tools/inference.one_sample_t/execute",
-        content=b" " * (1024 * 1024 + 1),
+        content=b" " * (16 * 1024 * 1024 + 1),
         headers={"content-type": "application/json"},
     )
 
     assert response.status_code == 413
-    assert "1048576 bytes" in response.json()["detail"]
+    assert "16777216 bytes" in response.json()["detail"]
 
 
 def test_execution_rejects_oversized_vectors_before_computation() -> None:

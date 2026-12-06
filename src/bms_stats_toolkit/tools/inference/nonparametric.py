@@ -8,9 +8,14 @@ import numpy as np
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
-from bms_stats_toolkit.tools._validation import finite_vector, significance_level
+from bms_stats_toolkit.tools._validation import (
+    effective_max_rows,
+    finite_vector,
+    significance_level,
+)
 
 _MAX_OBSERVATIONS = 10_000
+_MAX_PLOT_PAIRS = 500
 _VALID_ALTERNATIVES = {"two_sided", "less", "greater"}
 _VALID_METHODS = {"auto", "exact", "asymptotic"}
 
@@ -73,6 +78,8 @@ class WilcoxonResult:
     warnings: tuple[str, ...]
     n_received: int
     n_analyzed: int
+    plot_pairs: list[dict[str, object]] | None = None
+    plot_pairs_delta_convention: str = "after minus before"
     method: str = field(default="scipy_wilcoxon_signed_rank", init=False)
     method_version: str = field(default="1.0.0", init=False)
 
@@ -112,8 +119,9 @@ class KruskalWallisResult:
 
 def _bounded_vector(values: Iterable[float], *, name: str) -> np.ndarray:
     vector = finite_vector(values, name=name, minimum_size=2)
-    if vector.size > _MAX_OBSERVATIONS:
-        raise ValueError(f"{name} must contain at most {_MAX_OBSERVATIONS} values")
+    max_obs = effective_max_rows(_MAX_OBSERVATIONS)
+    if vector.size > max_obs:
+        raise ValueError(f"{name} must contain at most {max_obs} values")
     return vector
 
 
@@ -238,6 +246,31 @@ def _signed_rank_sums(
     return positive, negative
 
 
+def _parse_pair_labels(
+    pair_labels: Sequence[str] | np.ndarray | None, *, expected_length: int
+) -> list[str] | None:
+    if pair_labels is None:
+        return None
+    if isinstance(pair_labels, np.ndarray):
+        if pair_labels.ndim != 1:
+            raise ValueError("pair_labels must be a 1D sequence of nonempty strings")
+        items = pair_labels.tolist()
+    elif isinstance(pair_labels, Sequence) and not isinstance(
+        pair_labels, (str, bytes)
+    ):
+        items = list(pair_labels)
+    else:
+        raise ValueError("pair_labels must be a sequence of nonempty strings")
+    if len(items) != expected_length:
+        raise ValueError("pair_labels must have equal length to before and after")
+    parsed: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or item == "":
+            raise ValueError("pair_labels must contain nonempty string labels")
+        parsed.append(item)
+    return parsed
+
+
 def wilcoxon_signed_rank(
     before: Iterable[float],
     after: Iterable[float],
@@ -246,11 +279,15 @@ def wilcoxon_signed_rank(
     zero_method: str = "wilcox",
     method: str = "auto",
     alpha: float = 0.05,
+    pair_labels: Sequence[str] | np.ndarray | None = None,
 ) -> WilcoxonResult:
     first = _bounded_vector(before, name="before")
     second = _bounded_vector(after, name="after")
     if first.size != second.size:
         raise ValueError("before and after must have equal length")
+    parsed_pair_labels = _parse_pair_labels(
+        pair_labels, expected_length=int(first.size)
+    )
     if zero_method not in {"wilcox", "pratt"}:
         raise ValueError("zero_method must be one of: wilcox, pratt")
     requested_method = _method(method)
@@ -310,6 +347,26 @@ def wilcoxon_signed_rank(
         raise ValueError("signed-rank effect is undefined for the supplied differences")
     p_value = _truthful_p_value(float(result.pvalue), warnings)
     n_pairs = int(first.size)
+    if n_pairs <= _MAX_PLOT_PAIRS:
+        pair_indices = range(n_pairs)
+    else:
+        pair_indices = [
+            int(idx)
+            for idx in np.linspace(0, n_pairs - 1, _MAX_PLOT_PAIRS, dtype=np.int64)
+        ]
+    plot_pairs: list[dict[str, object]] = [
+        {
+            "label": (
+                parsed_pair_labels[idx]
+                if parsed_pair_labels is not None
+                else f"Pair {idx + 1}"
+            ),
+            "before": float(first[idx]),
+            "after": float(second[idx]),
+            "delta": float(second[idx] - first[idx]),
+        }
+        for idx in pair_indices
+    ]
     return WilcoxonResult(
         statistic=float(result.statistic),
         p_value=p_value,
@@ -329,6 +386,8 @@ def wilcoxon_signed_rank(
         warnings=tuple(warnings),
         n_received=n_pairs,
         n_analyzed=n_pairs,
+        plot_pairs=plot_pairs,
+        plot_pairs_delta_convention="after minus before",
     )
 
 

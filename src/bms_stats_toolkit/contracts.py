@@ -45,6 +45,20 @@ def validate_schema(schema: Mapping[str, Any], value: Any, *, path: str) -> None
         raise ValueError(f"{path} does not match the required value")
 
     expected = schema.get("type")
+    if isinstance(expected, list):
+        if value is None and "null" in expected:
+            return
+        non_null = [t for t in expected if t != "null"]
+        last_error: ValueError | None = None
+        for candidate_type in non_null:
+            try:
+                validate_schema({**schema, "type": candidate_type}, value, path=path)
+                return
+            except ValueError as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise ValueError(f"{path} has unsupported type")
     if expected == "object":
         if not isinstance(value, dict):
             raise ValueError(f"{path} must be an object")

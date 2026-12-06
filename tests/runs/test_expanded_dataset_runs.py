@@ -128,3 +128,108 @@ def test_all_expanded_methods_execute_and_rerun_from_immutable_dataset_roles(
             assert rerun_payload["status"] == "completed"
             assert rerun_payload["result"] == payload["result"]
             assert rerun_payload["rerun_of_run_id"] == payload["run_id"]
+
+
+def test_upgraded_tools_support_optional_dataset_bindings_and_reruns(
+    tmp_path: Path,
+) -> None:
+    records: list[dict[str, object]] = []
+    for idx in range(12):
+        grp = "cohort_a" if idx < 6 else "cohort_b"
+        shift = 3.0 if idx >= 6 else 0.0
+        records.append(
+            {
+                "item_id": f"item_{idx}",
+                "cohort": grp,
+                "f1": float(idx) * 0.4 + shift,
+                "f2": float(idx % 4) * 0.7 - shift * 0.5,
+                "f3": float((idx * 3) % 5) * 0.3 + shift * 0.2,
+                "before": 10.0 + idx * 0.5,
+                "after": 11.2 + idx * 0.55 + (0.4 if idx % 2 == 0 else -0.1),
+                "y_bin": 1 if idx >= 6 else 0,
+                "score_primary": 0.1 + idx * 0.075,
+                "score_alt": 0.15 + idx * 0.065 + (0.05 if idx >= 6 else -0.05),
+            }
+        )
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    with TestClient(create_app(settings=settings)) as client:
+        imported = client.post(
+            "/api/v1/datasets/import",
+            json={
+                "workspace_id": "ws_default",
+                "name": "Upgraded dataset bindings fixture",
+                "records": records,
+            },
+        )
+        assert imported.status_code == 201, imported.text
+        version_id = imported.json()["dataset_version_id"]
+        dataset = client.get(f"/api/v1/datasets/{version_id}").json()
+        cols = {item["display_name"]: item["column_id"] for item in dataset["columns"]}
+
+        # 1. PCA with optional sample_labels and group_labels bound to dataset columns
+        pca_run = client.post(
+            "/api/v1/runs",
+            json={
+                "schema_version": "1.0",
+                "workspace_id": "ws_default",
+                "dataset_version_id": version_id,
+                "tool_id": "multivariate.pca",
+                "variables": {
+                    "matrix": [cols["f1"], cols["f2"], cols["f3"]],
+                    "sample_labels": [cols["item_id"]],
+                    "group_labels": [cols["cohort"]],
+                },
+                "parameters": {"n_components": 2, "standardize": True},
+            },
+        )
+        assert pca_run.status_code == 200, pca_run.text
+        pca_res = pca_run.json()["result"]
+        assert pca_res["sample_labels"] == [f"item_{i}" for i in range(12)]
+        assert pca_res["group_labels"] == ["cohort_a"] * 6 + ["cohort_b"] * 6
+        assert len(pca_res["group_summaries"]) == 2
+        assert all(row["rx"] is not None for row in pca_res["group_summaries"])
+
+        # 2. Wilcoxon signed-rank with dataset-bound pair_labels
+        wilcox_run = client.post(
+            "/api/v1/runs",
+            json={
+                "schema_version": "1.0",
+                "workspace_id": "ws_default",
+                "dataset_version_id": version_id,
+                "tool_id": "inference.wilcoxon_signed_rank",
+                "variables": {
+                    "before": [cols["before"]],
+                    "after": [cols["after"]],
+                    "pair_labels": [cols["item_id"]],
+                },
+                "parameters": {"alternative": "two_sided"},
+            },
+        )
+        assert wilcox_run.status_code == 200, wilcox_run.text
+        wilcox_res = wilcox_run.json()["result"]
+        assert wilcox_res["sign_convention"] == "before minus after"
+        assert wilcox_res["plot_pairs_delta_convention"] == "after minus before"
+        assert len(wilcox_res["plot_pairs"]) == 12
+        assert wilcox_res["plot_pairs"][0]["label"] == "item_0"
+
+        # 3. Classification metrics with dataset-bound comparison_series
+        cls_run = client.post(
+            "/api/v1/runs",
+            json={
+                "schema_version": "1.0",
+                "workspace_id": "ws_default",
+                "dataset_version_id": version_id,
+                "tool_id": "ranking.classification_metrics",
+                "variables": {
+                    "labels": [cols["y_bin"]],
+                    "scores": [cols["score_primary"]],
+                    "comparison_series": [cols["score_alt"]],
+                },
+                "parameters": {},
+            },
+        )
+        assert cls_run.status_code == 200, cls_run.text
+        cls_res = cls_run.json()["result"]
+        assert cls_res["score_label"] == "score_primary"
+        assert len(cls_res["comparison_results"]) == 1
+        assert cls_res["comparison_results"][0]["label"] == "score_alt"

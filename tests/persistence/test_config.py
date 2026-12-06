@@ -35,11 +35,33 @@ def test_environment_settings_preserve_all_existing_limits(
 
     settings = get_settings()
 
-    assert settings.max_execution_body_bytes == 1_048_576
-    assert settings.max_upload_bytes == 104_857_600
+    assert settings.max_execution_body_bytes == 16_777_216
+
+    monkeypatch.setenv("BMS_STATS_MAX_EXECUTION_BODY_BYTES", "2097152")
+    overridden = get_settings()
+    assert overridden.max_execution_body_bytes == 2_097_152
+    monkeypatch.delenv("BMS_STATS_MAX_EXECUTION_BODY_BYTES")
+    assert settings.max_upload_bytes == 536_870_912
+    assert settings.max_import_rows == 5_000_000
+    assert settings.max_import_cells == 100_000_000
+    assert settings.max_columnar_rows == 5_000_000
+    assert settings.allowed_local_parquet_roots == ()
     assert settings.max_vector_items == MAX_VECTOR_ITEMS == 10_000
     assert settings.max_response_surface_rows == MAX_DESIGN_ROWS == 5_000
     assert settings.max_response_surface_factors == MAX_DESIGN_FACTORS == 8
+
+    monkeypatch.setenv("BMS_STATS_MAX_COLUMNAR_ROWS", "250000")
+    monkeypatch.setenv(
+        "BMS_STATS_ALLOWED_PARQUET_ROOTS", f"{tmp_path / 'a'}:{tmp_path / 'b'}"
+    )
+    overridden_col = get_settings()
+    assert overridden_col.max_columnar_rows == 250_000
+    assert overridden_col.allowed_local_parquet_roots == (
+        str((tmp_path / "a").resolve()),
+        str((tmp_path / "b").resolve()),
+    )
+    monkeypatch.delenv("BMS_STATS_MAX_COLUMNAR_ROWS")
+    monkeypatch.delenv("BMS_STATS_ALLOWED_PARQUET_ROOTS")
 
 
 def test_environment_settings_accept_exact_deployment_identity(

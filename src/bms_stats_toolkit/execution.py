@@ -7,7 +7,15 @@ from dataclasses import asdict, is_dataclass
 import math
 from typing import Any, Final
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
 from bms_stats_toolkit.expanded_contracts import EXPANDED_TOOL_CONTRACTS
+from bms_stats_toolkit.tools._validation import columnar_row_limit
+from bms_stats_toolkit.scientific_contracts import SCIENTIFIC_TOOL_CONTRACTS
+from bms_stats_toolkit.tools.descriptive.hierarchical import hierarchical_summary
+from bms_stats_toolkit.tools.descriptive.summary import descriptive_summary
 from bms_stats_toolkit.tools.doe.designs import generate_design
 from bms_stats_toolkit.tools.doe.response_surface import fit_quadratic_response_surface
 from bms_stats_toolkit.tools.inference.anova import (
@@ -15,6 +23,13 @@ from bms_stats_toolkit.tools.inference.anova import (
     one_way_anova,
     repeated_measures_anova,
 )
+from bms_stats_toolkit.tools.inference.categorical import (
+    binomial_exact,
+    hypergeometric_enrichment,
+    two_proportion_test,
+)
+from bms_stats_toolkit.tools.inference.correlation import correlation_matrix
+from bms_stats_toolkit.tools.inference.distributions import distribution_comparison
 from bms_stats_toolkit.tools.inference.multiplicity import adjust_p_values
 from bms_stats_toolkit.tools.inference.nonparametric import (
     kruskal_wallis,
@@ -27,6 +42,7 @@ from bms_stats_toolkit.tools.inference.resampling import (
 )
 from bms_stats_toolkit.tools.inference.t_tests import one_sample_t, paired_t, welch_t
 from bms_stats_toolkit.tools.models.linear import simple_ols
+from bms_stats_toolkit.tools.models.logistic import logistic_regression
 from bms_stats_toolkit.tools.models.mixed_linear import linear_mixed_effects
 from bms_stats_toolkit.tools.models.multiple_linear import multiple_ols
 from bms_stats_toolkit.tools.models.robust_linear import robust_linear
@@ -34,7 +50,13 @@ from bms_stats_toolkit.tools.quality.capability import (
     individuals_capability,
     process_capability,
 )
+from bms_stats_toolkit.tools.multivariate.ordination import distance_clustering, pca
 from bms_stats_toolkit.tools.quality.individuals_limits import individuals_limits
+from bms_stats_toolkit.tools.ranking.screening import (
+    classification_metrics,
+    pareto_front,
+)
+from bms_stats_toolkit.tools.timeseries.convergence import convergence_diagnostics
 
 
 MAX_VECTOR_ITEMS: Final = 10_000
@@ -67,11 +89,17 @@ def _object_schema(
 
 
 TOOL_HANDLERS: Final[Mapping[str, Callable[..., Any]]] = {
+    "descriptive.hierarchical_summary": hierarchical_summary,
+    "descriptive.summary": descriptive_summary,
     "doe.fit_quadratic_response_surface": fit_quadratic_response_surface,
     "doe.generate_design": generate_design,
     "inference.adjust_p_values": adjust_p_values,
+    "inference.binomial_exact": binomial_exact,
     "inference.bootstrap_interval": bootstrap_interval,
+    "inference.correlation_matrix": correlation_matrix,
+    "inference.distribution_comparison": distribution_comparison,
     "inference.factorial_anova": factorial_anova,
+    "inference.hypergeometric_enrichment": hypergeometric_enrichment,
     "inference.kruskal_wallis": kruskal_wallis,
     "inference.mann_whitney_u": mann_whitney_u,
     "inference.one_sample_t": one_sample_t,
@@ -79,15 +107,22 @@ TOOL_HANDLERS: Final[Mapping[str, Callable[..., Any]]] = {
     "inference.paired_t": paired_t,
     "inference.permutation_test": permutation_test,
     "inference.repeated_measures_anova": repeated_measures_anova,
+    "inference.two_proportion_test": two_proportion_test,
     "inference.welch_t": welch_t,
     "inference.wilcoxon_signed_rank": wilcoxon_signed_rank,
     "models.linear_mixed_effects": linear_mixed_effects,
+    "models.logistic_regression": logistic_regression,
     "models.multiple_ols": multiple_ols,
     "models.robust_linear": robust_linear,
     "models.simple_ols": simple_ols,
+    "multivariate.distance_clustering": distance_clustering,
+    "multivariate.pca": pca,
     "quality.individuals_capability": individuals_capability,
     "quality.individuals_limits": individuals_limits,
     "quality.process_capability": process_capability,
+    "ranking.classification_metrics": classification_metrics,
+    "ranking.pareto_front": pareto_front,
+    "timeseries.convergence_diagnostics": convergence_diagnostics,
 }
 
 TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
@@ -260,6 +295,7 @@ TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
         },
     },
     **EXPANDED_TOOL_CONTRACTS,
+    **SCIENTIFIC_TOOL_CONTRACTS,
 }
 
 
@@ -267,8 +303,338 @@ def tool_contract(tool_id: str) -> Mapping[str, Any] | None:
     return TOOL_CONTRACTS.get(tool_id)
 
 
-def _validate_json_value(schema: Mapping[str, Any], value: Any, *, path: str) -> None:
+_FIXED_QUADRATIC_CAP_TOOLS: Final[frozenset[str]] = frozenset(
+    {"multivariate.distance_clustering"}
+)
+_COLUMNAR_ROW_DATA_PATHS: Final[frozenset[str]] = frozenset(
+    {
+        "input.values",
+        "input.before",
+        "input.after",
+        "input.group1",
+        "input.group2",
+        "input.x_values",
+        "input.y_values",
+        "input.response",
+        "input.groups",
+        "input.subject_ids",
+        "input.within_levels",
+        "input.factor_a",
+        "input.factor_b",
+        "input.p_values",
+        "input.labels",
+        "input.scores",
+        "input.sample1",
+        "input.sample2",
+        "input.group_ids",
+        "input.sample_a",
+        "input.sample_b",
+        "input.counts_a",
+        "input.counts_b",
+        "input.y",
+        "input.times",
+        "input.matrix",
+        "input.x",
+        "input.rows",
+        "input.numeric_predictors",
+        "input.categorical_predictors",
+        "input.random_slope_predictors",
+        "input.design_rows",
+        "input.sample_labels",
+        "input.group_labels",
+        "input.pair_labels",
+    }
+)
+_MAX_PARETO_HIGHDIM_ROWS: Final = 10_000
+
+
+def _should_lift_max_items(
+    path: str, *, is_columnar: bool, preserve_max_items: bool
+) -> bool:
+    if not is_columnar or preserve_max_items:
+        return False
+    if path in _COLUMNAR_ROW_DATA_PATHS:
+        return True
+    if path.startswith("input.columns.") and path.count(".") == 2:
+        return True
+    if path.startswith("input.comparison_series.") and path.count(".") == 2:
+        return True
+    return False
+
+
+def _check_numeric_bounds_vectorized(
+    schema: Mapping[str, Any], min_val: float, max_val: float, *, path: str
+) -> None:
+    minimum = schema.get("minimum")
+    maximum = schema.get("maximum")
+    exclusive_minimum = schema.get("exclusiveMinimum")
+    exclusive_maximum = schema.get("exclusiveMaximum")
+    if minimum is not None and min_val < minimum:
+        raise ValueError(f"{path} must be at least {minimum}")
+    if maximum is not None and max_val > maximum:
+        raise ValueError(f"{path} must be at most {maximum}")
+    if exclusive_minimum is not None and min_val <= exclusive_minimum:
+        raise ValueError(f"{path} must be greater than {exclusive_minimum}")
+    if exclusive_maximum is not None and max_val >= exclusive_maximum:
+        raise ValueError(f"{path} must be less than {exclusive_maximum}")
+
+
+def _validate_item_ndarray(
+    item_schema: Mapping[str, Any],
+    arr: np.ndarray,
+    *,
+    path: str,
+) -> None:
+    expected = item_schema.get("type")
+    allowed_types = expected if isinstance(expected, list) else [expected]
+    allows_null = "null" in allowed_types
+    non_null = [t for t in allowed_types if t != "null"]
+    if "number" in non_null:
+        if arr.dtype == np.bool_ or np.issubdtype(arr.dtype, np.bool_):
+            raise ValueError(f"{path} must be a number")
+        if not np.issubdtype(arr.dtype, np.number):
+            raise ValueError(f"{path} must be a number")
+        if arr.size == 0:
+            return
+        if np.issubdtype(arr.dtype, np.floating):
+            if allows_null:
+                if bool(np.any(np.isinf(arr))):
+                    raise ValueError(
+                        f"{path} must be within the supported finite float range"
+                    )
+                finite_mask = np.isfinite(arr)
+                if bool(np.any(finite_mask)):
+                    _check_numeric_bounds_vectorized(
+                        item_schema,
+                        float(np.min(arr[finite_mask])),
+                        float(np.max(arr[finite_mask])),
+                        path=path,
+                    )
+            else:
+                if not bool(np.all(np.isfinite(arr))):
+                    raise ValueError(
+                        f"{path} must be within the supported finite float range"
+                    )
+                _check_numeric_bounds_vectorized(
+                    item_schema, float(np.min(arr)), float(np.max(arr)), path=path
+                )
+        else:
+            _check_numeric_bounds_vectorized(
+                item_schema, float(np.min(arr)), float(np.max(arr)), path=path
+            )
+        return
+    if "integer" in non_null:
+        if arr.dtype == np.bool_ or np.issubdtype(arr.dtype, np.bool_):
+            raise ValueError(f"{path} must be an integer")
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"{path} must be an integer")
+        if arr.size > 0:
+            _check_numeric_bounds_vectorized(
+                item_schema, float(np.min(arr)), float(np.max(arr)), path=path
+            )
+        return
+    if "string" in non_null:
+        if arr.dtype.kind not in ("U", "S"):
+            raise ValueError(f"{path} must be a string")
+        min_len = item_schema.get("minLength")
+        max_len = item_schema.get("maxLength")
+        if arr.size > 0 and (min_len is not None or max_len is not None):
+            lengths = np.char.str_len(arr)
+            if min_len is not None and int(np.min(lengths)) < min_len:
+                raise ValueError(f"{path} is too short")
+            if max_len is not None and int(np.max(lengths)) > max_len:
+                raise ValueError(f"{path} is too long")
+        return
+    raise ValueError(f"{path} has unsupported array item type")
+
+
+def _validate_arrow_array(
+    schema: Mapping[str, Any],
+    value: pa.Array | pa.ChunkedArray,
+    *,
+    path: str,
+    is_columnar: bool,
+    max_columnar_rows: int,
+    preserve_max_items: bool,
+) -> None:
+    n = len(value)
+    minimum = schema.get("minItems")
+    maximum = schema.get("maxItems")
+    if minimum is not None and n < minimum:
+        raise ValueError(f"{path} must contain at least {minimum} items")
+    effective_max = (
+        max(int(maximum), max_columnar_rows)
+        if maximum is not None
+        and _should_lift_max_items(
+            path, is_columnar=is_columnar, preserve_max_items=preserve_max_items
+        )
+        else maximum
+    )
+    if effective_max is not None and n > effective_max:
+        raise ValueError(f"{path} must contain at most {effective_max} items")
+    item_schema = schema.get("items")
+    if not isinstance(item_schema, Mapping):
+        return
+    expected = item_schema.get("type")
+    allowed_types = expected if isinstance(expected, list) else [expected]
+    allows_null = "null" in allowed_types
+    non_null = [t for t in allowed_types if t != "null"]
+    if not allows_null and value.null_count > 0:
+        raise ValueError(f"{path} must not contain null values")
+    if "number" in non_null:
+        if pa.types.is_boolean(value.type) or not (
+            pa.types.is_integer(value.type)
+            or pa.types.is_floating(value.type)
+            or pa.types.is_decimal(value.type)
+        ):
+            raise ValueError(f"{path} must be a number")
+        non_null_arr = pc.drop_null(value)
+        if len(non_null_arr) > 0:
+            if pa.types.is_floating(non_null_arr.type):
+                if not allows_null and not bool(
+                    pc.all(pc.is_finite(non_null_arr)).as_py()
+                ):
+                    raise ValueError(
+                        f"{path} must be within the supported finite float range"
+                    )
+                if allows_null and bool(pc.any(pc.is_inf(non_null_arr)).as_py()):
+                    raise ValueError(
+                        f"{path} must be within the supported finite float range"
+                    )
+            mm = pc.min_max(non_null_arr).as_py()
+            if (
+                mm is not None
+                and mm.get("min") is not None
+                and mm.get("max") is not None
+            ):
+                _check_numeric_bounds_vectorized(
+                    item_schema, float(mm["min"]), float(mm["max"]), path=path
+                )
+        return
+    if "integer" in non_null:
+        if pa.types.is_boolean(value.type) or not pa.types.is_integer(value.type):
+            raise ValueError(f"{path} must be an integer")
+        if n > 0:
+            mm = pc.min_max(value).as_py()
+            if (
+                mm is not None
+                and mm.get("min") is not None
+                and mm.get("max") is not None
+            ):
+                _check_numeric_bounds_vectorized(
+                    item_schema, float(mm["min"]), float(mm["max"]), path=path
+                )
+        return
+    if "string" in non_null:
+        if not (pa.types.is_string(value.type) or pa.types.is_large_string(value.type)):
+            raise ValueError(f"{path} must be a string")
+        min_len = item_schema.get("minLength")
+        max_len = item_schema.get("maxLength")
+        if n > 0 and (min_len is not None or max_len is not None):
+            lengths = pc.utf8_length(pc.drop_null(value))
+            mm = pc.min_max(lengths).as_py()
+            if mm is not None and mm.get("min") is not None:
+                if min_len is not None and int(mm["min"]) < min_len:
+                    raise ValueError(f"{path} is too short")
+                if max_len is not None and int(mm["max"]) > max_len:
+                    raise ValueError(f"{path} is too long")
+        return
+    raise ValueError(f"{path} has unsupported array item type")
+
+
+def _validate_ndarray(
+    schema: Mapping[str, Any],
+    value: np.ndarray,
+    *,
+    path: str,
+    is_columnar: bool,
+    max_columnar_rows: int,
+    preserve_max_items: bool,
+) -> None:
+    if value.ndim not in (1, 2):
+        raise ValueError(f"{path} must be a 1D or 2D array")
+    n_rows = int(value.shape[0])
+    minimum = schema.get("minItems")
+    maximum = schema.get("maxItems")
+    if minimum is not None and n_rows < minimum:
+        raise ValueError(f"{path} must contain at least {minimum} items")
+    effective_max = (
+        max(int(maximum), max_columnar_rows)
+        if maximum is not None
+        and _should_lift_max_items(
+            path, is_columnar=is_columnar, preserve_max_items=preserve_max_items
+        )
+        else maximum
+    )
+    if effective_max is not None and n_rows > effective_max:
+        raise ValueError(f"{path} must contain at most {effective_max} items")
+    item_schema = schema.get("items")
+    if not isinstance(item_schema, Mapping):
+        return
+    if value.ndim == 1:
+        _validate_item_ndarray(item_schema, value, path=path)
+        return
+    # 2D ndarray
+    n_cols = int(value.shape[1])
+    item_type = item_schema.get("type")
+    if item_type == "array":
+        inner_min = item_schema.get("minItems")
+        inner_max = item_schema.get("maxItems")
+        if inner_min is not None and n_cols < inner_min:
+            raise ValueError(f"{path} must contain at least {inner_min} columns")
+        if inner_max is not None and n_cols > inner_max:
+            raise ValueError(f"{path} must contain at most {inner_max} columns")
+        leaf_schema = item_schema.get("items")
+        if isinstance(leaf_schema, Mapping):
+            _validate_item_ndarray(leaf_schema, value, path=path)
+        return
+    if is_columnar and item_type == "object":
+        min_props = item_schema.get("minProperties")
+        max_props = item_schema.get("maxProperties")
+        if min_props is not None and n_cols < min_props:
+            raise ValueError(f"{path} must contain at least {min_props} fields")
+        if max_props is not None and n_cols > max_props:
+            label = "factors" if path == "input.design_rows" else "fields"
+            raise ValueError(f"{path} must contain at most {max_props} {label}")
+        leaf_schema = item_schema.get("additionalProperties")
+        if isinstance(leaf_schema, Mapping):
+            _validate_item_ndarray(leaf_schema, value, path=path)
+        return
+    raise ValueError(f"{path} must be a 1D array")
+
+
+def _validate_json_value(
+    schema: Mapping[str, Any],
+    value: Any,
+    *,
+    path: str,
+    is_columnar: bool = False,
+    max_columnar_rows: int = 5_000_000,
+    preserve_max_items: bool = False,
+) -> None:
     expected_type = schema.get("type")
+    if isinstance(expected_type, list):
+        if value is None and "null" in expected_type:
+            return
+        non_null_types = [t for t in expected_type if t != "null"]
+        last_error: ValueError | None = None
+        for candidate_type in non_null_types:
+            candidate_schema = {**schema, "type": candidate_type}
+            try:
+                _validate_json_value(
+                    candidate_schema,
+                    value,
+                    path=path,
+                    is_columnar=is_columnar,
+                    max_columnar_rows=max_columnar_rows,
+                    preserve_max_items=preserve_max_items,
+                )
+                return
+            except ValueError as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise ValueError(f"{path} has unsupported type")
     if expected_type == "object":
         if not isinstance(value, dict):
             raise ValueError(f"{path} must be an object")
@@ -291,24 +657,139 @@ def _validate_json_value(schema: Mapping[str, Any], value: Any, *, path: str) ->
         for key, item in value.items():
             child_schema = properties.get(key, additional)
             if isinstance(child_schema, Mapping):
-                _validate_json_value(child_schema, item, path=f"{path}.{key}")
+                _validate_json_value(
+                    child_schema,
+                    item,
+                    path=f"{path}.{key}",
+                    is_columnar=is_columnar,
+                    max_columnar_rows=max_columnar_rows,
+                    preserve_max_items=preserve_max_items,
+                )
         return
     if expected_type == "array":
+        if isinstance(value, (pa.Array, pa.ChunkedArray)):
+            _validate_arrow_array(
+                schema,
+                value,
+                path=path,
+                is_columnar=is_columnar,
+                max_columnar_rows=max_columnar_rows,
+                preserve_max_items=preserve_max_items,
+            )
+            return
+        if isinstance(value, np.ndarray):
+            _validate_ndarray(
+                schema,
+                value,
+                path=path,
+                is_columnar=is_columnar,
+                max_columnar_rows=max_columnar_rows,
+                preserve_max_items=preserve_max_items,
+            )
+            return
+        item_schema = schema.get("items")
+        if (
+            is_columnar
+            and isinstance(value, Mapping)
+            and isinstance(item_schema, Mapping)
+            and item_schema.get("type") == "object"
+        ):
+            min_props = item_schema.get("minProperties")
+            max_props = item_schema.get("maxProperties")
+            if min_props is not None and len(value) < min_props:
+                raise ValueError(f"{path} must contain at least {min_props} fields")
+            if max_props is not None and len(value) > max_props:
+                raise ValueError(f"{path} must contain at most {max_props} fields")
+            leaf_schema = item_schema.get("additionalProperties")
+            minimum = schema.get("minItems")
+            maximum = schema.get("maxItems")
+            effective_max = (
+                max(int(maximum), max_columnar_rows)
+                if maximum is not None
+                and _should_lift_max_items(
+                    path, is_columnar=is_columnar, preserve_max_items=preserve_max_items
+                )
+                else maximum
+            )
+            col_len: int | None = None
+            for col_key, col_val in value.items():
+                if not isinstance(col_key, str) or not col_key:
+                    raise ValueError(f"{path} column keys must be non-empty strings")
+                cur_len = len(col_val) if hasattr(col_val, "__len__") else -1
+                if cur_len < 0:
+                    raise ValueError(f"{path}.{col_key} must be an array")
+                if col_len is None:
+                    col_len = cur_len
+                elif cur_len != col_len:
+                    raise ValueError(f"{path} columns must have equal length")
+                if minimum is not None and cur_len < minimum:
+                    raise ValueError(f"{path} must contain at least {minimum} items")
+                if effective_max is not None and cur_len > effective_max:
+                    raise ValueError(
+                        f"{path} must contain at most {effective_max} items"
+                    )
+                if isinstance(leaf_schema, Mapping):
+                    col_schema = {
+                        "type": "array",
+                        "items": leaf_schema,
+                        "minItems": minimum if minimum is not None else 0,
+                        "maxItems": effective_max,
+                    }
+                    _validate_json_value(
+                        col_schema,
+                        col_val,
+                        path=f"{path}.{col_key}",
+                        is_columnar=is_columnar,
+                        max_columnar_rows=max_columnar_rows,
+                        preserve_max_items=preserve_max_items,
+                    )
+            return
         if not isinstance(value, list):
             raise ValueError(f"{path} must be an array")
         minimum = schema.get("minItems")
         maximum = schema.get("maxItems")
+        effective_max = (
+            max(int(maximum), max_columnar_rows)
+            if maximum is not None
+            and _should_lift_max_items(
+                path, is_columnar=is_columnar, preserve_max_items=preserve_max_items
+            )
+            else maximum
+        )
         if minimum is not None and len(value) < minimum:
             raise ValueError(f"{path} must contain at least {minimum} items")
-        if maximum is not None and len(value) > maximum:
-            raise ValueError(f"{path} must contain at most {maximum} items")
-        item_schema = schema.get("items")
+        if effective_max is not None and len(value) > effective_max:
+            raise ValueError(f"{path} must contain at most {effective_max} items")
         if isinstance(item_schema, Mapping):
+            if (
+                item_schema.get("type") == "string"
+                and "enum" not in item_schema
+                and len(value) > 1000
+            ):
+                min_len = item_schema.get("minLength")
+                max_len = item_schema.get("maxLength")
+                for index, item in enumerate(value):
+                    if not isinstance(item, str):
+                        raise ValueError(f"{path}[{index}] must be a string")
+                    if min_len is not None and len(item) < min_len:
+                        raise ValueError(f"{path}[{index}] is too short")
+                    if max_len is not None and len(item) > max_len:
+                        raise ValueError(f"{path}[{index}] is too long")
+                return
             for index, item in enumerate(value):
-                _validate_json_value(item_schema, item, path=f"{path}[{index}]")
+                _validate_json_value(
+                    item_schema,
+                    item,
+                    path=f"{path}[{index}]",
+                    is_columnar=is_columnar,
+                    max_columnar_rows=max_columnar_rows,
+                    preserve_max_items=preserve_max_items,
+                )
         return
     if expected_type == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, float, np.integer, np.floating)
+        ):
             raise ValueError(f"{path} must be a number")
         try:
             finite = math.isfinite(float(value))
@@ -319,7 +800,9 @@ def _validate_json_value(schema: Mapping[str, Any], value: Any, *, path: str) ->
         if not finite:
             raise ValueError(f"{path} must be within the supported finite float range")
     elif expected_type == "integer":
-        if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, np.integer)
+        ):
             raise ValueError(f"{path} must be an integer")
     elif expected_type == "string":
         if not isinstance(value, str):
@@ -330,7 +813,7 @@ def _validate_json_value(schema: Mapping[str, Any], value: Any, *, path: str) ->
             raise ValueError(f"{path} is too short")
         if maximum_length is not None and len(value) > maximum_length:
             raise ValueError(f"{path} is too long")
-    elif expected_type == "boolean" and not isinstance(value, bool):
+    elif expected_type == "boolean" and not isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{path} must be a boolean")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"{path} must be one of {schema['enum']}")
@@ -349,7 +832,7 @@ def _validate_json_value(schema: Mapping[str, Any], value: Any, *, path: str) ->
 
 
 def _validate_finite_output(value: Any, *, path: str) -> None:
-    if isinstance(value, float) and not math.isfinite(value):
+    if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
         raise ValueError(
             f"tool produced non-finite scientific output at {path}; input scale or variation is unsupported"
         )
@@ -361,16 +844,56 @@ def _validate_finite_output(value: Any, *, path: str) -> None:
             _validate_finite_output(item, path=f"{path}[{index}]")
 
 
-def validate_tool_request(tool_id: str, inputs: Mapping[str, Any]) -> None:
+def validate_tool_request(
+    tool_id: str,
+    inputs: Mapping[str, Any],
+    *,
+    is_columnar: bool = False,
+    max_columnar_rows: int = 5_000_000,
+) -> None:
     """Validate one allowlisted request without executing its numerical kernel."""
     contract = TOOL_CONTRACTS[tool_id]
-    _validate_json_value(contract["request_schema"], inputs, path="input")
+    preserve_max = tool_id in _FIXED_QUADRATIC_CAP_TOOLS
+    _validate_json_value(
+        contract["request_schema"],
+        inputs,
+        path="input",
+        is_columnar=is_columnar,
+        max_columnar_rows=max_columnar_rows,
+        preserve_max_items=preserve_max,
+    )
+    if tool_id == "ranking.pareto_front":
+        objectives = inputs.get("objectives")
+        rows = inputs.get("rows")
+        n_obj = len(objectives) if isinstance(objectives, (list, tuple)) else 0
+        if isinstance(rows, Mapping) and rows:
+            n_rows = len(next(iter(rows.values())))
+        elif isinstance(rows, (list, tuple)):
+            n_rows = len(rows)
+        else:
+            n_rows = 0
+        if n_obj > 2 and n_rows > _MAX_PARETO_HIGHDIM_ROWS:
+            raise ValueError(
+                f"input.rows must contain at most {_MAX_PARETO_HIGHDIM_ROWS} items when more than 2 objectives are specified"
+            )
 
 
-def execute_tool(tool_id: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
-    validate_tool_request(tool_id, inputs)
+def execute_tool(
+    tool_id: str,
+    inputs: Mapping[str, Any],
+    *,
+    is_columnar: bool = False,
+    max_columnar_rows: int = 5_000_000,
+) -> dict[str, Any]:
+    validate_tool_request(
+        tool_id,
+        inputs,
+        is_columnar=is_columnar,
+        max_columnar_rows=max_columnar_rows,
+    )
     handler = TOOL_HANDLERS[tool_id]
-    result = handler(**dict(inputs))
+    with columnar_row_limit(max_columnar_rows if is_columnar else None):
+        result = handler(**dict(inputs))
     if not is_dataclass(result) or isinstance(result, type):
         raise RuntimeError(f"registered tool {tool_id} returned an unsupported result")
     serialized = asdict(result)

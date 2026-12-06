@@ -48,14 +48,16 @@ class Settings:
     backup_root: Path = DEFAULT_BACKUP_ROOT
     source_revision: str = ""
     image_digest: str = ""
-    max_execution_body_bytes: int = 1_048_576
-    max_upload_bytes: int = 104_857_600
+    max_execution_body_bytes: int = 16_777_216
+    max_upload_bytes: int = 536_870_912
     max_vector_items: int = 10_000
     max_response_surface_rows: int = 5_000
     max_response_surface_factors: int = 8
-    max_import_rows: int = 250_000
+    max_import_rows: int = 5_000_000
     max_import_columns: int = 1_024
-    max_import_cells: int = 5_000_000
+    max_import_cells: int = 100_000_000
+    max_columnar_rows: int = 5_000_000
+    allowed_local_parquet_roots: tuple[str, ...] = ()
     max_cell_characters: int = 1_000_000
     max_json_nesting: int = 20
     max_decompressed_bytes: int = 536_870_912
@@ -160,6 +162,13 @@ def _integer_env(name: str, default: int) -> int:
     return value
 
 
+def _colon_paths_env(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name, "")
+    if not raw:
+        return ()
+    return tuple(part.strip() for part in raw.split(":") if part.strip())
+
+
 def get_settings() -> Settings:
     root = os.environ.get("BMS_STATS_STATE_ROOT", str(DEFAULT_STATE_ROOT))
     return Settings.from_root(
@@ -169,9 +178,9 @@ def get_settings() -> Settings:
         duckdb_path=os.environ.get("BMS_STATS_DUCKDB_PATH"),
         artifact_root=os.environ.get("BMS_STATS_ARTIFACT_ROOT"),
         max_execution_body_bytes=_integer_env(
-            "BMS_STATS_MAX_EXECUTION_BODY_BYTES", 1_048_576
+            "BMS_STATS_MAX_EXECUTION_BODY_BYTES", 16_777_216
         ),
-        max_upload_bytes=_integer_env("BMS_STATS_MAX_UPLOAD_BYTES", 104_857_600),
+        max_upload_bytes=_integer_env("BMS_STATS_MAX_UPLOAD_BYTES", 536_870_912),
         max_vector_items=_integer_env("BMS_STATS_MAX_VECTOR_ITEMS", 10_000),
         max_response_surface_rows=_integer_env(
             "BMS_STATS_MAX_RESPONSE_SURFACE_ROWS", 5_000
@@ -179,9 +188,11 @@ def get_settings() -> Settings:
         max_response_surface_factors=_integer_env(
             "BMS_STATS_MAX_RESPONSE_SURFACE_FACTORS", 8
         ),
-        max_import_rows=_integer_env("BMS_STATS_MAX_IMPORT_ROWS", 250_000),
+        max_import_rows=_integer_env("BMS_STATS_MAX_IMPORT_ROWS", 5_000_000),
         max_import_columns=_integer_env("BMS_STATS_MAX_IMPORT_COLUMNS", 1_024),
-        max_import_cells=_integer_env("BMS_STATS_MAX_IMPORT_CELLS", 5_000_000),
+        max_import_cells=_integer_env("BMS_STATS_MAX_IMPORT_CELLS", 100_000_000),
+        max_columnar_rows=_integer_env("BMS_STATS_MAX_COLUMNAR_ROWS", 5_000_000),
+        allowed_local_parquet_roots=_colon_paths_env("BMS_STATS_ALLOWED_PARQUET_ROOTS"),
         max_cell_characters=_integer_env("BMS_STATS_MAX_CELL_CHARACTERS", 1_000_000),
         max_json_nesting=_integer_env("BMS_STATS_MAX_JSON_NESTING", 20),
         max_decompressed_bytes=_integer_env(

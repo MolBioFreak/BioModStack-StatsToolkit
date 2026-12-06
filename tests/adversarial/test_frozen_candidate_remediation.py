@@ -97,6 +97,19 @@ def test_completion_verifies_every_run_owned_artifact(
     assert services.metadata.get_run(payload["run_id"])["status"] == payload["status"]
 
 
+def _wire_artifact_backed_analytics(
+    services: ServiceContainer, settings: Settings
+) -> None:
+    services.analytics.close()
+    backed = AnalyticsStore(settings.duckdb_path, artifact_store=services.artifacts)
+    services.analytics = backed
+    services.datasets.analytics = backed
+    services.runs.analytics = backed
+    services.reconciler.analytics = backed
+    services.recovery.analytics = backed
+    services.portable.analytics = backed
+
+
 def test_completion_recomputes_registered_relation_content(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -104,10 +117,23 @@ def test_completion_recomputes_registered_relation_content(
     original_finalize = services.metadata.finalize_run
 
     def corrupt_input(run_id: str, **kwargs: object) -> dict[str, object]:
-        relation = services.metadata.list_run_inputs(run_id)[0]["duckdb_relation_key"]
-        services.analytics._connection.sql(
-            f'UPDATE "{relation}" SET value=999 WHERE ordinal=0'
-        )
+        run_input = services.metadata.list_run_inputs(run_id)[0]
+        relation = run_input["duckdb_relation_key"]
+        mode = services.analytics._connection.execute(
+            "SELECT storage_mode FROM bms_run_input_registry WHERE relation_name=?",
+            [relation],
+        ).fetchone()[0]
+        if mode == "parquet_artifact":
+            artifact = services.metadata.get_artifact(
+                str(run_input["row_locator_artifact_id"])
+            )
+            assert artifact is not None
+            path = services.artifacts.root / artifact["relative_path"]
+            path.write_bytes(b"X" * int(artifact["size_bytes"]))
+        else:
+            services.analytics._connection.sql(
+                f'UPDATE "{relation}" SET value=999 WHERE ordinal=0'
+            )
         return original_finalize(run_id, **kwargs)
 
     monkeypatch.setattr(services.metadata, "finalize_run", corrupt_input)
@@ -123,6 +149,60 @@ def test_completion_recomputes_registered_relation_content(
     payload = response.json()
     assert payload["status"] in {"failed", "recovery_required"}
     assert services.metadata.get_run(payload["run_id"])["status"] == payload["status"]
+
+
+def test_artifact_backed_analytics_tamper_fails_completion_and_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    services = ServiceContainer.build(settings)
+    _wire_artifact_backed_analytics(services, settings)
+    original_finalize = services.metadata.finalize_run
+    observed: dict[str, object] = {}
+
+    def corrupt_backing_parquet(run_id: str, **kwargs: object) -> dict[str, object]:
+        run_input = services.metadata.list_run_inputs(run_id)[0]
+        relation = str(run_input["duckdb_relation_key"])
+        tables = {
+            str(row[0])
+            for row in services.analytics._connection.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema='main' AND table_type='BASE TABLE'"
+            ).fetchall()
+        }
+        observed["physical_run_tables"] = [
+            name for name in tables if name.startswith(("ri_", "ro_"))
+        ]
+        artifact = services.metadata.get_artifact(
+            str(run_input["row_locator_artifact_id"])
+        )
+        assert artifact is not None
+        path = services.artifacts.root / artifact["relative_path"]
+        path.write_bytes(b"X" * int(artifact["size_bytes"]))
+        observed["verify"] = services.analytics.verify_relation(
+            relation, expected_rows=int(run_input["item_count"])
+        )
+        return original_finalize(run_id, **kwargs)
+
+    monkeypatch.setattr(services.metadata, "finalize_run", corrupt_backing_parquet)
+    response = TestClient(
+        create_app(settings=settings, services=services),
+        raise_server_exceptions=False,
+    ).post(
+        "/api/v1/tools/inference.one_sample_t/execute",
+        json={"values": [9, 10, 11, 12], "population_mean": 10},
+    )
+
+    assert response.status_code == 500
+    payload = response.json()
+    assert payload["status"] in {"failed", "recovery_required"}
+    assert services.metadata.get_run(payload["run_id"])["status"] == payload["status"]
+    assert observed["physical_run_tables"] == []
+    verify = observed["verify"]
+    assert isinstance(verify, dict)
+    assert verify["ok"] is False
+    assert verify["reason"] == "relation_unavailable"
+    assert verify["mismatches"] == ["relation"]
 
 
 def test_closed_stores_fail_readiness_without_mutating_observational_capabilities(

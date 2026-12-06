@@ -18,8 +18,14 @@ jobs:
       - run: .venv/bin/ruff check .
       - run: .venv/bin/ruff format --check .
       - run: .venv/bin/pip-audit --strict
-      - run: docker compose -f compose.stats-toolkit.yml config --quiet
-      - run: docker build -f docker/stats-toolkit-api.Dockerfile -t bms-stats-toolkit-api:test .
+      - name: Build exact source and validate deployment config
+        env:
+          BMS_STATS_SOURCE_REVISION: ${{ github.sha }}
+        run: |
+          docker build --build-arg BMS_STATS_SOURCE_REVISION -f docker/stats-toolkit-api.Dockerfile -t bms-stats-toolkit-api:test .
+          export BMS_STATS_IMAGE_REFERENCE="$(docker image inspect --format '{{.Id}}' bms-stats-toolkit-api:test)"
+          export BMS_STATS_IMAGE_DIGEST="$BMS_STATS_IMAGE_REFERENCE"
+          docker compose -f compose.stats-toolkit.yml config --quiet
       - name: Generate and verify API SPDX SBOM
         run: |
           mkdir -p sbom
@@ -37,13 +43,20 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: "20.19.5"
+          node-version: "24"
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - run: npm ci
         working-directory: ui
       - run: npm test
         working-directory: ui
+      - name: Install isolated browser regression tooling
+        run: |
+          npm install --prefix "$RUNNER_TEMP/stats-browser" --no-save --package-lock=false playwright@1.58.2
+          "$RUNNER_TEMP/stats-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Verify native drafts across metadata refresh
+        working-directory: ui
+        run: STATS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/stats-browser/node_modules/playwright/index.mjs" npm run test:browser
       - run: npm run build
         working-directory: ui
       - run: docker build -f docker/stats-toolkit-web.Dockerfile -t bms-stats-toolkit-web:test .

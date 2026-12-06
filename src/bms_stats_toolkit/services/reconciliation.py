@@ -8,7 +8,10 @@ from typing import Any
 
 from bms_stats_toolkit.persistence.analytics import AnalyticsStore
 from bms_stats_toolkit.persistence.artifacts import ArtifactStore
-from bms_stats_toolkit.persistence.metadata import MetadataStore, canonical_json
+from bms_stats_toolkit.persistence.metadata import (
+    MetadataStore,
+    compact_summary_payload,
+)
 from bms_stats_toolkit.services.coordination import MutationGate
 
 
@@ -66,13 +69,14 @@ class ReconciliationService:
                         codes[code] = codes.get(code, 0) + 1
                 else:
                     finalized.append(run_id)
-            physical = set(self.artifacts.inventory())
             catalogued = {
                 str(item["relative_path"])
                 for item in self.metadata.list_all_artifacts()
             }
-            registered = set(self.analytics.registered_relations())
             referenced = self.metadata.relation_keys()
+            with self.artifacts.completion_guard():
+                physical = self.artifacts.list_relative_paths()
+            registered = set(self.analytics.registered_relations())
         return {
             "examined": len(candidates),
             "finalized": len(finalized),
@@ -95,51 +99,44 @@ class ReconciliationService:
         if len(results) != 1:
             raise RuntimeError("result_manifest_incomplete")
         result_receipt = results[0]
-        with self.artifacts.completion_guard(), self.analytics.completion_guard():
-            payload = self.artifacts.read_verified(result_receipt)
-            try:
-                envelope = json.loads(payload)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise RuntimeError("result_manifest_invalid") from exc
-            if (
-                not isinstance(envelope, dict)
-                or envelope.get("run_id") != run_id
-                or envelope.get("status") != "completed"
-                or not isinstance(envelope.get("population"), dict)
-                or not isinstance(envelope.get("result"), dict)
-            ):
-                raise RuntimeError("result_manifest_invalid")
-            population = envelope["population"]
-            warnings = envelope.get("warnings", [])
-            self.metadata.finalize_run(
-                run_id,
-                expected_revision=int(run["revision"]),
-                result_artifact_id=str(result_receipt["artifact_id"]),
-                result_hash=str(result_receipt["sha256"]),
-                artifact_verifier=self.artifacts.verify,
-                relation_verifier=lambda receipt: bool(
-                    self.analytics.verify_relation(
-                        str(receipt["duckdb_relation_key"]),
-                        expected_rows=int(receipt["item_count"]),
-                    )["ok"]
-                ),
-                actor="reconciler",
-                updates={
-                    "compact_summary_json": canonical_json(
-                        {
-                            key: value
-                            for key, value in envelope["result"].items()
-                            if not isinstance(value, list)
-                        }
-                    ),
-                    "completed_at": envelope.get("completed_at"),
-                    "rows_total": int(population.get("rows_total", 0)),
-                    "rows_used": int(population.get("rows_used", 0)),
-                    "rows_excluded": int(population.get("rows_excluded", 0)),
-                    "warning_count": len(warnings) if isinstance(warnings, list) else 0,
-                    "error_count": 0,
-                },
-            )
+        payload = self.artifacts.read_verified(result_receipt)
+        try:
+            envelope = json.loads(payload)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("result_manifest_invalid") from exc
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("run_id") != run_id
+            or envelope.get("status") != "completed"
+            or not isinstance(envelope.get("population"), dict)
+            or not isinstance(envelope.get("result"), dict)
+        ):
+            raise RuntimeError("result_manifest_invalid")
+        population = envelope["population"]
+        warnings = envelope.get("warnings", [])
+        self.metadata.finalize_run(
+            run_id,
+            expected_revision=int(run["revision"]),
+            result_artifact_id=str(result_receipt["artifact_id"]),
+            result_hash=str(result_receipt["sha256"]),
+            artifact_verifier=self.artifacts.verify,
+            relation_verifier=lambda receipt: bool(
+                self.analytics.verify_relation(
+                    str(receipt["duckdb_relation_key"]),
+                    expected_rows=int(receipt["item_count"]),
+                )["ok"]
+            ),
+            actor="reconciler",
+            updates={
+                "compact_summary_json": compact_summary_payload(envelope["result"]),
+                "completed_at": envelope.get("completed_at"),
+                "rows_total": int(population.get("rows_total", 0)),
+                "rows_used": int(population.get("rows_used", 0)),
+                "rows_excluded": int(population.get("rows_excluded", 0)),
+                "warning_count": len(warnings) if isinstance(warnings, list) else 0,
+                "error_count": 0,
+            },
+        )
 
     @staticmethod
     def _failure_code(exc: Exception) -> str:

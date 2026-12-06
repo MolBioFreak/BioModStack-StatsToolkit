@@ -6,10 +6,11 @@ a free-form query facility.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 import hashlib
 import json
+import math
 from importlib.resources import files
 from pathlib import Path
 import os
@@ -24,6 +25,8 @@ import uuid
 from bms_stats_toolkit.config import reject_symlink_components
 
 SCHEMA_VERSION = 4
+MAX_COMPACT_SUMMARY_BYTES = 8192
+MAX_COMPACT_SUMMARY_STRING_LEN = 256
 DEFAULT_WORKSPACE_ID = "ws_default"
 TERMINAL_STATUSES = {"completed", "rejected", "failed", "recovery_required"}
 UTC_BOUND_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
@@ -80,6 +83,29 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def compact_summary_payload(
+    result: Mapping[str, Any], *, max_bytes: int = MAX_COMPACT_SUMMARY_BYTES
+) -> str:
+    """Project scalar-only run summary fields bounded to max_bytes UTF-8."""
+    projected = {
+        str(key): value
+        for key, value in result.items()
+        if value is None
+        or isinstance(value, (bool, int))
+        or (isinstance(value, float) and math.isfinite(value))
+        or (isinstance(value, str) and len(value) <= MAX_COMPACT_SUMMARY_STRING_LEN)
+    }
+    encoded = canonical_json(projected)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    bounded: dict[str, Any] = {}
+    for key in sorted(projected):
+        candidate = {**bounded, key: projected[key]}
+        if len(canonical_json(candidate).encode("utf-8")) <= max_bytes:
+            bounded[key] = projected[key]
+    return canonical_json(bounded)
+
+
 def normalize_utc_bound(value: str, *, label: str) -> str:
     if not isinstance(value, str) or UTC_BOUND_PATTERN.fullmatch(value) is None:
         raise ValueError(f"{label} must be a strict UTC timestamp ending in Z")
@@ -97,6 +123,7 @@ class MetadataStore:
         requested = reject_symlink_components(path, label="SQLite path")
         self.application_version = application_version
         self._writer_lock = threading.RLock()
+        self._writer_connection: sqlite3.Connection | None = None
         requested.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         reject_symlink_components(requested, label="SQLite path")
         descriptor = os.open(
@@ -116,31 +143,80 @@ class MetadataStore:
         if readonly:
             connection = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
         else:
-            connection = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=5000")
-        if not readonly:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=FULL")
+            connection = sqlite3.connect(
+                self.path, timeout=5.0, isolation_level=None, check_same_thread=False
+            )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=5000")
+            if not readonly:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=FULL")
+        except Exception:
+            connection.close()
+            raise
         return connection
+
+    def _acquire_writer(self) -> sqlite3.Connection:
+        if self._writer_connection is None:
+            self._writer_connection = self._connect(readonly=False)
+        return self._writer_connection
+
+    def _reset_writer(self) -> None:
+        connection = self._writer_connection
+        self._writer_connection = None
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        """Close the persistent writer connection cleanly."""
+        with self._writer_lock:
+            self._reset_writer()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @contextmanager
+    def _read(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect(readonly=True)
+        try:
+            yield connection
+        finally:
+            connection.close()
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
         with self._writer_lock:
-            connection = self._connect()
+            connection = self._acquire_writer()
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 yield connection
                 connection.commit()
-            except Exception:
-                connection.rollback()
+            except sqlite3.DatabaseError:
+                try:
+                    if connection.in_transaction:
+                        connection.rollback()
+                except sqlite3.Error:
+                    pass
+                self._reset_writer()
                 raise
-            finally:
-                connection.close()
+            except Exception:
+                try:
+                    if connection.in_transaction:
+                        connection.rollback()
+                except sqlite3.Error:
+                    self._reset_writer()
+                raise
 
     def _migrate(self) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         if version > SCHEMA_VERSION:
             raise RuntimeError(
@@ -201,7 +277,7 @@ class MetadataStore:
             expected.append(
                 (version, name, hashlib.sha256(migration.encode()).hexdigest())
             )
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT version,name,sha256 FROM schema_migrations ORDER BY version"
             ).fetchall()
@@ -230,11 +306,11 @@ class MetadataStore:
 
     @property
     def schema_version(self) -> int:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def connection_policy(self) -> dict[str, Any]:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection:
             return {
                 "foreign_keys": int(
                     connection.execute("PRAGMA foreign_keys").fetchone()[0]
@@ -250,9 +326,33 @@ class MetadataStore:
                 ),
             }
 
+    def readiness_status(self) -> dict[str, Any]:
+        try:
+            with self._read() as connection:
+                probe = int(connection.execute("SELECT 1").fetchone()[0])
+                schema = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                ledger_rows = int(
+                    connection.execute(
+                        "SELECT count(*) FROM schema_migrations"
+                    ).fetchone()[0]
+                )
+        except (sqlite3.Error, OSError) as exc:
+            return {
+                "ok": False,
+                "reason": type(exc).__name__,
+            }
+        return {
+            "ok": (
+                probe == 1
+                and schema == SCHEMA_VERSION
+                and ledger_rows == len(self._migration_definitions())
+            ),
+            "schema_version": schema,
+        }
+
     def integrity_status(self) -> dict[str, Any]:
         """Verify the live metadata store without crossing the mutation boundary."""
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
             foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
             schema = int(connection.execute("PRAGMA user_version").fetchone()[0])
@@ -383,7 +483,7 @@ class MetadataStore:
         return result
 
     def get_workspace(self, workspace_id: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM workspaces WHERE workspace_id=?", (workspace_id,)
             ).fetchone()
@@ -393,7 +493,7 @@ class MetadataStore:
         self, *, offset: int = 0, limit: int = 100
     ) -> list[dict[str, Any]]:
         self._page(offset, limit)
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT * FROM workspaces ORDER BY created_at, workspace_id LIMIT ? OFFSET ?",
                 (limit, offset),
@@ -545,6 +645,19 @@ class MetadataStore:
         assert rejected is not None
         return rejected
 
+    @staticmethod
+    def _validate_compact_summary_json(value: Any) -> None:
+        if isinstance(value, str):
+            encoded_len = len(value.encode("utf-8"))
+        elif isinstance(value, (bytes, bytearray)):
+            encoded_len = len(value)
+        else:
+            raise ValueError("compact_summary_json must be a JSON string")
+        if encoded_len > MAX_COMPACT_SUMMARY_BYTES:
+            raise ValueError(
+                f"compact_summary_json exceeds {MAX_COMPACT_SUMMARY_BYTES} bytes"
+            )
+
     def transition_run(
         self,
         run_id: str,
@@ -596,6 +709,8 @@ class MetadataStore:
         values = dict(updates or {})
         if set(values) - safe_updates:
             raise ValueError("unsupported run update field")
+        if "compact_summary_json" in values:
+            self._validate_compact_summary_json(values["compact_summary_json"])
         if new_status == "running":
             values.setdefault("started_at", utc_now())
         elif new_status == "completed":
@@ -671,6 +786,8 @@ class MetadataStore:
         }
         if set(values) - safe_updates:
             raise ValueError("unsupported completion update field")
+        if "compact_summary_json" in values:
+            self._validate_compact_summary_json(values["compact_summary_json"])
         with self._write() as connection:
             run = connection.execute(
                 "SELECT * FROM runs WHERE run_id=?", (run_id,)
@@ -801,7 +918,7 @@ class MetadataStore:
         return completed
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM runs WHERE run_id=?", (run_id,)
             ).fetchone()
@@ -853,9 +970,12 @@ class MetadataStore:
             parameters.append(normalized_to)
         where = " WHERE " + " AND ".join(predicates) if predicates else ""
         parameters.extend([limit, offset])
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
-                f"SELECT * FROM runs{where} ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?",
+                f"SELECT run_id, workspace_id, dataset_version_id, rerun_of_run_id, tool_id, tool_version, kernel_module, kernel_callable, kernel_version, engine_package, engine_version, engine_method, schema_version, status, idempotency_key, canonical_request_hash, original_request_artifact_id, original_request_hash, normalized_request_artifact_id, normalized_request_hash, result_artifact_id, result_hash, error_artifact_id, error_hash, started_at, completed_at, failed_at, created_at, application_version, source_revision, image_digest, python_version, numpy_version, rows_total, rows_used, rows_excluded, warning_count, error_count, revision FROM runs "
+                f"WHERE run_id IN (SELECT run_id FROM runs{where} "
+                "ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?) "
+                "ORDER BY created_at DESC, run_id DESC",
                 parameters,
             ).fetchall()
         return [dict(row) for row in rows]
@@ -863,7 +983,7 @@ class MetadataStore:
     def list_nonterminal_runs_before(self, cutoff: str) -> list[dict[str, Any]]:
         """Return only stale active runs for the explicit reconciler owner."""
         placeholders = ",".join("?" for _ in TERMINAL_STATUSES)
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 f"SELECT * FROM runs WHERE status NOT IN ({placeholders}) "
                 "AND created_at < ? ORDER BY created_at,run_id LIMIT 500",
@@ -892,7 +1012,7 @@ class MetadataStore:
                 )
 
     def list_run_parameters(self, run_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT * FROM run_parameters WHERE run_id=? ORDER BY name", (run_id,)
             ).fetchall()
@@ -957,7 +1077,7 @@ class MetadataStore:
     def _list_owned(self, table: str, run_id: str, order: str) -> list[dict[str, Any]]:
         if table not in {"run_inputs", "run_outputs"}:
             raise ValueError("invalid owned table")
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 f"SELECT * FROM {table} WHERE run_id=? ORDER BY {order}", (run_id,)
             ).fetchall()
@@ -1022,14 +1142,14 @@ class MetadataStore:
         return result
 
     def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM artifacts WHERE artifact_id=?", (artifact_id,)
             ).fetchone()
         return self._row(row)
 
     def list_artifacts_for_run(self, run_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT * FROM artifacts WHERE run_id=? ORDER BY created_at, artifact_id",
                 (run_id,),
@@ -1037,7 +1157,7 @@ class MetadataStore:
         return [dict(row) for row in rows]
 
     def list_all_artifacts(self) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT * FROM artifacts ORDER BY relative_path,artifact_id"
             ).fetchall()
@@ -1059,7 +1179,7 @@ class MetadataStore:
             "import_operations",
             "audit_records",
         )
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             return {
                 table: int(
                     connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
@@ -1068,7 +1188,7 @@ class MetadataStore:
             }
 
     def relation_keys(self) -> set[str]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 """SELECT duckdb_relation_key FROM dataset_versions
                    WHERE duckdb_relation_key IS NOT NULL
@@ -1089,7 +1209,7 @@ class MetadataStore:
             )
 
     def get_idempotency(self, *, scope: str, key: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 """SELECT scope,idempotency_key,canonical_request_hash,run_id,
                           claim_status,created_at,expires_at
@@ -1218,7 +1338,7 @@ class MetadataStore:
         return self.get_import_operation(operation_id) or {}
 
     def get_import_operation(self, operation_id: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM import_operations WHERE import_operation_id=?",
                 (operation_id,),
@@ -1232,7 +1352,7 @@ class MetadataStore:
         where = "WHERE workspace_id=?" if workspace_id else ""
         parameters: list[Any] = [workspace_id] if workspace_id else []
         parameters.extend([limit, offset])
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 f"""SELECT * FROM import_operations {where}
                     ORDER BY created_at DESC,import_operation_id DESC LIMIT ? OFFSET ?""",
@@ -1358,7 +1478,7 @@ class MetadataStore:
         return self.get_artifact(str(artifact["artifact_id"])) or {}
 
     def list_import_artifacts(self, operation_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 """SELECT a.*,ia.stage FROM import_artifacts ia JOIN artifacts a
                    ON a.artifact_id=ia.artifact_id
@@ -1460,14 +1580,14 @@ class MetadataStore:
             )
 
     def get_source(self, source_id: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM sources WHERE source_id=?", (source_id,)
             ).fetchone()
         return self._row(row)
 
     def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM datasets WHERE dataset_id=?", (dataset_id,)
             ).fetchone()
@@ -1746,7 +1866,7 @@ class MetadataStore:
         )
 
     def get_dataset_version(self, version_id: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 """SELECT v.*,d.name FROM dataset_versions v
                    JOIN datasets d ON d.dataset_id=v.dataset_id
@@ -1760,7 +1880,7 @@ class MetadataStore:
         return result
 
     def list_columns(self, version_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT * FROM columns WHERE dataset_version_id=? ORDER BY source_ordinal",
                 (version_id,),
@@ -1768,7 +1888,7 @@ class MetadataStore:
         return [dict(row) for row in rows]
 
     def get_column_lineage(self, version_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 """SELECT * FROM column_lineage
                    WHERE child_dataset_version_id=?
@@ -1778,7 +1898,7 @@ class MetadataStore:
         return [dict(row) for row in rows]
 
     def get_row_lineage(self, version_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 """SELECT * FROM row_lineage
                    WHERE child_dataset_version_id=?
@@ -1794,7 +1914,7 @@ class MetadataStore:
         where = "WHERE v.workspace_id=?" if workspace_id else ""
         parameters: list[Any] = [workspace_id] if workspace_id else []
         parameters.extend([limit, offset])
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 f"""SELECT v.*,d.name FROM dataset_versions v JOIN datasets d
                     ON d.dataset_id=v.dataset_id {where}
@@ -1804,7 +1924,7 @@ class MetadataStore:
         return [dict(row) for row in rows]
 
     def list_run_events(self, run_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT * FROM run_events WHERE run_id=? ORDER BY created_at,event_id",
                 (run_id,),
@@ -1959,8 +2079,7 @@ class MetadataStore:
             ),
         }
         with self._writer_lock:
-            connection = self._connect(readonly=True)
-            try:
+            with self._read() as connection:
                 connection.execute("BEGIN")
                 tables = {
                     table: sorted(
@@ -1973,8 +2092,6 @@ class MetadataStore:
                     for table, (sql, parameters) in queries.items()
                 }
                 connection.commit()
-            finally:
-                connection.close()
         if len(tables["workspaces"]) != 1:
             raise KeyError("workspace does not exist")
         return {"schema_version": "1.0", "tables": tables}
@@ -2267,7 +2384,7 @@ class MetadataStore:
         }
 
     def list_workspace_exports(self, workspace_id: str) -> list[dict[str, Any]]:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT * FROM workspace_exports WHERE workspace_id=? "
                 "ORDER BY created_at,export_id",
@@ -2276,7 +2393,7 @@ class MetadataStore:
         return [dict(row) for row in rows]
 
     def get_portable_import_by_key(self, key: str) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM portable_imports WHERE idempotency_key=?", (key,)
             ).fetchone()
@@ -2285,7 +2402,7 @@ class MetadataStore:
     def get_portable_import_by_bundle(
         self, bundle_sha256: str
     ) -> dict[str, Any] | None:
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT * FROM portable_imports WHERE bundle_sha256=? "
                 "ORDER BY created_at LIMIT 1",
@@ -2298,7 +2415,7 @@ class MetadataStore:
         column = PORTABLE_ID_COLUMNS.get(entity_type)
         if column is None:
             raise ValueError("unknown portable durable identity class")
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 f"SELECT 1 FROM {entity_type} WHERE {column}=?", (durable_id,)
             ).fetchone()
@@ -2306,7 +2423,7 @@ class MetadataStore:
 
     def list_portable_id_mappings(self, import_id: str) -> list[dict[str, Any]]:
         """Expose source-to-target provenance for one completed portable import."""
-        with self._connect(readonly=True) as connection:
+        with self._read() as connection:
             rows = connection.execute(
                 "SELECT entity_type,source_id,target_id FROM portable_id_mappings "
                 "WHERE import_id=? ORDER BY entity_type,source_id",
@@ -2444,29 +2561,23 @@ class MetadataStore:
         os.close(descriptor)
         try:
             with self._writer_lock:
-                source = self._connect()
-                try:
-                    source.execute("PRAGMA wal_checkpoint(FULL)")
-                    with sqlite3.connect(staging) as backup:
-                        source.backup(backup)
-                        backup.execute("PRAGMA journal_mode=DELETE")
-                        if (
-                            backup.execute("PRAGMA integrity_check").fetchone()[0]
-                            != "ok"
-                        ):
-                            raise RuntimeError(
-                                "SQLite backup integrity verification failed"
-                            )
-                finally:
-                    source.close()
+                source = self._acquire_writer()
+                source.execute("PRAGMA wal_checkpoint(FULL)")
+                with closing(sqlite3.connect(staging)) as backup:
+                    source.backup(backup)
+                    backup.execute("PRAGMA journal_mode=DELETE")
+                    if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise RuntimeError(
+                            "SQLite backup integrity verification failed"
+                        )
             descriptor = os.open(staging, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             try:
                 os.fchmod(descriptor, 0o600)
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-            with sqlite3.connect(
-                f"file:{staging}?mode=ro&immutable=1", uri=True
+            with closing(
+                sqlite3.connect(f"file:{staging}?mode=ro&immutable=1", uri=True)
             ) as verify:
                 if verify.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise RuntimeError("SQLite backup integrity verification failed")

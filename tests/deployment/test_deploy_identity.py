@@ -150,6 +150,8 @@ def test_deployment_tool_builds_then_binds_exact_image_and_live_api(
     )
     up_index = next(index for index, args in enumerate(commands) if "up" in args)
     assert build_index < inspect_index < up_index
+    assert "--build-arg" in commands[build_index]
+    assert "BMS_STATS_SOURCE_REVISION" in commands[build_index]
     build = events[build_index]
     assert build["source_revision"] == SOURCE_REVISION
     assert build["image_reference"] == "bms-stats-toolkit-api:local"

@@ -45,6 +45,8 @@ services:
       BMS_STATS_DUCKDB_PATH: /var/lib/bms-stats-toolkit/stats-analytics.duckdb
       BMS_STATS_ARTIFACT_ROOT: /var/lib/bms-stats-toolkit/artifacts
       BMS_STATS_BACKUP_ROOT: /var/backups/bms-stats-toolkit
+      BMS_STATS_ALLOWED_PARQUET_ROOTS: ${BMS_STATS_ALLOWED_PARQUET_ROOTS:-}
+      TMPDIR: /var/lib/bms-stats-toolkit/.tmp
       BMS_STATS_SOURCE_REVISION: ${BMS_STATS_SOURCE_REVISION:?set exact lowercase 40-hex commit}
       BMS_STATS_IMAGE_DIGEST: ${BMS_STATS_IMAGE_DIGEST:?set exact sha256 image ID}
     volumes:
@@ -58,7 +60,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 5
-      start_period: 5s
+      start_period: 30s
 
   bms-stats-toolkit-web:
     build:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 
-REGISTRY_VERSION: Final = "1.1.0"
+REGISTRY_VERSION: Final = "1.3.0"
 
 
 def _tool(tool_id: str, summary: str, entrypoint: str) -> dict[str, str]:
@@ -19,6 +19,16 @@ def _tool(tool_id: str, summary: str, entrypoint: str) -> dict[str, str]:
 
 
 _TOOL_CAPABILITIES: Final = (
+    _tool(
+        "descriptive.hierarchical_summary",
+        "Compute two-level stratified summaries over an expected (outer, inner) grid",
+        "bms_stats_toolkit.tools.descriptive.hierarchical:hierarchical_summary",
+    ),
+    _tool(
+        "descriptive.summary",
+        "Compute batched per-column descriptive statistics (sample SD, type-7 quartiles, optional histogram)",
+        "bms_stats_toolkit.tools.descriptive.summary:descriptive_summary",
+    ),
     _tool(
         "doe.fit_quadratic_response_surface",
         "Fit a quadratic response-surface model",
@@ -35,14 +45,34 @@ _TOOL_CAPABILITIES: Final = (
         "bms_stats_toolkit.tools.inference.multiplicity:adjust_p_values",
     ),
     _tool(
+        "inference.binomial_exact",
+        "Run an exact binomial test with Clopper-Pearson confidence interval",
+        "bms_stats_toolkit.tools.inference.categorical:binomial_exact",
+    ),
+    _tool(
         "inference.bootstrap_interval",
         "Estimate a deterministic bootstrap confidence interval",
         "bms_stats_toolkit.tools.inference.resampling:bootstrap_interval",
     ),
     _tool(
+        "inference.correlation_matrix",
+        "Compute pairwise Pearson, Spearman, or Kendall correlation matrix with adjusted p-values",
+        "bms_stats_toolkit.tools.inference.correlation:correlation_matrix",
+    ),
+    _tool(
+        "inference.distribution_comparison",
+        "Compare continuous or discrete distributions via KS, Wasserstein, energy, JS, and KL divergence",
+        "bms_stats_toolkit.tools.inference.distributions:distribution_comparison",
+    ),
+    _tool(
         "inference.factorial_anova",
         "Run a bounded two-factor fixed-effects ANOVA",
         "bms_stats_toolkit.tools.inference.anova:factorial_anova",
+    ),
+    _tool(
+        "inference.hypergeometric_enrichment",
+        "Run an exact hypergeometric over- or under-representation enrichment test",
+        "bms_stats_toolkit.tools.inference.categorical:hypergeometric_enrichment",
     ),
     _tool(
         "inference.kruskal_wallis",
@@ -80,6 +110,11 @@ _TOOL_CAPABILITIES: Final = (
         "bms_stats_toolkit.tools.inference.anova:repeated_measures_anova",
     ),
     _tool(
+        "inference.two_proportion_test",
+        "Compare two proportions via exact Fisher test or pooled-proportion z-test",
+        "bms_stats_toolkit.tools.inference.categorical:two_proportion_test",
+    ),
+    _tool(
         "inference.welch_t",
         "Run a two-sample Welch t test",
         "bms_stats_toolkit.tools.inference.t_tests:welch_t",
@@ -93,6 +128,11 @@ _TOOL_CAPABILITIES: Final = (
         "models.linear_mixed_effects",
         "Fit a Gaussian random-intercept mixed-effects model",
         "bms_stats_toolkit.tools.models.mixed_linear:linear_mixed_effects",
+    ),
+    _tool(
+        "models.logistic_regression",
+        "Fit a binary logistic regression model with odds ratios and confidence intervals",
+        "bms_stats_toolkit.tools.models.logistic:logistic_regression",
     ),
     _tool(
         "models.multiple_ols",
@@ -110,6 +150,16 @@ _TOOL_CAPABILITIES: Final = (
         "bms_stats_toolkit.tools.models.linear:simple_ols",
     ),
     _tool(
+        "multivariate.distance_clustering",
+        "Cluster a symmetric distance matrix with hierarchical or DBSCAN, medoids, silhouette, and MDS",
+        "bms_stats_toolkit.tools.multivariate.ordination:distance_clustering",
+    ),
+    _tool(
+        "multivariate.pca",
+        "Compute sign-deterministic SVD principal component analysis scores and loadings",
+        "bms_stats_toolkit.tools.multivariate.ordination:pca",
+    ),
+    _tool(
         "quality.individuals_capability",
         "Calculate individuals capability using moving-range variation",
         "bms_stats_toolkit.tools.quality.capability:individuals_capability",
@@ -123,6 +173,21 @@ _TOOL_CAPABILITIES: Final = (
         "quality.process_capability",
         "Calculate process capability",
         "bms_stats_toolkit.tools.quality.capability:process_capability",
+    ),
+    _tool(
+        "ranking.classification_metrics",
+        "Compute ROC-AUC with DeLong CI, PR-AUC, Youden J, enrichment factors, and top-k recall",
+        "bms_stats_toolkit.tools.ranking.screening:classification_metrics",
+    ),
+    _tool(
+        "ranking.pareto_front",
+        "Compute non-dominated Pareto fronts, crowding distances, and weighted desirability",
+        "bms_stats_toolkit.tools.ranking.screening:pareto_front",
+    ),
+    _tool(
+        "timeseries.convergence_diagnostics",
+        "Compute autocorrelation time, Flyvbjerg-Petersen block SEM, Geweke z, changepoint, and drift",
+        "bms_stats_toolkit.tools.timeseries.convergence:convergence_diagnostics",
     ),
 )
 
