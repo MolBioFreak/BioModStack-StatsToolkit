@@ -1002,3 +1002,104 @@ def test_sqlite_publication_failure_compensates_duckdb_and_artifacts(
         assert after == before
     finally:
         target.close()
+
+
+def _artifact_backed_services(settings: Settings) -> ServiceContainer:
+    from bms_stats_toolkit.persistence.analytics import AnalyticsStore
+
+    services = ServiceContainer.build(settings)
+    services.analytics.close()
+    backed = AnalyticsStore(settings.duckdb_path, artifact_store=services.artifacts)
+    services.analytics = backed
+    services.datasets.analytics = backed
+    services.runs.analytics = backed
+    services.reconciler.analytics = backed
+    services.recovery.analytics = backed
+    services.portable.analytics = backed
+    return services
+
+
+def _physical_base_tables(services: ServiceContainer) -> set[str]:
+    return {
+        str(row[0])
+        for row in services.analytics._connection.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema='main' AND table_type='BASE TABLE'"
+        ).fetchall()
+    }
+
+
+def test_artifact_backed_workspace_bundle_roundtrip_creates_zero_physical_run_tables(
+    tmp_path: Path,
+) -> None:
+    source = _artifact_backed_services(settings_for(tmp_path / "source"))
+    try:
+        workspace_id, version_id, run_id = populated(source)
+        source_tables = _physical_base_tables(source)
+        assert not any(name.startswith(("ri_", "ro_")) for name in source_tables)
+        assert len(source_tables) == 4 + source.analytics.registry_status()["datasets"]
+
+        first = source.portable.export_workspace(workspace_id)
+        first_bytes = bundle_bytes(source, first["artifact_id"])
+        second = source.portable.export_workspace(workspace_id)
+        assert bundle_bytes(source, second["artifact_id"]) == first_bytes
+
+        members = tar_members(first_bytes)
+        manifest = json.loads(members["manifest.json"])
+        assert manifest["schema_version"] == "1.0"
+        relations_json = json.loads(members["metadata/relations.json"])
+        run_input_descriptors = [
+            item for item in relations_json if item["registry_type"] == "run_input"
+        ]
+        assert run_input_descriptors
+        for descriptor in run_input_descriptors:
+            assert "storage_mode" not in descriptor
+            assert "parquet_sha256" not in descriptor
+
+        self_imported = source.portable.import_workspace(
+            first_bytes, idempotency_key="artifact-backed-self-import"
+        )
+        assert self_imported["status"] == "completed"
+        assert self_imported["workspace_id"] != workspace_id
+        after_self_tables = _physical_base_tables(source)
+        assert not any(name.startswith(("ri_", "ro_")) for name in after_self_tables)
+        assert (
+            len(after_self_tables) == 4 + source.analytics.registry_status()["datasets"]
+        )
+        assert source.analytics.integrity_status()["ok"] is True
+    finally:
+        source.close()
+
+    target = _artifact_backed_services(settings_for(tmp_path / "target"))
+    try:
+        imported = target.portable.import_workspace(
+            first_bytes, idempotency_key="artifact-backed-roundtrip"
+        )
+        assert imported["status"] == "completed"
+        assert imported["workspace_id"] == workspace_id
+        target_tables = _physical_base_tables(target)
+        assert not any(name.startswith(("ri_", "ro_")) for name in target_tables)
+        assert len(target_tables) == 4 + target.analytics.registry_status()["datasets"]
+        assert target.analytics.integrity_status()["ok"] is True
+
+        non_artifact = int(
+            target.analytics._connection.execute(
+                "SELECT count(*) FROM bms_run_input_registry "
+                "WHERE storage_mode != 'parquet_artifact' OR parquet_sha256 IS NULL"
+            ).fetchone()[0]
+        ) + int(
+            target.analytics._connection.execute(
+                "SELECT count(*) FROM bms_run_output_registry "
+                "WHERE storage_mode != 'parquet_artifact' OR parquet_sha256 IS NULL"
+            ).fetchone()[0]
+        )
+        assert non_artifact == 0
+
+        for item in target.metadata.list_run_inputs(run_id):
+            rows = target.analytics.query_relation(
+                item["duckdb_relation_key"], limit=50
+            )
+            assert len(rows) == int(item["item_count"])
+        assert target.datasets.preview(version_id)["rows"]
+    finally:
+        target.close()

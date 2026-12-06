@@ -430,3 +430,176 @@ def test_admin_routes_are_private_bounded_and_accept_no_paths_sql_or_query(
             == 422
         )
         assert os.path.isabs(json.dumps(backup)) is False
+
+
+def test_reconcile_uses_list_relative_paths_without_hashing_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = settings_for(tmp_path)
+    services = ServiceContainer.build(settings)
+    try:
+        services.runs.execute(
+            {
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [1, 2, 3, 4], "population_mean": 2},
+            }
+        )
+        list_calls = 0
+        original_list = services.artifacts.list_relative_paths
+
+        def counted_list() -> set[str]:
+            nonlocal list_calls
+            list_calls += 1
+            return original_list()
+
+        def reject_inventory() -> dict[str, dict[str, object]]:
+            raise AssertionError("reconcile must not call artifacts.inventory()")
+
+        monkeypatch.setattr(services.artifacts, "inventory", reject_inventory)
+        monkeypatch.setattr(services.artifacts, "list_relative_paths", counted_list)
+
+        report = services.reconciler.reconcile()
+        assert list_calls == 1
+        assert report["orphan_inventory"]["artifact_objects"] == 0
+
+        orphan = settings.artifact_root / "sha256" / "ff" / ("f" * 64)
+        orphan.parent.mkdir(parents=True, exist_ok=True)
+        orphan.write_bytes(b"uncatalogued orphan")
+
+        second = services.reconciler.reconcile()
+        assert list_calls == 2
+        assert second["orphan_inventory"]["artifact_objects"] == 1
+    finally:
+        services.close()
+
+
+def test_streaming_backup_and_verify_preserve_tamper_detection_without_ram_buffering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = settings_for(tmp_path)
+    services = ServiceContainer.build(settings)
+    try:
+        services.runs.execute(
+            {
+                "workspace_id": "ws_default",
+                "tool_id": "inference.one_sample_t",
+                "inputs": {"values": [4, 5, 6, 7], "population_mean": 5},
+            }
+        )
+        # Publish a multi-chunk (>64 KiB) artifact to exercise streaming verification.
+        large_payload = b"0123456789abcdef" * (16 * 1024)
+        large_receipt = services.artifacts.put_bytes(
+            large_payload,
+            kind="streaming-backup-probe",
+            media_type="application/octet-stream",
+        )
+        services.metadata.register_artifact(large_receipt.as_record())
+
+        def reject_inventory() -> dict[str, dict[str, object]]:
+            raise AssertionError("create_backup must not call artifacts.inventory()")
+
+        def reject_live_analytics_integrity() -> dict[str, object]:
+            raise AssertionError(
+                "create_backup must not run live analytics.integrity_status()"
+            )
+
+        read_bytes_paths: list[str] = []
+        original_read_bytes = RecoveryService._read_bytes
+
+        def traced_read_bytes(root_fd: int, relative: str) -> tuple[bytes, int]:
+            read_bytes_paths.append(relative)
+            return original_read_bytes(root_fd, relative)
+
+        verify_saw_released_snapshot = False
+        original_verify = services.recovery.verify_backup
+
+        def traced_verify(backup_id: str) -> dict[str, object]:
+            nonlocal verify_saw_released_snapshot
+            with ThreadPoolExecutor(max_workers=1) as pool:
+
+                def probe_mutation_gate() -> bool:
+                    with services.coordination.mutation():
+                        return True
+
+                verify_saw_released_snapshot = pool.submit(probe_mutation_gate).result(
+                    timeout=2
+                )
+            return original_verify(backup_id)
+
+        monkeypatch.setattr(services.artifacts, "inventory", reject_inventory)
+        monkeypatch.setattr(
+            services.analytics, "integrity_status", reject_live_analytics_integrity
+        )
+        monkeypatch.setattr(
+            RecoveryService, "_read_bytes", staticmethod(traced_read_bytes)
+        )
+        monkeypatch.setattr(services.recovery, "verify_backup", traced_verify)
+
+        backup = services.recovery.create_backup()
+        assert set(backup) == {"backup_id", "status", "summary"}
+        assert backup["status"] == "verified"
+        assert verify_saw_released_snapshot is True
+        assert set(read_bytes_paths) <= {"manifest.json", "manifest.sha256"}
+
+        # Verify _verify_package_fd returns manifest dict only (no buffered payloads).
+        package_fd = services.recovery._open_package(backup["backup_id"])
+        try:
+            manifest = services.recovery._verify_package_fd(
+                package_fd, expected_id=backup["backup_id"]
+            )
+            assert isinstance(manifest, dict)
+            assert manifest["backup_id"] == backup["backup_id"]
+        finally:
+            os.close(package_fd)
+
+        # Same-size mid-file tamper in sealed backup must be caught by streaming verify.
+        sealed_large = (
+            settings.backup_root
+            / backup["backup_id"]
+            / "artifacts"
+            / large_receipt.relative_path
+        )
+        tampered = bytearray(sealed_large.read_bytes())
+        tampered[len(tampered) // 2] ^= 0xFF
+        sealed_large.write_bytes(bytes(tampered))
+        with pytest.raises(RuntimeError, match="backup file verification failed"):
+            original_verify(backup["backup_id"])
+
+        # Live same-size tamper must fail both streaming fallback and simulated reflink
+        # without leaving an unverified backup directory published.
+        live_large = settings.artifact_root / large_receipt.relative_path
+        live_tampered = bytearray(live_large.read_bytes())
+        live_tampered[len(live_tampered) // 2] ^= 0xFF
+        live_large.write_bytes(bytes(live_tampered))
+        before_packages = sorted(p.name for p in settings.backup_root.iterdir())
+
+        # Explicitly exercise both streaming-fallback tamper detection and reflink +
+        # post-snapshot verification tamper detection regardless of host filesystem.
+        with monkeypatch.context() as fallback_patch:
+            fallback_patch.setattr(
+                RecoveryService,
+                "_try_reflink",
+                staticmethod(lambda src_fd, dst_fd: False),
+            )
+            with pytest.raises(
+                RuntimeError, match="artifact integrity verification failed"
+            ):
+                services.recovery.create_backup()
+        assert sorted(p.name for p in settings.backup_root.iterdir()) == before_packages
+
+        def fake_reflink(src_fd: int, dst_fd: int) -> bool:
+            os.lseek(src_fd, 0, os.SEEK_SET)
+            while chunk := os.read(src_fd, 64 * 1024):
+                os.write(dst_fd, chunk)
+            return True
+
+        with monkeypatch.context() as reflink_patch:
+            reflink_patch.setattr(
+                RecoveryService, "_try_reflink", staticmethod(fake_reflink)
+            )
+            with pytest.raises(RuntimeError, match="backup file verification failed"):
+                services.recovery.create_backup()
+        assert sorted(p.name for p in settings.backup_root.iterdir()) == before_packages
+    finally:
+        services.close()

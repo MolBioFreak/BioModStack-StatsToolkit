@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -10,8 +11,14 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 from typing import Any, Mapping
 import uuid
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import duckdb
 
@@ -32,6 +39,33 @@ _UPGRADE_BACKUP_ID = re.compile(r"^upgrade_[0-9a-f]{32}$")
 _SAFE_PART = re.compile(r"^[A-Za-z0-9._-]+$")
 _RETAINED_ARTIFACT_STATES = frozenset({"present", "quarantined"})
 _SQLITE_INTEGER_MAX = (1 << 63) - 1
+_STREAM_CHUNK_BYTES = 64 * 1024
+_LIBC_SYNCFS = None
+_LIBC_SYNCFS_LOADED = False
+
+
+def _sync_filesystem(fd: int) -> bool:
+    """Flush all dirty data and metadata on the filesystem containing fd."""
+    global _LIBC_SYNCFS, _LIBC_SYNCFS_LOADED
+    if not sys.platform.startswith("linux"):
+        return False
+    if not _LIBC_SYNCFS_LOADED:
+        _LIBC_SYNCFS_LOADED = True
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = getattr(libc, "syncfs", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_int]
+                fn.restype = ctypes.c_int
+                _LIBC_SYNCFS = fn
+        except OSError:
+            _LIBC_SYNCFS = None
+    if _LIBC_SYNCFS is None:
+        return False
+    return int(_LIBC_SYNCFS(int(fd))) == 0
+
+
+_FICLONE = 0x40049409
 
 
 class RecoveryService:
@@ -110,14 +144,17 @@ class RecoveryService:
         return tuple(path.parts)
 
     @staticmethod
-    def _open_dir_chain(root_fd: int, parts: tuple[str, ...], *, create: bool) -> int:
+    def _open_dir_chain(
+        root_fd: int, parts: tuple[str, ...], *, create: bool, sync: bool = True
+    ) -> int:
         current = os.dup(root_fd)
         try:
             for part in parts:
                 if create:
                     try:
                         os.mkdir(part, 0o700, dir_fd=current)
-                        os.fsync(current)
+                        if sync:
+                            os.fsync(current)
                     except FileExistsError:
                         pass
                 child = os.open(
@@ -221,13 +258,211 @@ class RecoveryService:
             os.close(scan_fd)
         return files, directories
 
-    @staticmethod
-    def _file_record(path: str, payload: bytes, mode: int) -> dict[str, Any]:
+    @classmethod
+    def _stream_hash_file(cls, root_fd: int, relative: str) -> tuple[str, int, int]:
+        parts = cls._parts(relative)
+        parent_fd = cls._open_dir_chain(root_fd, parts[:-1], create=False)
+        try:
+            descriptor = os.open(
+                parts[-1],
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+            try:
+                metadata = os.fstat(descriptor)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    raise RuntimeError("backup contains an unsafe file")
+                digest = hashlib.sha256()
+                size = 0
+                while chunk := os.read(descriptor, _STREAM_CHUNK_BYTES):
+                    digest.update(chunk)
+                    size += len(chunk)
+                return digest.hexdigest(), size, stat.S_IMODE(metadata.st_mode)
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(parent_fd)
+
+    @classmethod
+    def _stream_file_record(cls, root_fd: int, relative: str) -> dict[str, Any]:
+        digest, size, mode = cls._stream_hash_file(root_fd, relative)
         return {
-            "path": path,
-            "sha256": hashlib.sha256(payload).hexdigest(),
-            "size": len(payload),
+            "path": relative,
+            "sha256": digest,
+            "size": size,
             "mode": mode,
+        }
+
+    @staticmethod
+    def _try_reflink(src_fd: int, dst_fd: int) -> bool:
+        if fcntl is None or sys.platform != "linux":
+            return False
+        try:
+            fcntl.ioctl(dst_fd, _FICLONE, src_fd)
+        except OSError:
+            return False
+        return True
+
+    @classmethod
+    def _copy_verified_member(
+        cls,
+        src_root_fd: int,
+        dst_root_fd: int,
+        relative: str,
+        *,
+        expected_sha256: str,
+        expected_size: int,
+        expected_mode: int,
+        sync: bool = True,
+    ) -> None:
+        parts = cls._parts(relative)
+        src_parent_fd = cls._open_dir_chain(src_root_fd, parts[:-1], create=False)
+        try:
+            src_fd = os.open(
+                parts[-1],
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=src_parent_fd,
+            )
+            try:
+                src_meta = os.fstat(src_fd)
+                if (
+                    not stat.S_ISREG(src_meta.st_mode)
+                    or src_meta.st_nlink != 1
+                    or stat.S_IMODE(src_meta.st_mode) != expected_mode
+                    or expected_mode & 0o077
+                ):
+                    raise RuntimeError("backup file verification failed")
+                dst_parent_fd = cls._open_dir_chain(
+                    dst_root_fd, parts[:-1], create=True, sync=sync
+                )
+                try:
+                    dst_fd = os.open(
+                        parts[-1],
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        expected_mode,
+                        dir_fd=dst_parent_fd,
+                    )
+                    try:
+                        digest = hashlib.sha256()
+                        size = 0
+                        while chunk := os.read(src_fd, _STREAM_CHUNK_BYTES):
+                            digest.update(chunk)
+                            size += len(chunk)
+                            view = memoryview(chunk)
+                            while view:
+                                view = view[os.write(dst_fd, view) :]
+                        if (
+                            size != expected_size
+                            or digest.hexdigest() != expected_sha256
+                        ):
+                            raise RuntimeError("backup file verification failed")
+                        os.fchmod(dst_fd, expected_mode)
+                        if sync:
+                            os.fsync(dst_fd)
+                    finally:
+                        os.close(dst_fd)
+                    if sync:
+                        os.fsync(dst_parent_fd)
+                finally:
+                    os.close(dst_parent_fd)
+            finally:
+                os.close(src_fd)
+        finally:
+            os.close(src_parent_fd)
+
+    def _copy_artifact_to_staging(
+        self,
+        *,
+        relative: str,
+        expected_sha256: str,
+        expected_size: int,
+        staging_fd: int,
+        sync: bool = True,
+    ) -> dict[str, Any]:
+        parts = self._parts(relative)
+        dst_relative = f"artifacts/{relative}"
+        dst_parts = self._parts(dst_relative)
+        src_parent_fd = self._open_dir_chain(
+            self.artifacts._root_fd, parts[:-1], create=False
+        )
+        try:
+            src_fd = os.open(
+                parts[-1],
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=src_parent_fd,
+            )
+            try:
+                src_meta = os.fstat(src_fd)
+                if not stat.S_ISREG(src_meta.st_mode) or src_meta.st_nlink != 1:
+                    raise RuntimeError("artifact object is unsafe")
+                if src_meta.st_size != expected_size:
+                    raise RuntimeError("artifact size verification failed")
+                dst_parent_fd = self._open_dir_chain(
+                    staging_fd, dst_parts[:-1], create=True, sync=sync
+                )
+                try:
+                    dst_fd = os.open(
+                        dst_parts[-1],
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                        dir_fd=dst_parent_fd,
+                    )
+                    try:
+                        if self._try_reflink(src_fd, dst_fd):
+                            os.fchmod(dst_fd, 0o600)
+                            if sync:
+                                os.fsync(dst_fd)
+                            dst_meta = os.fstat(dst_fd)
+                            if (
+                                not stat.S_ISREG(dst_meta.st_mode)
+                                or dst_meta.st_nlink != 1
+                                or dst_meta.st_size != expected_size
+                            ):
+                                raise RuntimeError(
+                                    "backup artifact reflink verification failed"
+                                )
+                        else:
+                            os.ftruncate(dst_fd, 0)
+                            os.lseek(dst_fd, 0, os.SEEK_SET)
+                            os.lseek(src_fd, 0, os.SEEK_SET)
+                            digest = hashlib.sha256()
+                            size = 0
+                            while chunk := os.read(src_fd, _STREAM_CHUNK_BYTES):
+                                digest.update(chunk)
+                                size += len(chunk)
+                                view = memoryview(chunk)
+                                while view:
+                                    view = view[os.write(dst_fd, view) :]
+                            if size != expected_size:
+                                raise RuntimeError("artifact size verification failed")
+                            if digest.hexdigest() != expected_sha256:
+                                raise RuntimeError(
+                                    "artifact integrity verification failed"
+                                )
+                            os.fchmod(dst_fd, 0o600)
+                            if sync:
+                                os.fsync(dst_fd)
+                    finally:
+                        os.close(dst_fd)
+                    if sync:
+                        os.fsync(dst_parent_fd)
+                finally:
+                    os.close(dst_parent_fd)
+            finally:
+                os.close(src_fd)
+        finally:
+            os.close(src_parent_fd)
+        return {
+            "path": dst_relative,
+            "sha256": expected_sha256,
+            "size": expected_size,
+            "mode": 0o600,
         }
 
     @classmethod
@@ -282,6 +517,218 @@ class RecoveryService:
         cls._parts(relative)
         return relative, digest, size, availability, immutable
 
+    def _verify_sealed_backup_stores(
+        self, backup_id: str, manifest: Mapping[str, Any]
+    ) -> None:
+        package_fd = self._open_package(backup_id)
+        try:
+            root = f"/proc/self/fd/{package_fd}"
+            sqlite_path = f"{root}/stats-metadata.sqlite3"
+            connection = sqlite3.connect(
+                f"file:{sqlite_path}?mode=ro&immutable=1", uri=True
+            )
+            try:
+                integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+                foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
+                schema = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                counts = {
+                    key: int(
+                        connection.execute(
+                            f'SELECT count(*) FROM "{key.replace(chr(34), chr(34) * 2)}"'
+                        ).fetchone()[0]
+                    )
+                    for key in manifest["table_counts"]
+                }
+            finally:
+                connection.close()
+            if (
+                integrity != "ok"
+                or foreign_keys
+                or schema != manifest["schemas"]["sqlite"]
+                or counts != manifest["table_counts"]
+            ):
+                raise RuntimeError("backup SQLite integrity verification failed")
+
+            manifest_paths = {str(item["path"]) for item in manifest["files"]}
+            analytical = duckdb.connect(
+                f"{root}/stats-analytics.duckdb",
+                read_only=True,
+                config={"enable_external_access": "false"},
+            )
+            try:
+                probe = int(analytical.sql("SELECT 1").fetchone()[0])
+                version_rows = analytical.sql(
+                    "SELECT version FROM bms_schema_version ORDER BY version"
+                ).fetchall()
+                required_tables = {
+                    "bms_dataset_registry",
+                    "bms_run_input_registry",
+                    "bms_run_output_registry",
+                    "bms_schema_version",
+                }
+                tables = {
+                    str(row[0])
+                    for row in analytical.execute(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema='main'"
+                    ).fetchall()
+                }
+                if (
+                    probe != 1
+                    or version_rows != [(manifest["schemas"]["duckdb"],)]
+                    or not (required_tables <= tables)
+                ):
+                    raise RuntimeError("backup DuckDB integrity verification failed")
+
+                dataset_rows = analytical.sql(
+                    "SELECT dataset_version_id,relation_name,row_count,parquet_sha256 "
+                    "FROM bms_dataset_registry"
+                ).fetchall()
+                ri_cols = {
+                    str(col_row[0])
+                    for col_row in analytical.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema='main' AND table_name='bms_run_input_registry'"
+                    ).fetchall()
+                }
+                if {"storage_mode", "parquet_sha256"} <= ri_cols:
+                    input_rows = analytical.sql(
+                        "SELECT relation_name,item_count,source_dataset_version_id,"
+                        "parquet_sha256,storage_mode FROM bms_run_input_registry"
+                    ).fetchall()
+                else:
+                    input_rows = [
+                        (r[0], r[1], r[2], None, "table")
+                        for r in analytical.sql(
+                            "SELECT relation_name,item_count,source_dataset_version_id "
+                            "FROM bms_run_input_registry"
+                        ).fetchall()
+                    ]
+                ro_cols = {
+                    str(col_row[0])
+                    for col_row in analytical.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema='main' AND table_name='bms_run_output_registry'"
+                    ).fetchall()
+                }
+                if "storage_mode" in ro_cols:
+                    output_rows = analytical.sql(
+                        "SELECT relation_name,item_count,parquet_sha256,storage_mode "
+                        "FROM bms_run_output_registry"
+                    ).fetchall()
+                else:
+                    output_rows = [
+                        (r[0], r[1], r[2], "table")
+                        for r in analytical.sql(
+                            "SELECT relation_name,item_count,parquet_sha256 "
+                            "FROM bms_run_output_registry"
+                        ).fetchall()
+                    ]
+                relations = {
+                    "datasets": len(dataset_rows),
+                    "run_inputs": len(input_rows),
+                    "run_outputs": len(output_rows),
+                    "schema_version": ANALYTICS_SCHEMA_VERSION,
+                }
+                if relations != manifest["relations"]:
+                    raise RuntimeError("backup DuckDB relation counts differ")
+
+                dataset_ids = {str(row[0]) for row in dataset_rows}
+                for _, relation_name, row_count, parquet_sha256 in dataset_rows:
+                    name = str(relation_name)
+                    if name in tables:
+                        quoted = name.replace(chr(34), chr(34) * 2)
+                        actual = int(
+                            analytical.execute(
+                                f'SELECT count(*) FROM "{quoted}"'
+                            ).fetchone()[0]
+                        )
+                        if actual != int(row_count):
+                            raise RuntimeError(
+                                "backup DuckDB dataset relation verification failed"
+                            )
+                    else:
+                        digest = str(parquet_sha256 or "")
+                        if (
+                            len(digest) != 64
+                            or f"artifacts/sha256/{digest[:2]}/{digest}"
+                            not in manifest_paths
+                        ):
+                            raise RuntimeError(
+                                "backup DuckDB dataset artifact verification failed"
+                            )
+                for (
+                    relation_name,
+                    item_count,
+                    source_dataset_id,
+                    parquet_sha256,
+                    storage_mode,
+                ) in input_rows:
+                    name = str(relation_name)
+                    mode = str(storage_mode or "table")
+                    if mode == "parquet_artifact":
+                        digest = str(parquet_sha256 or "")
+                        if (
+                            len(digest) != 64
+                            or f"artifacts/sha256/{digest[:2]}/{digest}"
+                            not in manifest_paths
+                        ):
+                            raise RuntimeError(
+                                "backup DuckDB run input artifact verification failed"
+                            )
+                    elif name in tables:
+                        quoted = name.replace(chr(34), chr(34) * 2)
+                        actual = int(
+                            analytical.execute(
+                                f'SELECT count(*) FROM "{quoted}"'
+                            ).fetchone()[0]
+                        )
+                        if actual != int(item_count):
+                            raise RuntimeError(
+                                "backup DuckDB run input relation verification failed"
+                            )
+                    elif str(source_dataset_id or "") not in dataset_ids:
+                        raise RuntimeError(
+                            "backup DuckDB run input source verification failed"
+                        )
+                for (
+                    relation_name,
+                    item_count,
+                    parquet_sha256,
+                    storage_mode,
+                ) in output_rows:
+                    name = str(relation_name)
+                    mode = str(storage_mode or "table")
+                    if mode == "parquet_artifact":
+                        digest = str(parquet_sha256 or "")
+                        if (
+                            len(digest) != 64
+                            or f"artifacts/sha256/{digest[:2]}/{digest}"
+                            not in manifest_paths
+                        ):
+                            raise RuntimeError(
+                                "backup DuckDB run output artifact verification failed"
+                            )
+                    elif name in tables:
+                        quoted = name.replace(chr(34), chr(34) * 2)
+                        actual = int(
+                            analytical.execute(
+                                f'SELECT count(*) FROM "{quoted}"'
+                            ).fetchone()[0]
+                        )
+                        if actual != int(item_count):
+                            raise RuntimeError(
+                                "backup DuckDB run output relation verification failed"
+                            )
+                    else:
+                        raise RuntimeError(
+                            "backup DuckDB run output relation verification failed"
+                        )
+            finally:
+                analytical.close()
+        finally:
+            os.close(package_fd)
+
     def create_backup(self) -> dict[str, Any]:
         backup_id = f"bkp_{uuid.uuid4().hex}"
         staging_name = f".staging-{backup_id}"
@@ -298,32 +745,60 @@ class RecoveryService:
             try:
                 stage_path = self.root / staging_name
                 self.metadata.backup_to(stage_path / "stats-metadata.sqlite3")
-                self.analytics.checkpoint_copy(stage_path / "stats-analytics.duckdb")
                 os.chmod(stage_path / "stats-metadata.sqlite3", 0o600)
-                os.chmod(stage_path / "stats-analytics.duckdb", 0o600)
-                artifact_inventory = self.artifacts.inventory()
+                table_counts = self.metadata.table_counts()
                 receipts = self.metadata.list_all_artifacts()
-                catalogued = {str(item["relative_path"]) for item in receipts}
-                missing = catalogued - artifact_inventory.keys()
-                if missing:
-                    raise RuntimeError("backup artifact closure is incomplete")
+                sqlite_schema_version = self.metadata.schema_version
+                sqlite_readiness = self.metadata.readiness_status()
+
+                receipts_by_path: dict[str, dict[str, Any]] = {}
                 for receipt in receipts:
-                    self.artifacts.read_verified(receipt)
-                for relative in sorted(catalogued):
-                    receipt = next(
-                        item for item in receipts if item["relative_path"] == relative
-                    )
-                    payload = self.artifacts.read_verified(receipt)
-                    self._write_bytes(staging_fd, f"artifacts/{relative}", payload)
-                files: list[dict[str, Any]] = []
-                paths = [
-                    "stats-metadata.sqlite3",
-                    "stats-analytics.duckdb",
-                    *[f"artifacts/{item}" for item in sorted(catalogued)],
+                    relative = str(receipt["relative_path"])
+                    digest = str(receipt["sha256"])
+                    size = int(receipt.get("byte_size", receipt["size_bytes"]))
+                    immutable = bool(receipt.get("immutable", True))
+                    if not immutable:
+                        raise RuntimeError("artifact receipt must be immutable")
+                    prior = receipts_by_path.get(relative)
+                    if prior is not None:
+                        prior_size = int(prior.get("byte_size", prior["size_bytes"]))
+                        if str(prior["sha256"]) != digest or prior_size != size:
+                            raise RuntimeError("backup artifact receipts contradict")
+                    else:
+                        receipts_by_path[relative] = receipt
+
+                catalogued = set(receipts_by_path)
+                artifact_files: list[dict[str, Any]] = []
+                batch_sync = _sync_filesystem(staging_fd)
+                with self.artifacts.completion_guard():
+                    physical_paths = self.artifacts.list_relative_paths()
+                    missing = catalogued - physical_paths
+                    if missing:
+                        raise RuntimeError("backup artifact closure is incomplete")
+                    for relative in sorted(catalogued):
+                        receipt = receipts_by_path[relative]
+                        artifact_files.append(
+                            self._copy_artifact_to_staging(
+                                relative=relative,
+                                expected_sha256=str(receipt["sha256"]),
+                                expected_size=int(
+                                    receipt.get("byte_size", receipt["size_bytes"])
+                                ),
+                                staging_fd=staging_fd,
+                                sync=not batch_sync,
+                            )
+                        )
+
+                self.analytics.checkpoint_copy(stage_path / "stats-analytics.duckdb")
+                os.chmod(stage_path / "stats-analytics.duckdb", 0o600)
+                relations = self.analytics.registry_status()
+                duckdb_readiness = self.analytics.readiness_status()
+
+                files = [
+                    self._stream_file_record(staging_fd, "stats-metadata.sqlite3"),
+                    self._stream_file_record(staging_fd, "stats-analytics.duckdb"),
+                    *artifact_files,
                 ]
-                for relative in paths:
-                    payload, mode = self._read_bytes(staging_fd, relative)
-                    files.append(self._file_record(relative, payload, mode))
                 manifest = {
                     "format": "bms-stats-full-backup",
                     "format_version": 1,
@@ -333,19 +808,19 @@ class RecoveryService:
                     .replace("+00:00", "Z"),
                     "application_version": self.settings.version,
                     "schemas": {
-                        "sqlite": self.metadata.schema_version,
-                        "duckdb": 1,
+                        "sqlite": sqlite_schema_version,
+                        "duckdb": ANALYTICS_SCHEMA_VERSION,
                     },
                     "store_integrity": {
-                        "sqlite": self.metadata.integrity_status(),
-                        "duckdb": self.analytics.integrity_status(),
+                        "sqlite": sqlite_readiness,
+                        "duckdb": duckdb_readiness,
                     },
-                    "table_counts": self.metadata.table_counts(),
-                    "relations": self.analytics.registry_status(),
+                    "table_counts": table_counts,
+                    "relations": relations,
                     "artifact_closure": {
                         "receipts": len(receipts),
                         "objects": len(catalogued),
-                        "orphan_objects": len(artifact_inventory.keys() - catalogued),
+                        "orphan_objects": len(physical_paths - catalogued),
                     },
                     "files": files,
                 }
@@ -358,8 +833,9 @@ class RecoveryService:
                     "manifest.sha256",
                     (hashlib.sha256(manifest_bytes).hexdigest() + "\n").encode(),
                 )
+                if batch_sync and not _sync_filesystem(staging_fd):
+                    raise RuntimeError("backup filesystem sync failed")
                 os.fsync(staging_fd)
-                self._verify_package_fd(staging_fd, expected_id=backup_id)
                 self._verify_backup_root()
                 os.rename(
                     staging_name,
@@ -373,7 +849,15 @@ class RecoveryService:
                 raise
             finally:
                 os.close(staging_fd)
-        return self.verify_backup(backup_id)
+
+        try:
+            verified = self.verify_backup(backup_id)
+            self._verify_sealed_backup_stores(backup_id, manifest)
+        except Exception:
+            self._remove_tree_at(self._root_fd, backup_id)
+            os.fsync(self._root_fd)
+            raise
+        return verified
 
     def _open_package(self, backup_id: str, *, pre_migration: bool = False) -> int:
         pattern = _UPGRADE_BACKUP_ID if pre_migration else _BACKUP_ID
@@ -397,7 +881,7 @@ class RecoveryService:
         *,
         expected_id: str,
         pre_migration: bool = False,
-    ) -> tuple[dict[str, Any], dict[str, bytes]]:
+    ) -> dict[str, Any]:
         try:
             manifest_bytes, manifest_mode = self._read_bytes(
                 package_fd, "manifest.json"
@@ -428,7 +912,6 @@ class RecoveryService:
         ):
             raise RuntimeError("backup manifest verification failed")
         expected_files = {"manifest.json", "manifest.sha256"}
-        payloads: dict[str, bytes] = {}
         seen: set[str] = set()
         for raw in manifest["files"]:
             if not isinstance(raw, dict):
@@ -439,17 +922,16 @@ class RecoveryService:
                 raise RuntimeError("backup manifest contains duplicate files")
             seen.add(relative)
             try:
-                payload, mode = self._read_bytes(package_fd, relative)
+                digest, size, mode = self._stream_hash_file(package_fd, relative)
             except Exception as exc:
                 raise RuntimeError("backup file verification failed") from exc
             if (
-                len(payload) != raw.get("size")
-                or hashlib.sha256(payload).hexdigest() != raw.get("sha256")
+                size != raw.get("size")
+                or digest != raw.get("sha256")
                 or mode != raw.get("mode")
                 or mode & 0o077
             ):
                 raise RuntimeError("backup file verification failed")
-            payloads[relative] = payload
             expected_files.add(relative)
         actual_files, _ = self._inventory(package_fd)
         if actual_files != expected_files:
@@ -501,7 +983,7 @@ class RecoveryService:
                 )
             ):
                 raise RuntimeError("pre-migration backup manifest verification failed")
-        return manifest, payloads
+        return manifest
 
     @staticmethod
     def _valid_count_map(value: object) -> bool:
@@ -513,7 +995,7 @@ class RecoveryService:
     def verify_backup(self, backup_id: str) -> dict[str, Any]:
         package_fd = self._open_package(backup_id)
         try:
-            manifest, _ = self._verify_package_fd(package_fd, expected_id=backup_id)
+            manifest = self._verify_package_fd(package_fd, expected_id=backup_id)
         finally:
             os.close(package_fd)
         return {
@@ -554,7 +1036,7 @@ class RecoveryService:
         self._verify_parent_identity(parent, parent_fd)
         package_fd = self._open_package(backup_id, pre_migration=pre_migration)
         try:
-            manifest, payloads = self._verify_package_fd(
+            manifest = self._verify_package_fd(
                 package_fd,
                 expected_id=backup_id,
                 pre_migration=pre_migration,
@@ -569,14 +1051,21 @@ class RecoveryService:
                 dir_fd=parent_fd,
             )
             try:
+                batch_sync = _sync_filesystem(staging_fd)
                 for record in manifest["files"]:
                     relative = str(record["path"])
-                    self._write_bytes(
+                    self._copy_verified_member(
+                        package_fd,
                         staging_fd,
                         relative,
-                        payloads[relative],
-                        mode=int(record["mode"]),
+                        expected_sha256=str(record["sha256"]),
+                        expected_size=int(record["size"]),
+                        expected_mode=int(record["mode"]),
+                        sync=not batch_sync,
                     )
+                if batch_sync and not _sync_filesystem(staging_fd):
+                    raise RuntimeError("restore filesystem sync failed")
+                os.fsync(staging_fd)
                 acceptance = (
                     self._accept_pre_migration_isolated(staging_fd, manifest)
                     if pre_migration
@@ -743,8 +1232,10 @@ class RecoveryService:
         ):
             raise RuntimeError("pre-migration restored artifact closure differs")
         for relative, (digest, size) in unique.items():
-            payload, _ = self._read_bytes(staging_fd, f"artifacts/{relative}")
-            if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+            actual_digest, actual_size, _ = self._stream_hash_file(
+                staging_fd, f"artifacts/{relative}"
+            )
+            if actual_size != size or actual_digest != digest:
                 raise RuntimeError(
                     "pre-migration restored artifact verification failed"
                 )
@@ -834,11 +1325,8 @@ class RecoveryService:
             if artifact is None:
                 raise RuntimeError("backup restored run acceptance failed")
             relative = f"artifacts/{artifact[0]}"
-            payload, _ = self._read_bytes(staging_fd, relative)
-            if (
-                len(payload) != artifact[2]
-                or hashlib.sha256(payload).hexdigest() != artifact[1]
-            ):
+            actual_digest, actual_size, _ = self._stream_hash_file(staging_fd, relative)
+            if actual_size != artifact[2] or actual_digest != artifact[1]:
                 raise RuntimeError("backup restored run artifact acceptance failed")
         return {
             "run_acceptance_id": str(run[0]) if run is not None else None,

@@ -48,15 +48,18 @@ def _analytics_source(settings: Settings) -> duckdb.DuckDBPyConnection:
 
 
 def _metadata_version(connection: sqlite3.Connection) -> int:
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version <= 0 or version > METADATA_SCHEMA_VERSION:
+        raise RuntimeError(f"unsupported existing metadata schema version {version}")
+    return version
+
+
+def _verify_metadata_integrity(connection: sqlite3.Connection) -> None:
     result = connection.execute("PRAGMA integrity_check").fetchone()
     if result is None or result[0] != "ok":
         raise RuntimeError("existing metadata store failed pre-migration integrity")
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise RuntimeError("existing metadata store failed pre-migration foreign keys")
-    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-    if version <= 0 or version > METADATA_SCHEMA_VERSION:
-        raise RuntimeError(f"unsupported existing metadata schema version {version}")
-    return version
 
 
 def _analytics_version(connection: duckdb.DuckDBPyConnection) -> tuple[int, list[str]]:
@@ -364,14 +367,20 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
     if sqlite_exists != duckdb_exists:
         raise RuntimeError("existing durable state is incomplete; migration refused")
 
-    with _metadata_source(settings) as metadata_source:
+    metadata_source = _metadata_source(settings)
+    try:
         metadata_version = _metadata_version(metadata_source)
         analytics_source = _analytics_source(settings)
         try:
             analytics_version, analytics_changes = _analytics_version(analytics_source)
-            if metadata_version == METADATA_SCHEMA_VERSION and not analytics_changes:
+            if (
+                metadata_version == METADATA_SCHEMA_VERSION
+                and analytics_version == ANALYTICS_SCHEMA_VERSION
+                and not analytics_changes
+            ):
                 return None
 
+            _verify_metadata_integrity(metadata_source)
             sqlite_table_counts = _sqlite_table_counts(metadata_source)
             analytics_table_counts = _analytics_table_counts(analytics_source)
             analytics_registry_rows = _analytics_registry_rows(analytics_source)
@@ -430,9 +439,10 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                     )
                     artifact_paths = _copy_artifacts(settings, staging_path, receipts)
 
-                    with sqlite3.connect(
+                    snapshot = sqlite3.connect(
                         f"file:{sqlite_target}?mode=ro&immutable=1", uri=True
-                    ) as snapshot:
+                    )
+                    try:
                         if (
                             snapshot.execute("PRAGMA integrity_check").fetchone()[0]
                             != "ok"
@@ -455,6 +465,8 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                             raise RuntimeError(
                                 "pre-migration SQLite artifact receipts changed"
                             )
+                    finally:
+                        snapshot.close()
                     snapshot_analytics = duckdb.connect(
                         str(staging_path / "stats-analytics.duckdb"), read_only=True
                     )
@@ -520,6 +532,8 @@ def create_pre_migration_backup(settings: Settings) -> dict[str, Any] | None:
                 os.close(root_fd)
         finally:
             analytics_source.close()
+    finally:
+        metadata_source.close()
     return {
         "backup_id": backup_id,
         "status": "verified",

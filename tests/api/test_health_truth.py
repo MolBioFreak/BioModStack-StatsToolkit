@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import inspect
 import sqlite3
 from pathlib import Path
 import threading
@@ -119,31 +121,47 @@ def test_capabilities_is_observational_while_readiness_runs_live_probes(
     settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
     services = ServiceContainer.build(settings)
     try:
-        calls = {"sqlite": 0, "duckdb": 0, "artifacts": 0}
+        readiness_calls = {"sqlite": 0, "duckdb": 0, "artifacts": 0}
+        integrity_calls = {"sqlite": 0, "duckdb": 0, "artifacts": 0}
 
         def counted(
-            name: str, probe: Callable[[], dict[str, object]]
+            target: dict[str, int], name: str, probe: Callable[[], dict[str, object]]
         ) -> Callable[[], dict[str, object]]:
             def wrapper() -> dict[str, object]:
-                calls[name] += 1
+                target[name] += 1
                 return probe()
 
             return wrapper
 
         monkeypatch.setattr(
             services.metadata,
+            "readiness_status",
+            counted(readiness_calls, "sqlite", services.metadata.readiness_status),
+        )
+        monkeypatch.setattr(
+            services.analytics,
+            "readiness_status",
+            counted(readiness_calls, "duckdb", services.analytics.readiness_status),
+        )
+        monkeypatch.setattr(
+            services.artifacts,
+            "readiness_status",
+            counted(readiness_calls, "artifacts", services.artifacts.readiness_status),
+        )
+        monkeypatch.setattr(
+            services.metadata,
             "integrity_status",
-            counted("sqlite", services.metadata.integrity_status),
+            counted(integrity_calls, "sqlite", services.metadata.integrity_status),
         )
         monkeypatch.setattr(
             services.analytics,
             "integrity_status",
-            counted("duckdb", services.analytics.integrity_status),
+            counted(integrity_calls, "duckdb", services.analytics.integrity_status),
         )
         monkeypatch.setattr(
             services.artifacts,
             "integrity_status",
-            counted("artifacts", services.artifacts.integrity_status),
+            counted(integrity_calls, "artifacts", services.artifacts.integrity_status),
         )
         with sqlite3.connect(settings.sqlite_path) as connection:
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -154,13 +172,15 @@ def test_capabilities_is_observational_while_readiness_runs_live_probes(
         response = client.get("/api/v1/capabilities")
 
         assert response.status_code == 200
-        assert calls == {"sqlite": 0, "duckdb": 0, "artifacts": 0}
+        assert readiness_calls == {"sqlite": 0, "duckdb": 0, "artifacts": 0}
+        assert integrity_calls == {"sqlite": 0, "duckdb": 0, "artifacts": 0}
         wal_size_after = wal_path.stat().st_size if wal_path.exists() else 0
         assert wal_size_after == wal_size_before
 
         ready = client.get("/health/ready")
         assert ready.status_code == 200
-        assert calls == {"sqlite": 1, "duckdb": 1, "artifacts": 1}
+        assert readiness_calls == {"sqlite": 1, "duckdb": 1, "artifacts": 1}
+        assert integrity_calls == {"sqlite": 0, "duckdb": 0, "artifacts": 0}
     finally:
         services.close()
 
@@ -245,5 +265,115 @@ def test_readiness_is_metadata_read_only_while_snapshot_blocks_application_write
                 "SELECT count(*) FROM audit_records)"
             ).fetchone()[0]
         assert after_total_rows == before_total_rows + 2
+    finally:
+        services.close()
+
+
+def test_readiness_coalesces_concurrent_inflight_probes_without_stale_caching(
+    tmp_path: Path,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    state: dict[str, object] = {"ok": True, "detail": "available", "calls": 0}
+
+    def slow_probe() -> tuple[bool, str]:
+        with lock:
+            call_number = int(state["calls"]) + 1
+            state["calls"] = call_number
+            ok = bool(state["ok"])
+            detail = str(state["detail"])
+        if call_number == 1:
+            entered.set()
+            assert release.wait(timeout=5)
+        return ok, detail
+
+    application = _app(tmp_path, readiness_checks={"slow-probe": slow_probe})
+    client = TestClient(application)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        leader = pool.submit(client.get, "/health/ready")
+        assert entered.wait(timeout=2)
+        joiners = [pool.submit(client.get, "/health/ready") for _ in range(3)]
+        time.sleep(0.1)
+        with lock:
+            assert state["calls"] == 1
+        release.set()
+        responses = [
+            leader.result(timeout=5),
+            *(job.result(timeout=5) for job in joiners),
+        ]
+
+    assert all(resp.status_code == 200 for resp in responses)
+    bodies = [resp.json() for resp in responses]
+    assert all(body == bodies[0] for body in bodies)
+    assert state["calls"] == 1
+
+    # No stale caching after completion: immediate failure transition must be observed.
+    with lock:
+        state["ok"] = False
+        state["detail"] = "store closed"
+    after = client.get("/health/ready")
+    assert after.status_code == 503
+    assert after.json()["status"] == "not_ready"
+    assert after.json()["dependencies"][0] == {
+        "id": "slow-probe",
+        "ready": False,
+        "detail": "store closed",
+    }
+    assert state["calls"] == 2
+
+
+def test_liveness_is_async_and_blocking_async_routes_run_off_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    services = ServiceContainer.build(settings)
+    try:
+        application = create_app(settings=settings, services=services)
+
+        def iter_routes(routes: object) -> list[object]:
+            collected: list[object] = []
+            for route in routes:  # type: ignore[union-attr]
+                nested = getattr(route, "routes", None)
+                if nested is None:
+                    original_router = getattr(route, "original_router", None)
+                    nested = getattr(original_router, "routes", None)
+                if nested is not None:
+                    collected.extend(iter_routes(nested))
+                else:
+                    collected.append(route)
+            return collected
+
+        live_routes = [
+            route
+            for route in iter_routes(application.routes)
+            if getattr(route, "path", None) == "/health/live"
+        ]
+        assert len(live_routes) == 1
+        assert inspect.iscoroutinefunction(live_routes[0].endpoint)
+
+        observed_running_loop: list[bool] = []
+        original_create = services.workspaces.create
+
+        def traced_create(name: str, description: str = "") -> dict[str, object]:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                observed_running_loop.append(False)
+            else:
+                observed_running_loop.append(True)
+            return original_create(name, description)
+
+        monkeypatch.setattr(services.workspaces, "create", traced_create)
+        with TestClient(application) as client:
+            live_resp = client.get("/health/live")
+            assert live_resp.status_code == 200
+            assert live_resp.json()["status"] == "alive"
+            ws_resp = client.post(
+                "/api/v1/workspaces", json={"name": "Threadpool check"}
+            )
+            assert ws_resp.status_code == 201
+        assert observed_running_loop == [False]
     finally:
         services.close()

@@ -42,7 +42,7 @@ class ServiceContainer:
             settings.sqlite_path, application_version=settings.version
         )
         artifacts = ArtifactStore(settings.artifact_root)
-        analytics = AnalyticsStore(settings.duckdb_path)
+        analytics = AnalyticsStore(settings.duckdb_path, artifact_store=artifacts)
         coordination = MutationGate(
             timeout_seconds=settings.write_barrier_timeout_seconds
         )
@@ -107,3 +107,4 @@ class ServiceContainer:
         self.recovery.close()
         self.artifacts.close()
         self.analytics.close()
+        self.metadata.close()

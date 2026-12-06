@@ -28,6 +28,7 @@ from bms_stats_toolkit.persistence.metadata import (
     DEFAULT_WORKSPACE_ID,
     MetadataStore,
     canonical_json,
+    compact_summary_payload,
     new_id,
     utc_now,
 )
@@ -912,15 +913,7 @@ class RunService:
                 ),
                 actor=actor,
                 updates={
-                    "compact_summary_json": canonical_json(
-                        {
-                            key: value
-                            for key, value in result.items()
-                            if value is None
-                            or isinstance(value, (bool, int, float))
-                            or (isinstance(value, str) and len(value) <= 256)
-                        }
-                    ),
+                    "compact_summary_json": compact_summary_payload(result),
                     "completed_at": completed_at,
                     "rows_total": rows_total,
                     "rows_used": rows_total,
@@ -1059,19 +1052,37 @@ class RunService:
                 item_count = len(value)
             else:
                 continue
-            relation = self.analytics.materialize_run_input(
-                run_id=run_id,
-                role=role,
-                values=stored_values,
-                source_dataset_version_id=dataset_version_id,
+            value_col = (
+                stored_values
+                if isinstance(stored_values, (pa.Array, pa.ChunkedArray))
+                else pa.array(stored_values)
             )
+            row_locators = [f"{run_id}:{role}:{index}" for index in range(item_count)]
+            input_table = pa.table(
+                {
+                    "run_id": [run_id] * item_count,
+                    "role": [role] * item_count,
+                    "ordinal": list(range(item_count)),
+                    "row_locator": row_locators,
+                    "value": value_col,
+                }
+            )
+            normalized_table = self.analytics.normalize_arrow_for_parquet(input_table)
             parquet = self.artifacts.put_bytes(
-                self.analytics.export_relation_parquet(relation),
+                _parquet_bytes(normalized_table),
                 kind="table",
                 media_type="application/vnd.apache.parquet",
             )
             self.metadata.register_artifact(
                 parquet.as_record(workspace_id=workspace_id, run_id=run_id)
+            )
+            relation = self.analytics.materialize_run_input(
+                run_id=run_id,
+                role=role,
+                values=stored_values,
+                row_locators=row_locators,
+                source_dataset_version_id=dataset_version_id,
+                parquet_sha256=parquet.sha256,
             )
             relation_receipt = self.analytics.verify_relation(
                 relation, expected_rows=item_count

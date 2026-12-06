@@ -203,7 +203,7 @@ class PortableWorkspaceService:
 
     def export_workspace(self, workspace_id: str) -> dict[str, Any]:
         with self.coordination.mutation():
-            with self.analytics.completion_guard(), self.artifacts.completion_guard():
+            with self.artifacts.completion_guard(), self.analytics.completion_guard():
                 snapshot = self.metadata.export_workspace_snapshot(workspace_id)
                 relation_descriptors, relation_payloads = (
                     self._export_relation_inventory(snapshot)
@@ -1201,9 +1201,21 @@ class PortableWorkspaceService:
                     kind="workspace_bundle_source",
                     media_type="application/vnd.bms-stats-workspace",
                 )
+                artifact_sha256_by_relation: dict[str, str] = {}
+                for item in snapshot["tables"]["run_inputs"]:
+                    relation_key = item.get("duckdb_relation_key")
+                    sha = item.get("row_locator_sha256")
+                    if relation_key is not None and sha is not None:
+                        artifact_sha256_by_relation[str(relation_key)] = str(sha)
+                for item in snapshot["tables"]["run_outputs"]:
+                    relation_key = item.get("duckdb_relation_key")
+                    sha = item.get("sha256")
+                    if relation_key is not None and sha is not None:
+                        artifact_sha256_by_relation[str(relation_key)] = str(sha)
                 imported_relations = self.analytics.import_portable_relations(
                     relation_pairs,
                     max_relation_bytes=self.settings.max_decompressed_bytes,
+                    artifact_sha256_by_relation=artifact_sha256_by_relation,
                 )
                 result = self.metadata.publish_portable_import(
                     snapshot=snapshot,
