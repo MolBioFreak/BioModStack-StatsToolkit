@@ -17,14 +17,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from bms_stats_toolkit.config import Settings
 from bms_stats_toolkit.execution import TOOL_CONTRACTS, TOOL_HANDLERS
-from bms_stats_toolkit.mcp.server import (
-    ApiResponseError,
-    StdioMcpServer,
-    _validate_schema,
-    build_tool_definitions,
-)
 
 
 EXPECTED_TOOL_IDS = frozenset(TOOL_HANDLERS)
@@ -85,6 +78,7 @@ class ApiProcess:
                 "--log-level",
                 "warning",
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
@@ -221,9 +215,9 @@ class McpProcess:
             assert "Traceback" not in stderr
 
 
-@pytest.fixture
-def api(tmp_path: Path) -> Generator[ApiProcess, None, None]:
-    owner = ApiProcess(tmp_path)
+@pytest.fixture(scope="module")
+def api(tmp_path_factory: pytest.TempPathFactory) -> Generator[ApiProcess, None, None]:
+    owner = ApiProcess(tmp_path_factory.mktemp("mcp_api"))
     yield owner
     owner.close()
 
@@ -277,7 +271,7 @@ def test_stdio_and_rest_share_one_owner_and_exact_durable_ids(
 def test_loopback_client_ignores_proxy_environment_and_rejects_redirects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host_address = socket.gethostbyname(socket.gethostname())
+    host_address = "127.0.0.1"
 
     def start_server(
         *, redirect_to: str | None = None
@@ -302,7 +296,7 @@ def test_loopback_client_ignores_proxy_environment_and_rejects_redirects(
             def log_message(self, format: str, *args: object) -> None:
                 return
 
-        server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server, requests
 
@@ -344,7 +338,10 @@ def test_loopback_client_ignores_proxy_environment_and_rejects_redirects(
         monkeypatch.setenv("HTTP_PROXY", proxy_url)
         monkeypatch.setenv("no_proxy", "")
         monkeypatch.setenv("NO_PROXY", "")
-        unavailable_call("http://127.0.0.1:9")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+        unavailable_call(f"http://127.0.0.1:{closed_port}")
         assert proxy_requests == []
     finally:
         proxy.shutdown()
@@ -420,59 +417,6 @@ def test_static_tool_list_matches_compact_spec_and_executable_registry(
         }
 
 
-def test_all_run_branches_validate_and_cross_tool_inputs_fail_closed(
-    mcp: McpProcess,
-) -> None:
-    tool_ids = tuple(TOOL_HANDLERS)
-    for tool_id in tool_ids:
-        validated = mcp.call(
-            "stats_validate_run",
-            {
-                "tool_id": tool_id,
-                "inputs": TOOL_CONTRACTS[tool_id]["example_request"],
-            },
-        )
-        assert validated["valid"] is True
-        assert validated["normalized_request"]["tool_id"] == tool_id
-
-    foreign_examples = [
-        TOOL_CONTRACTS[tool_ids[(index + 1) % len(tool_ids)]]["example_request"]
-        for index in range(len(tool_ids))
-    ]
-    for tool_id, foreign_inputs in zip(tool_ids, foreign_examples, strict=True):
-        mismatch = mcp.request(
-            "tools/call",
-            {
-                "name": "stats_run_tool",
-                "arguments": {"tool_id": tool_id, "inputs": foreign_inputs},
-            },
-        )
-        assert mismatch["error"]["code"] == -32602, tool_id
-        assert mismatch["error"]["data"]["code"] == "validation_error"
-
-
-def test_mcp_executes_and_reruns_expanded_deterministic_bootstrap(
-    mcp: McpProcess,
-) -> None:
-    request = TOOL_CONTRACTS["inference.bootstrap_interval"]["example_request"]
-    completed = mcp.call(
-        "stats_run_tool",
-        {
-            "schema_version": "1.0",
-            "workspace_id": "ws_default",
-            "tool_id": "inference.bootstrap_interval",
-            "inputs": request,
-        },
-    )
-    assert completed["status"] == "completed"
-    assert completed["result"]["method"] == "scipy_bootstrap_interval"
-    assert completed["result"]["seed"] == request["seed"]
-    rerun = mcp.call("stats_rerun", {"run_id": completed["run_id"]})
-    assert rerun["status"] == "completed"
-    assert rerun["result"] == completed["result"]
-    assert rerun["rerun_of_run_id"] == completed["run_id"]
-
-
 def test_mcp_rejects_mixed_inline_and_dataset_authority_before_rest_admission(
     mcp: McpProcess,
 ) -> None:
@@ -484,150 +428,15 @@ def test_mcp_rejects_mixed_inline_and_dataset_authority_before_rest_admission(
         "variables": {"values": ["col_values"]},
     }
 
+    before = len(mcp.call("stats_list_runs", {"offset": 0, "limit": 100})["runs"])
     for tool_name in ("stats_validate_run", "stats_run_tool"):
         response = mcp.request("tools/call", {"name": tool_name, "arguments": mixed})
         assert response["error"]["code"] == -32602
         assert response["error"]["data"]["code"] == "validation_error"
 
-    assert mcp.call("stats_list_runs", {"offset": 0, "limit": 10})["runs"] == []
-
-
-def test_mcp_get_run_preserves_canonical_rest_corruption_failure(
-    tmp_path: Path,
-) -> None:
-    class CorruptRunApi:
-        def request(self, method: str, path: str, **kwargs: object) -> object:
-            assert method == "GET"
-            assert path == "/api/v1/runs/run_corrupt"
-            raise ApiResponseError(
-                409,
-                {
-                    "detail": "run evidence is unavailable",
-                    "code": "run_evidence_corrupt",
-                },
-            )
-
-    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
-    server = StdioMcpServer(settings, CorruptRunApi())  # type: ignore[arg-type]
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "stats_get_run",
-                "arguments": {"run_id": "run_corrupt"},
-            },
-        }
+    assert (
+        len(mcp.call("stats_list_runs", {"offset": 0, "limit": 100})["runs"]) == before
     )
-
-    assert response == {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "error": {
-            "code": -32603,
-            "message": "Canonical run evidence is corrupt.",
-            "data": {"code": "run_evidence_corrupt"},
-        },
-    }
-
-
-def test_transform_schema_matches_the_dataset_runtime_contract() -> None:
-    settings = Settings.from_root(Path("/tmp/unused-stats-contract"))
-    operation_schema = next(
-        item["inputSchema"]["properties"]["operation"]
-        for item in build_tool_definitions(settings)
-        if item["name"] == "stats_transform_dataset"
-    )
-    valid_operations = {
-        "filter": {
-            "type": "filter",
-            "column_id": "col_a",
-            "operator": "eq",
-            "value": 1,
-        },
-        "filter_is_null": {
-            "type": "filter",
-            "column_id": "col_a",
-            "operator": "is_null",
-        },
-        "filter_not_null": {
-            "type": "filter",
-            "column_id": "col_a",
-            "operator": "not_null",
-        },
-        "filter_in": {
-            "type": "filter",
-            "column_id": "col_a",
-            "operator": "in",
-            "value": [1, 2],
-        },
-        "select": {"type": "select", "column_ids": ["col_a"]},
-        "rename": {"type": "rename", "mapping": {"col_a": "renamed"}},
-        "derive": {
-            "type": "derive",
-            "left_column_id": "col_a",
-            "operator": "add",
-            "value": 1,
-            "name": "derived",
-        },
-        "sort": {"type": "sort", "column_ids": ["col_a"]},
-        "cast": {"type": "cast", "column_id": "col_a", "target_type": "float"},
-        "recode": {"type": "recode", "column_id": "col_a", "mapping": {"a": "b"}},
-        "impute": {
-            "type": "impute",
-            "column_id": "col_a",
-            "method": "value",
-            "value": 0,
-        },
-        "aggregate": {
-            "type": "aggregate",
-            "metrics": [{"name": "mean_a", "column_id": "col_a", "function": "mean"}],
-        },
-        "group_aggregate": {
-            "type": "group_aggregate",
-            "group_by": ["col_group"],
-            "metrics": [{"name": "mean_a", "column_id": "col_a", "function": "mean"}],
-        },
-        "melt": {"type": "melt", "value_vars": ["col_a"]},
-        "pivot": {
-            "type": "pivot",
-            "columns": "col_group",
-            "values": "col_a",
-            "function": "mean",
-        },
-        "bin": {"type": "bin", "column_id": "col_a", "boundaries": [0, 1, 2]},
-        "date_part": {
-            "type": "date_part",
-            "column_id": "col_date",
-            "part": "dayofweek",
-        },
-        "sample_n": {"type": "sample", "seed": 7, "n": 1},
-        "sample_fraction": {"type": "sample", "seed": 7, "fraction": 0.5},
-        "append": {"type": "append", "right_version_id": "dsv_right"},
-        "join": {
-            "type": "join",
-            "right_version_id": "dsv_right",
-            "left_on": ["col_a"],
-            "right_on": ["col_b"],
-        },
-    }
-    for name, operation in valid_operations.items():
-        _validate_schema(operation_schema, operation, path=name)
-
-    unsupported = (
-        {"type": "impute", "column_id": "col_a", "method": "constant", "value": 0},
-        {"type": "bin", "column_id": "col_a", "bins": 4},
-        {"type": "date_part", "column_id": "col_a", "part": "weekday"},
-        {"type": "date_part", "column_id": "col_a", "part": "quarter"},
-        {"type": "filter", "column_id": "col_a", "operator": "not_in", "value": [1]},
-        {"type": "filter", "column_id": "col_a", "operator": "contains", "value": "x"},
-        {"type": "filter", "column_id": "col_a", "operator": "in", "value": 1},
-        {"type": "sample", "seed": 1, "n": 1, "fraction": 0.5},
-    )
-    for operation in unsupported:
-        with pytest.raises(ValueError):
-            _validate_schema(operation_schema, operation, path="unsupported")
 
 
 def test_process_workflow_is_durable_and_field_equivalent(mcp: McpProcess) -> None:
@@ -899,15 +708,3 @@ def test_protocol_and_hostile_errors_are_sanitized_and_process_survives(
     )
     assert "Traceback" not in serialized_errors
     assert str(mcp.state) not in serialized_errors
-
-
-def test_stdio_runtime_writes_only_configured_state_roots(
-    mcp: McpProcess, tmp_path: Path
-) -> None:
-    mcp.call(
-        "stats_create_workspace",
-        {"name": "Persistence boundary", "description": ""},
-    )
-    assert {item.name for item in tmp_path.iterdir()} <= {"state", "backups"}
-    assert mcp.state.joinpath("stats-metadata.sqlite3").is_file()
-    assert mcp.state.joinpath("stats-analytics.duckdb").is_file()

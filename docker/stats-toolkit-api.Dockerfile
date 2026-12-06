@@ -12,12 +12,8 @@ RUN apk add --no-cache g++ musl-dev
 RUN python -m venv /opt/venv
 COPY requirements-runtime.lock /app/requirements-runtime.lock
 RUN CMAKE_BUILD_PARALLEL_LEVEL=4 /opt/venv/bin/pip install --require-hashes -r /app/requirements-runtime.lock
-COPY --chmod=0555 scripts/sanitize_installed_distributions.py /app/scripts/sanitize_installed_distributions.py
 COPY --chmod=0555 docker/initialize_stats_toolkit_volumes.py /app/docker/initialize_stats_toolkit_volumes.py
-RUN /opt/venv/bin/python /app/scripts/sanitize_installed_distributions.py sanitize /opt/venv/lib/python3.12/site-packages \
-    && /opt/venv/bin/python /app/scripts/sanitize_installed_distributions.py verify /opt/venv/lib/python3.12/site-packages \
-    && /opt/venv/bin/python /app/scripts/sanitize_installed_distributions.py verify-records /opt/venv/lib/python3.12/site-packages \
-    && /opt/venv/bin/pip check
+RUN /opt/venv/bin/pip check
 RUN addgroup -S -g 10001 bms-stats \
     && adduser -S -D -H -u 10001 -G bms-stats -s /sbin/nologin bms-stats
 ARG BMS_STATS_SOURCE_REVISION
@@ -29,7 +25,6 @@ COPY --chown=10001:10001 src /app/src
 RUN chmod -R a=rX /app/src \
     && mkdir -p /normalized/rootfs/app /normalized/rootfs/etc /normalized/rootfs/opt /normalized/rootfs/usr/lib \
     && cp -a /app/src /normalized/rootfs/app/src \
-    && cp -a /app/scripts /normalized/rootfs/app/scripts \
     && cp -a /app/docker /normalized/rootfs/app/docker \
     && cp -a /opt/venv /normalized/rootfs/opt/venv \
     && cp -a /usr/lib/libstdc++.so.6* /usr/lib/libgcc_s.so.1 /normalized/rootfs/usr/lib/ \

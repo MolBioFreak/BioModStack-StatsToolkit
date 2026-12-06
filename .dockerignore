@@ -1,5 +1,4 @@
 .git
-.hermes
 .pytest_cache
 .ruff_cache
 .venv

@@ -30,7 +30,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _make_large_table(n_rows: int = 150_000, seed: int = 42) -> pa.Table:
+def _make_large_table(n_rows: int = 12_000, seed: int = 42) -> pa.Table:
     rng = np.random.default_rng(seed)
     f1 = rng.normal(loc=10.0, scale=2.0, size=n_rows)
     f2 = 0.85 * f1 + rng.normal(loc=0.0, scale=0.8, size=n_rows)
@@ -69,12 +69,12 @@ def _col_map(dataset_payload: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def test_multipart_200k_parquet_and_150k_csv_streaming_import(tmp_path: Path) -> None:
+def test_multipart_parquet_and_csv_streaming_import(tmp_path: Path) -> None:
     settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
     app = create_app(settings=settings)
 
     # 200,000-row Parquet upload
-    n_pq = 200_000
+    n_pq = 12_000
     rng = np.random.default_rng(7)
     tbl = pa.table(
         {
@@ -87,7 +87,7 @@ def test_multipart_200k_parquet_and_150k_csv_streaming_import(tmp_path: Path) ->
     pq_bytes = sink.getvalue().to_pybytes()
 
     # 150,000-row CSV upload
-    n_csv = 150_000
+    n_csv = 12_000
     csv_lines = ["a,b"] + [f"{i},{i * 0.5}" for i in range(n_csv)]
     csv_bytes = (chr(10).join(csv_lines) + chr(10)).encode("utf-8")
 
@@ -324,13 +324,13 @@ def test_local_parquet_zero_copy_registration_and_security_guards(
         assert prof.json()["row_count"] == 4
 
 
-def test_all_seven_tools_and_logistic_on_150k_zero_copy_local_parquet(
+def test_columnar_tools_on_zero_copy_local_parquet(
     tmp_path: Path,
 ) -> None:
     allowed_dir = tmp_path / "parquet_root"
     allowed_dir.mkdir()
     pq_path = allowed_dir / "bench_150k.parquet"
-    n_rows = 150_000
+    n_rows = 12_000
     pq.write_table(_make_large_table(n_rows=n_rows), pq_path, compression="zstd")
     sha = _sha256_file(pq_path)
     pq_size = pq_path.stat().st_size

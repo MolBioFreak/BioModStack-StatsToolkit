@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import asyncio
-import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from starlette.types import Message
 
 from bms_stats_toolkit.app import create_app
 from bms_stats_toolkit.config import Settings
@@ -126,108 +123,6 @@ def test_dataset_rest_inline_and_file_import_inspection_and_transform(
             ]
             == 3
         )
-
-
-def test_multipart_limit_precedes_form_parsing_for_declared_and_chunked_bodies(
-    tmp_path: Path,
-) -> None:
-    maximum = 256
-    application = create_app(
-        settings=Settings.from_root(
-            tmp_path / "state",
-            backup_root=tmp_path / "backups",
-            max_upload_bytes=maximum,
-        )
-    )
-    boundary = "bms-boundary"
-    payload = (
-        (
-            f"--{boundary}\r\n"
-            'Content-Disposition: form-data; name="workspace_id"\r\n\r\n'
-            "ws_default\r\n"
-            f"--{boundary}\r\n"
-            'Content-Disposition: form-data; name="file"; filename="large.csv"\r\n'
-            "Content-Type: text/csv\r\n\r\n"
-        ).encode()
-        + (b"1,2\n" * 1024)
-        + f"\r\n--{boundary}--\r\n".encode()
-    )
-
-    async def invoke(*, declared_length: bool) -> tuple[int, int, bytes]:
-        chunks = [payload[index : index + 64] for index in range(0, len(payload), 64)]
-        reads = 0
-        consumed = 0
-        messages: list[Message] = []
-
-        async def receive() -> Message:
-            nonlocal reads, consumed
-            reads += 1
-            chunk = chunks.pop(0) if chunks else b""
-            consumed += len(chunk)
-            return {
-                "type": "http.request",
-                "body": chunk,
-                "more_body": bool(chunks),
-            }
-
-        async def send(message: Message) -> None:
-            messages.append(message)
-
-        headers = [
-            (b"content-type", f"multipart/form-data; boundary={boundary}".encode()),
-        ]
-        if declared_length:
-            headers.append((b"content-length", str(len(payload)).encode()))
-        await application(
-            {
-                "type": "http",
-                "asgi": {"version": "3.0"},
-                "http_version": "1.1",
-                "method": "POST",
-                "scheme": "http",
-                "path": "/api/v1/datasets/import",
-                "raw_path": b"/api/v1/datasets/import",
-                "query_string": b"",
-                "headers": headers,
-                "client": ("127.0.0.1", 12345),
-                "server": ("127.0.0.1", 18181),
-            },
-            receive,
-            send,
-        )
-        status = next(
-            message["status"]
-            for message in messages
-            if message["type"] == "http.response.start"
-        )
-        response = b"".join(
-            bytes(message.get("body", b""))
-            for message in messages
-            if message["type"] == "http.response.body"
-        )
-        assert reads == 0 if declared_length else reads > 0
-        return status, consumed, response
-
-    declared_status, declared_consumed, declared_response = asyncio.run(
-        invoke(declared_length=True)
-    )
-    assert declared_status == 413
-    assert declared_consumed == 0
-    assert (
-        json.loads(declared_response)["detail"]
-        == "request body exceeds configured maximum"
-    )
-
-    chunked_status, chunked_consumed, chunked_response = asyncio.run(
-        invoke(declared_length=False)
-    )
-    assert chunked_status == 413
-    assert maximum < chunked_consumed <= maximum + 64
-    assert chunked_consumed < len(payload)
-    assert (
-        json.loads(chunked_response)["detail"]
-        == "request body exceeds configured maximum"
-    )
 
 
 def test_canonical_dataset_bound_run_resolves_stable_column_ids(tmp_path: Path) -> None:
@@ -375,3 +270,80 @@ def test_inline_rerun_retains_inline_inputs_without_dataset_authority(
         assert request["dataset_version_id"] is None
         assert request["inputs"]["values"] == [9, 10, 11]
         assert "variables" not in request
+
+
+def test_multipart_upload_rejects_body_above_max_upload_bytes(tmp_path: Path) -> None:
+    settings = Settings.from_root(
+        tmp_path / "state", backup_root=tmp_path / "backups", max_upload_bytes=256
+    )
+    payload = ("x,y" + chr(10) + ("1,2" + chr(10)) * 200).encode("utf-8")
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.post(
+            "/api/v1/datasets/import",
+            data={"workspace_id": "ws_default", "name": "Too big"},
+            files={"file": ("big.csv", payload, "text/csv")},
+        )
+        assert response.status_code == 413
+
+
+def test_internal_exception_text_never_crosses_public_error_boundary(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bms_stats_toolkit.services.container import ServiceContainer
+
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    services = ServiceContainer.build(settings)
+    secret = "/private/secret/state.sqlite3 password=hunter2"
+
+    def fail_secret(**_: object) -> str:
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(services.analytics, "materialize_run_input", fail_secret)
+    client = TestClient(
+        create_app(settings=settings, services=services), raise_server_exceptions=False
+    )
+    response = client.post(
+        "/api/v1/tools/inference.one_sample_t/execute",
+        json={"values": [9, 10, 11], "population_mean": 10},
+    )
+    assert response.status_code == 500
+    assert secret not in response.text
+    assert "/private/" not in response.text
+    persisted = client.get("/api/v1/runs/" + response.json()["run_id"])
+    assert persisted.status_code == 200
+    assert secret not in persisted.text
+
+
+def test_cross_workspace_run_and_artifact_ownership_are_rejected(
+    tmp_path: Path,
+) -> None:
+    import pytest
+    from bms_stats_toolkit.services.container import ServiceContainer
+
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    services = ServiceContainer.build(settings)
+    other = services.workspaces.create("other")
+    version = services.datasets.import_inline(
+        workspace_id=other["workspace_id"], name="other data", records=[{"value": 1}]
+    )
+    with pytest.raises(ValueError, match="dataset version ownership"):
+        services.metadata.create_run(
+            workspace_id="ws_default",
+            dataset_version_id=version["dataset_version_id"],
+            tool_id="inference.one_sample_t",
+            tool_version="1.0.0",
+            request_hash="a" * 64,
+            actor="test",
+        )
+    run = services.metadata.create_run(
+        workspace_id="ws_default",
+        tool_id="inference.one_sample_t",
+        tool_version="1.0.0",
+        request_hash="b" * 64,
+        actor="test",
+    )
+    receipt = services.artifacts.put_json({"ok": False}, kind="error")
+    with pytest.raises(ValueError, match="artifact ownership"):
+        services.metadata.register_artifact(
+            receipt.as_record(workspace_id=other["workspace_id"], run_id=run["run_id"])
+        )

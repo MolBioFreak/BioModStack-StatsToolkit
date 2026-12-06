@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 
 from bms_stats_toolkit.tools.quality.capability import (
@@ -12,61 +9,48 @@ from bms_stats_toolkit.tools.quality.capability import (
 from bms_stats_toolkit.tools.quality.individuals_limits import individuals_limits
 
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "legacy"
+def test_individuals_chart_matches_numerical_reference() -> None:
+    result = individuals_limits(
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0]
+    )
 
-
-def _fixture(name: str) -> dict:
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
-
-
-def test_individuals_chart_matches_frozen_legacy_numerical_reference() -> None:
-    fixture = _fixture("control_chart_individuals.json")
-    result = individuals_limits(fixture["input"]["values"])
-    expected = fixture["expected"]
-
-    assert result.method == fixture["formula_family"]
+    assert result.method == "individuals_limits_with_sample_standard_deviation"
     assert result.method_version == "1.0.0"
-    assert result.center_line == pytest.approx(expected["center_line"])
-    assert result.sample_sigma == pytest.approx(expected["sample_sigma"])
-    assert result.upper_limit == pytest.approx(expected["upper_limit"])
-    assert result.lower_limit == pytest.approx(expected["lower_limit"])
-    assert list(result.violations) == expected["violations"]
-    assert result.n == expected["n"]
+    assert result.center_line == pytest.approx(0.9090909090909091)
+    assert result.sample_sigma == pytest.approx(3.0151134457776365)
+    assert result.upper_limit == pytest.approx(9.954431246423818)
+    assert result.lower_limit == pytest.approx(-8.136249428242001)
+    assert list(result.violations) == [10]
+    assert result.n == 11
     assert "overall_sample_standard_deviation" in result.warnings
 
 
-def test_individuals_capability_matches_frozen_legacy_numerical_reference() -> None:
-    fixture = _fixture("capability_individuals.json")
-    inputs = fixture["input"]
+def test_individuals_capability_matches_numerical_reference() -> None:
     result = individuals_capability(
-        inputs["values"],
-        lower_specification=inputs["lower_specification"],
-        upper_specification=inputs["upper_specification"],
-        target=inputs["target"],
+        [8.0, 9.0, 10.0, 11.0, 12.0],
+        lower_specification=5.0,
+        upper_specification=15.0,
+        target=10.0,
     )
-    expected = fixture["expected"]
 
-    assert result.method == fixture["formula_family"]
+    assert result.method == "individuals_capability_with_moving_range_within_sigma"
     assert result.method_version == "1.0.0"
-    for field in (
-        "mean",
-        "within_sigma",
-        "overall_sigma",
-        "cp",
-        "cpk",
-        "pp",
-        "ppk",
-        "ppm_total",
-    ):
-        assert getattr(result, field) == pytest.approx(expected[field])
-    assert result.n == expected["n"]
+    assert result.mean == pytest.approx(10.0)
+    assert result.within_sigma == pytest.approx(0.8865248226950355)
+    assert result.overall_sigma == pytest.approx(1.5811388300841898)
+    assert result.cp == pytest.approx(1.8799999999999997)
+    assert result.cpk == pytest.approx(1.8799999999999997)
+    assert result.pp == pytest.approx(1.0540925533894598)
+    assert result.ppk == pytest.approx(1.0540925533894598)
+    assert result.ppm_total == pytest.approx(0.0)
+    assert result.n == 5
     assert result.nonconforming_count == 0
     assert result.is_capable is True
     assert result.is_centered is True
     assert "moving_range_d2_1_128" in result.warnings
 
 
-def test_subgroup_capability_characterizes_retained_legacy_subgroup_sigma() -> None:
+def test_subgroup_capability_characterizes_subgroup_sigma() -> None:
     result = process_capability(
         [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
         0.0,

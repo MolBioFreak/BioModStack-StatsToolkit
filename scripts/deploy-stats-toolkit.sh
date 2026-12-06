@@ -8,7 +8,7 @@ Usage: deploy-stats-toolkit.sh --execute [--project NAME] [--api-port PORT] [--a
 Builds the reviewed clean checkout with its exact source revision embedded in the
 API image, inspects the exact image ID, starts only that immutable image, and
 verifies running-container and API-reported deployment identity. The default
-starts the full Development Compose project; --api-only is for isolated API use.
+starts the full Compose stack (API and web UI); --api-only is for isolated API use.
 EOF
 }
 
