@@ -149,7 +149,9 @@ def hypergeometric_enrichment(
     if n > big_n:
         raise ValueError("sample_size must not exceed population_size")
     if k > min(big_k, n):
-        raise ValueError("observed_successes must not exceed min(population_successes, sample_size)")
+        raise ValueError(
+            "observed_successes must not exceed min(population_successes, sample_size)"
+        )
     d = big_n - big_k - n + k
     if d < 0:
         raise ValueError("contingency table has negative cell count")
@@ -219,7 +221,9 @@ def two_proportion_test(
     ci_high = min(1.0, diff + math.sqrt((ua - pa) ** 2 + (pb - lb) ** 2))
 
     if method == "fisher_exact":
-        fisher = stats.fisher_exact([[sa, na - sa], [sb, nb - sb]], alternative=alternative)
+        fisher = stats.fisher_exact(
+            [[sa, na - sa], [sb, nb - sb]], alternative=alternative
+        )
         raw_or = float(fisher.statistic)
         odds_ratio: float | None = raw_or if math.isfinite(raw_or) else None
         z_stat: float | None = None

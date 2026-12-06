@@ -19,7 +19,7 @@ from bms_stats_toolkit.tools._validation import (
 
 _MAX_OBSERVATIONS = 10_000
 _MAX_GROUPS = 100
-_MAX_DESIGN_COLUMNS = 32
+_MAX_DESIGN_COLUMNS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +91,8 @@ class CellSummary:
     factor_b_level: str
     n: int
     mean: float
+    std: float | None = None
+    se: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,8 @@ class MarginalSummary:
     level: str
     n: int
     mean: float
+    std: float | None = None
+    se: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,7 +365,9 @@ def factorial_anova(
         full_names.extend(names_interaction)
     full_matrix = np.column_stack(full_parts)
     if full_matrix.shape[1] > _MAX_DESIGN_COLUMNS:
-        raise ValueError("factorial design exceeds 32 generated design columns")
+        raise ValueError(
+            f"factorial design exceeds {_MAX_DESIGN_COLUMNS} generated design columns"
+        )
     full_fit = _fit_full_rank(vector, full_matrix, name="factorial design")
     residual_df = int(full_fit.df_resid)
     if residual_df <= 0:
@@ -915,12 +921,17 @@ def _cell_summaries(
     for level_a in levels_a:
         for level_b in levels_b:
             sample = values[(array_a == level_a) & (array_b == level_b)]
+            n = int(sample.size)
+            std = float(np.std(sample, ddof=1)) if n >= 2 else None
+            se = (std / math.sqrt(n)) if std is not None else None
             summaries.append(
                 CellSummary(
                     factor_a_level=level_a,
                     factor_b_level=level_b,
-                    n=int(sample.size),
+                    n=n,
                     mean=float(np.mean(sample)),
+                    std=std,
+                    se=se,
                 )
             )
     return tuple(summaries)
@@ -940,12 +951,17 @@ def _marginal_summaries(
     ):
         for factor_level in levels:
             sample = values[labels == factor_level]
+            n = int(sample.size)
+            std = float(np.std(sample, ddof=1)) if n >= 2 else None
+            se = (std / math.sqrt(n)) if std is not None else None
             summaries.append(
                 MarginalSummary(
                     factor=factor,
                     level=factor_level,
-                    n=int(sample.size),
+                    n=n,
                     mean=float(np.mean(sample)),
+                    std=std,
+                    se=se,
                 )
             )
     return tuple(summaries)

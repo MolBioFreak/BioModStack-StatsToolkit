@@ -47,25 +47,35 @@ def _validate_expected(
     if not isinstance(expected, Mapping) or len(expected) < 1:
         raise ValueError("expected must contain at least 1 outer stratum")
     if len(expected) > MAX_OUTER_STRATA:
-        raise ValueError(f"expected must contain at most {MAX_OUTER_STRATA} outer strata")
+        raise ValueError(
+            f"expected must contain at most {MAX_OUTER_STRATA} outer strata"
+        )
     normalized: dict[str, list[str]] = {}
     for outer_key, inner_seq in expected.items():
         outer = str(outer_key)
         if not outer:
             raise ValueError("expected outer keys must be non-empty strings")
         if isinstance(inner_seq, (str, bytes)) or not isinstance(inner_seq, Sequence):
-            raise ValueError(f"expected.{outer} must be a list of inner coordinate identifiers")
+            raise ValueError(
+                f"expected.{outer} must be a list of inner coordinate identifiers"
+            )
         inner_list = [str(item) for item in inner_seq]
         if not inner_list:
-            raise ValueError(f"expected.{outer} must contain at least 1 inner coordinate")
+            raise ValueError(
+                f"expected.{outer} must contain at least 1 inner coordinate"
+            )
         if len(inner_list) > MAX_INNER_COORDINATES:
             raise ValueError(
                 f"expected.{outer} must contain at most {MAX_INNER_COORDINATES} inner coordinates"
             )
         if any(not item for item in inner_list):
-            raise ValueError(f"expected.{outer} inner identifiers must be non-empty strings")
+            raise ValueError(
+                f"expected.{outer} inner identifiers must be non-empty strings"
+            )
         if len(set(inner_list)) != len(inner_list):
-            raise ValueError(f"expected.{outer} must not contain duplicate inner coordinates")
+            raise ValueError(
+                f"expected.{outer} must not contain duplicate inner coordinates"
+            )
         normalized[outer] = inner_list
     return normalized
 
@@ -80,7 +90,9 @@ def _coerce_cell(raw: Any, *, value_mode: str, path: str) -> float | None:
             val = float(raw)
             if val in (0.0, 1.0):
                 return val
-        raise ValueError(f"{path} must be a boolean or 0/1 value in boolean_fraction mode")
+        raise ValueError(
+            f"{path} must be a boolean or 0/1 value in boolean_fraction mode"
+        )
     if isinstance(raw, (bool, np.bool_)) or not isinstance(
         raw, (int, float, np.integer, np.floating)
     ):
@@ -99,7 +111,9 @@ def _summarize_single_grid(
     prefix: str,
 ) -> dict[str, Any]:
     if not isinstance(grid, Mapping):
-        raise ValueError(f"{prefix} must be an object mapping outer keys to inner value maps")
+        raise ValueError(
+            f"{prefix} must be an object mapping outer keys to inner value maps"
+        )
     strata: dict[str, dict[str, Any]] = {}
     stratum_means: list[float] = []
     valid_count = 0
@@ -138,7 +152,9 @@ def _summarize_single_grid(
                 "valid_count": len(valid_values),
                 "expected_count": len(expected_inner),
                 "mean": mean_val,
-                "variance": float(np.var(arr, ddof=1)) if len(valid_values) >= 2 else None,
+                "variance": float(np.var(arr, ddof=1))
+                if len(valid_values) >= 2
+                else None,
                 "range": [float(np.min(arr)), float(np.max(arr))],
                 "median": float(np.median(arr)),
             }
@@ -251,9 +267,7 @@ def hierarchical_summary(
     if len(series) > MAX_SERIES:
         raise ValueError(f"series must contain at most {MAX_SERIES} items")
     if len(series) * expected_cells > MAX_TOTAL_CELLS:
-        raise ValueError(
-            f"series total cell count must not exceed {MAX_TOTAL_CELLS}"
-        )
+        raise ValueError(f"series total cell count must not exceed {MAX_TOTAL_CELLS}")
     series_keys = tuple(str(key) for key in series.keys())
     series_results = {
         key: _summarize_single_grid(

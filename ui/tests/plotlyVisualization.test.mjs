@@ -88,9 +88,52 @@ function buildAll24Panels() {
       yLabel: 'Response',
       p_value: 0.0008,
       pairs: [
-        { index: 1, before: 10, after: 12.5 },
-        { index: 2, before: 11, after: 13.2 },
-        { index: 3, before: 9.5, after: 11.8 },
+        { index: 1, label: 'Unit 1', before: 10, after: 12.5 },
+        { index: 2, label: 'Unit 2', before: 11, after: 13.2 },
+        { index: 3, label: 'Unit 3', before: 9.5, after: 11.8 },
+      ],
+    },
+    {
+      kind: 'paired-delta',
+      title: 'Sorted paired differences',
+      purpose: 'Display sorted signed paired shifts around zero with explicit convention.',
+      xLabel: 'Pair',
+      yLabel: 'Delta (after − before)',
+      deltaConvention: 'after minus before',
+      pairs: [
+        { label: 'Unit 1', before: 10, after: 12.5, delta: 2.5 },
+        { label: 'Unit 2', before: 11, after: 10.2, delta: -0.8 },
+        { label: 'Unit 3', before: 9.5, after: 11.8, delta: 2.3 },
+      ],
+    },
+    {
+      kind: 'factorial-heatmap',
+      title: 'Factorial cell means heatmap',
+      purpose: 'Visualize cell means, standard deviations, and counts across both factors.',
+      xLabel: 'Factor B',
+      yLabel: 'Factor A',
+      factorALevels: ['A0', 'A1'],
+      factorBLevels: ['B0', 'B1'],
+      cells: [
+        { factorA: 'A0', factorB: 'B0', n: 3, mean: 8.5, std: 0.5, se: 0.29 },
+        { factorA: 'A0', factorB: 'B1', n: 3, mean: 12.5, std: 0.7, se: 0.40 },
+        { factorA: 'A1', factorB: 'B0', n: 3, mean: 10.5, std: 0.6, se: 0.35 },
+        { factorA: 'A1', factorB: 'B1', n: 3, mean: 18.5, std: 0.8, se: 0.46 },
+      ],
+    },
+    {
+      kind: 'interaction-plot',
+      title: 'Factorial interaction profile',
+      purpose: 'Trace cell mean trajectories with standard error bars across factor levels.',
+      xLabel: 'Factor B',
+      yLabel: 'Cell mean (± SE)',
+      factorALevels: ['A0', 'A1'],
+      factorBLevels: ['B0', 'B1'],
+      cells: [
+        { factorA: 'A0', factorB: 'B0', n: 3, mean: 8.5, std: 0.5, se: 0.29 },
+        { factorA: 'A0', factorB: 'B1', n: 3, mean: 12.5, std: 0.7, se: 0.40 },
+        { factorA: 'A1', factorB: 'B0', n: 3, mean: 10.5, std: 0.6, se: 0.35 },
+        { factorA: 'A1', factorB: 'B1', n: 3, mean: 18.5, std: 0.8, se: 0.46 },
       ],
     },
     {
@@ -355,9 +398,9 @@ function buildAll24Panels() {
   ]
 }
 
-test('all 24 graphical panel kinds map cleanly to Plotly with tooltips and zero NaN/Infinity', () => {
+test('all 27 graphical panel kinds map cleanly to Plotly with tooltips and zero NaN/Infinity', () => {
   const panels = buildAll24Panels()
-  assert.equal(GRAPHICAL_PANEL_KINDS.length, 24)
+  assert.equal(GRAPHICAL_PANEL_KINDS.length, 27)
   assert.deepEqual(
     new Set(panels.map((p) => p.kind)),
     new Set(GRAPHICAL_PANEL_KINDS),
@@ -718,4 +761,309 @@ test('real buildVisualization outputs map cleanly through panelToPlotly', () => 
   const coeffNoCi = panelToPlotly(rsm.panels.find((p) => p.kind === 'coefficient-bars'))
   assert.equal(coeffNoCi.data[0].type, 'bar')
   assert.equal(coeffNoCi.data[0].orientation, 'h')
+})
+
+test('factorial ANOVA visualization builds headline metrics, ANOVA table, heatmap, and interaction plot', () => {
+  const model = buildVisualization(
+    'inference.factorial_anova',
+    {},
+    {
+      result: {
+        method: 'statsmodels_ols_factorial_anova',
+        sum_of_squares: 'type_2',
+        alpha: 0.05,
+        n_analyzed: 12,
+        residual_degrees_of_freedom: 8,
+        factor_a_levels: ['A0', 'A1'],
+        factor_b_levels: ['B0', 'B1'],
+        anova_table: [
+          { term: 'factor_a', degrees_of_freedom: 1, sum_of_squares: 32, mean_square: 32, f_statistic: 48, p_value: 0.0001, partial_eta_squared: 0.86, reject: true },
+          { term: 'factor_b', degrees_of_freedom: 1, sum_of_squares: 72, mean_square: 72, f_statistic: 108, p_value: 0.00001, partial_eta_squared: 0.93, reject: true },
+          { term: 'factor_a:factor_b', degrees_of_freedom: 1, sum_of_squares: 8, mean_square: 8, f_statistic: 12, p_value: 0.0085, partial_eta_squared: 0.60, reject: true },
+          { term: 'residual', degrees_of_freedom: 8, sum_of_squares: 5.33, mean_square: 0.67, f_statistic: null, p_value: null, partial_eta_squared: null, reject: null },
+        ],
+        cell_summaries: [
+          { factor_a_level: 'A0', factor_b_level: 'B0', n: 3, mean: 8.5, std: 0.5, se: 0.289 },
+          { factor_a_level: 'A0', factor_b_level: 'B1', n: 3, mean: 12.0, std: 0.8, se: 0.462 },
+          { factor_a_level: 'A1', factor_b_level: 'B0', n: 3, mean: 10.5, std: 0.6, se: 0.346 },
+          { factor_a_level: 'A1', factor_b_level: 'B1', n: 3, mean: 18.0, std: 1.0, se: 0.577 },
+        ],
+        marginal_summaries: [
+          { factor: 'factor_a', level: 'A0', n: 6, mean: 10.25, std: 2.0, se: 0.816 },
+          { factor: 'factor_a', level: 'A1', n: 6, mean: 14.25, std: 4.1, se: 1.674 },
+          { factor: 'factor_b', level: 'B0', n: 6, mean: 9.5, std: 1.2, se: 0.49 },
+          { factor: 'factor_b', level: 'B1', n: 6, mean: 15.0, std: 3.4, se: 1.388 },
+        ],
+        warnings: [],
+      },
+    },
+  )
+
+  assert.equal(model.family, 'statistical inference')
+  assert.ok(model.metrics.some((m) => m.label === 'Factor A F' && String(m.detail).includes('ηp²')))
+  assert.ok(model.metrics.some((m) => m.label === 'Factor B F'))
+  assert.ok(model.metrics.some((m) => m.label === 'Interaction F'))
+  const heatmapPanel = model.panels.find((p) => p.kind === 'factorial-heatmap')
+  const interactionPanel = model.panels.find((p) => p.kind === 'interaction-plot')
+  const tablePanel = model.panels.find((p) => p.kind === 'summary-table')
+  assert.ok(heatmapPanel)
+  assert.ok(interactionPanel)
+  assert.ok(tablePanel)
+  assert.equal(tablePanel.rows.length, 4)
+
+  const heatmapSpec = panelToPlotly(heatmapPanel)
+  assertTracesHaveTooltips(heatmapSpec, 'factorial-heatmap')
+  assertNoNonFiniteNumbers(heatmapSpec.data, 'factorial-heatmap.data')
+  assert.equal(heatmapSpec.data[0].type, 'heatmap')
+  assert.equal((heatmapSpec.layout.annotations ?? []).length, 4)
+  assert.ok(heatmapSpec.layout.annotations.every((a) => String(a.text).includes('±') && String(a.text).includes('n=3')))
+
+  const interactionSpec = panelToPlotly(interactionPanel)
+  assertTracesHaveTooltips(interactionSpec, 'interaction-plot')
+  assertNoNonFiniteNumbers(interactionSpec.data, 'interaction-plot.data')
+  assert.equal(interactionSpec.data.length, 2)
+  assert.equal(interactionSpec.data[0].name, 'A0')
+  assert.equal(interactionSpec.data[1].name, 'A1')
+  assert.equal(interactionSpec.data[0].error_y.visible, true)
+
+  const html = renderToStaticMarkup(createElement(ScientificVisualization, { model }))
+  assert.ok(!html.includes('No visual renderer is registered'))
+  assert.equal(/(^|[^A-Za-z])NaN([^A-Za-z]|$)/.test(html), false)
+})
+
+test('PCA visualization renders grouped scatter, sample labels, biplot loading arrows, and dashed group ellipses', () => {
+  const model = buildVisualization(
+    'multivariate.pca',
+    {},
+    {
+      n_samples: 6,
+      n_features: 3,
+      n_components: 2,
+      standardize: true,
+      feature_names: ['feat_x', 'feat_y', 'feat_z'],
+      scores: [
+        [-2.1, 0.3],
+        [-1.8, -0.2],
+        [-2.0, 0.1],
+        [2.0, -0.3],
+        [2.2, 0.2],
+        [1.9, 0.1],
+      ],
+      sample_labels: ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'],
+      group_labels: ['Group A', 'Group A', 'Group A', 'Group B', 'Group B', 'Group B'],
+      group_summaries: [
+        { group: 'Group A', count: 3, centroid_pc1: -1.97, centroid_pc2: 0.07, rx: 0.23, ry: 0.38, angle_deg: 25.0 },
+        { group: 'Group B', count: 3, centroid_pc1: 2.03, centroid_pc2: 0.0, rx: 0.23, ry: 0.39, angle_deg: -15.0 },
+      ],
+      loadings: [
+        [0.85, 0.50, 0.15],
+        [-0.30, 0.72, 0.62],
+      ],
+      singular_values: [5.1, 1.4],
+      explained_variance: [5.2, 0.4],
+      explained_variance_ratio: [0.92, 0.08],
+      cumulative_explained_variance_ratio: [0.92, 1.0],
+    },
+  )
+
+  const scatterPanel = model.panels.find((p) => p.kind === 'cluster-scatter')
+  assert.ok(scatterPanel)
+  assert.equal(scatterPanel.loadingVectors.length, 3)
+  assert.equal(scatterPanel.groupEllipses.length, 2)
+  assert.equal(scatterPanel.points[0].group, 'Group A')
+  assert.equal(scatterPanel.points[0].label, 'S1')
+
+  const spec = panelToPlotly(scatterPanel)
+  assertTracesHaveTooltips(spec, 'pca-biplot')
+  assertNoNonFiniteNumbers(spec.data, 'pca-biplot.data')
+  assertNoNonFiniteNumbers(spec.layout, 'pca-biplot.layout')
+  assert.ok(spec.data.some((t) => t.name === 'Group A' && t.mode === 'markers'))
+  assert.ok(spec.data.some((t) => t.name === 'Group B' && t.mode === 'markers'))
+  const ellipseTraces = spec.data.filter((t) => t.mode === 'lines' && t.line?.dash === 'dash')
+  assert.equal(ellipseTraces.length, 2)
+  assert.ok(spec.data.some((t) => t.name === 'Feature loadings'))
+  assert.equal((spec.layout.annotations ?? []).filter((a) => a.showarrow === true).length, 3)
+
+  // Verify downsampled plot_scores aligns sample_labels and group_labels via plot_sample_indices
+  const downsampled = buildVisualization('multivariate.pca', {}, {
+    n_samples: 1200,
+    n_features: 2,
+    n_components: 2,
+    standardize: false,
+    feature_names: ['u', 'v'],
+    plot_scores: [[-1.0, 0.2], [1.5, -0.4]],
+    plot_sample_indices: [0, 1199],
+    sample_labels: Array.from({ length: 1200 }, (_, i) => `item_${i}`),
+    group_labels: Array.from({ length: 1200 }, (_, i) => (i < 600 ? 'First' : 'Second')),
+    loadings: [[0.9, 0.4], [-0.4, 0.9]],
+    explained_variance_ratio: [0.8, 0.2],
+    cumulative_explained_variance_ratio: [0.8, 1.0],
+  })
+  const dsScatter = downsampled.panels.find((p) => p.kind === 'cluster-scatter')
+  assert.deepEqual(
+    dsScatter.points.map((pt) => [pt.label, pt.group]),
+    [['item_0', 'First'], ['item_1199', 'Second']],
+  )
+})
+
+test('Wilcoxon signed-rank visualization emits paired-lines, sorted paired-delta, and legacy fallback', () => {
+  const result = {
+    method: 'scipy_wilcoxon_signed_rank',
+    method_used: 'exact',
+    statistic: 1.0,
+    p_value: 0.03125,
+    alpha: 0.05,
+    significant: true,
+    median_paired_difference: -2.0,
+    rank_biserial_correlation: -0.9,
+    matched_pair_count: 5,
+    sign_convention: 'before minus after',
+    plot_pairs_delta_convention: 'after minus before',
+    plot_pairs: [
+      { label: 'Unit A', before: 10, after: 14, delta: 4 },
+      { label: 'Unit B', before: 12, after: 11, delta: -1 },
+      { label: 'Unit C', before: 8, after: 10, delta: 2 },
+      { label: 'Unit D', before: 15, after: 18, delta: 3 },
+      { label: 'Unit E', before: 9, after: 11, delta: 2 },
+    ],
+    warnings: [],
+  }
+  const model = buildVisualization('inference.wilcoxon_signed_rank', {}, { result })
+  assert.equal(model.family, 'statistical inference')
+  assert.deepEqual(
+    model.metrics.map((m) => m.label),
+    ['Statistic', 'p-value', 'Median paired diff', 'Rank-biserial r', 'Matched pairs'],
+  )
+  const linesPanel = model.panels.find((p) => p.kind === 'paired-lines')
+  const deltaPanel = model.panels.find((p) => p.kind === 'paired-delta')
+  assert.ok(linesPanel)
+  assert.ok(deltaPanel)
+
+  const linesSpec = panelToPlotly(linesPanel)
+  assertTracesHaveTooltips(linesSpec, 'wilcoxon-paired-lines')
+  assert.equal(linesSpec.data.find((t) => t.name === 'Before').customdata[0][0], 'Unit A')
+
+  const deltaSpec = panelToPlotly(deltaPanel)
+  assertTracesHaveTooltips(deltaSpec, 'wilcoxon-paired-delta')
+  assertNoNonFiniteNumbers(deltaSpec.data, 'wilcoxon-paired-delta.data')
+  assert.deepEqual(deltaSpec.data[0].y, [-1, 2, 2, 3, 4])
+  assert.ok((deltaSpec.layout.shapes ?? []).some((s) => s.y0 === 0 && s.y1 === 0))
+  assert.ok((deltaSpec.layout.annotations ?? []).some((a) => String(a.text).includes('after minus before')))
+
+  // Legacy fallback without plot_pairs uses request.before / request.after
+  const legacy = buildVisualization(
+    'inference.wilcoxon_signed_rank',
+    { before: [10, 12, 14], after: [12, 11, 17] },
+    { result: { ...result, plot_pairs: undefined } },
+  )
+  assert.ok(legacy.panels.some((p) => p.kind === 'paired-lines'))
+  assert.ok(legacy.panels.some((p) => p.kind === 'paired-delta'))
+  const html = renderToStaticMarkup(createElement(ScientificVisualization, { model }))
+  assert.ok(!html.includes('No visual renderer is registered'))
+  assert.equal(/(^|[^A-Za-z])NaN([^A-Za-z]|$)/.test(html), false)
+})
+
+test('classification metrics preserves ROC/PR thresholds and renders multi-series overlays with ranked comparison table', () => {
+  const payload = {
+    n: 10,
+    n_positive: 4,
+    n_negative: 6,
+    base_rate: 0.4,
+    score_label: 'Primary',
+    roc_auc: 0.875,
+    roc_auc_se: 0.11,
+    roc_auc_ci_low: 0.66,
+    roc_auc_ci_high: 1.0,
+    pr_auc: 0.85,
+    youden_threshold: 0.65,
+    youden_j: 0.75,
+    alpha: 0.05,
+    roc_curve: [
+      { fpr: 0.0, tpr: 0.0, threshold: 0.95 },
+      { fpr: 0.167, tpr: 0.75, threshold: 0.65 },
+      { fpr: 1.0, tpr: 1.0, threshold: 0.05 },
+    ],
+    pr_curve: [
+      { recall: 0.0, precision: 1.0, threshold: 0.95 },
+      { recall: 0.75, precision: 0.75, threshold: 0.65 },
+      { recall: 1.0, precision: 0.4, threshold: 0.05 },
+    ],
+    comparison_results: [
+      {
+        label: 'Stronger',
+        roc_auc: 0.96,
+        roc_auc_se: 0.05,
+        roc_auc_ci_low: 0.86,
+        roc_auc_ci_high: 1.0,
+        pr_auc: 0.94,
+        youden_threshold: 0.72,
+        youden_j: 0.88,
+        roc_curve: [
+          { fpr: 0.0, tpr: 0.0, threshold: 0.99 },
+          { fpr: 0.0, tpr: 0.75, threshold: 0.72 },
+          { fpr: 1.0, tpr: 1.0, threshold: 0.02 },
+        ],
+        pr_curve: [
+          { recall: 0.0, precision: 1.0, threshold: 0.99 },
+          { recall: 0.75, precision: 1.0, threshold: 0.72 },
+          { recall: 1.0, precision: 0.4, threshold: 0.02 },
+        ],
+      },
+      {
+        label: 'Baseline',
+        roc_auc: 0.58,
+        roc_auc_se: 0.19,
+        roc_auc_ci_low: 0.21,
+        roc_auc_ci_high: 0.95,
+        pr_auc: 0.50,
+        youden_threshold: 0.50,
+        youden_j: 0.25,
+        roc_curve: [
+          { fpr: 0.0, tpr: 0.0, threshold: 0.80 },
+          { fpr: 0.5, tpr: 0.75, threshold: 0.50 },
+          { fpr: 1.0, tpr: 1.0, threshold: 0.10 },
+        ],
+        pr_curve: [
+          { recall: 0.0, precision: 0.5, threshold: 0.80 },
+          { recall: 0.75, precision: 0.5, threshold: 0.50 },
+          { recall: 1.0, precision: 0.4, threshold: 0.10 },
+        ],
+      },
+    ],
+    enrichment_factors: [],
+    top_k_metrics: [],
+  }
+
+  const model = buildVisualization('ranking.classification_metrics', {}, payload)
+  const rocPanel = model.panels.find((p) => p.kind === 'roc-curve')
+  const prPanel = model.panels.find((p) => p.kind === 'pr-curve')
+  const comparisonTable = model.panels.find((p) => p.kind === 'summary-table')
+  assert.ok(rocPanel && prPanel && comparisonTable)
+
+  // Verify threshold bug fix
+  assert.equal(rocPanel.points[1].threshold, 0.65)
+  assert.equal(prPanel.points[1].threshold, 0.65)
+
+  // Verify ranked comparison table ordering (Stronger > Primary > Baseline)
+  assert.deepEqual(
+    comparisonTable.rows.map((r) => [r[0], r[1]]),
+    [[1, 'Stronger'], [2, 'Primary'], [3, 'Baseline']],
+  )
+
+  const rocSpec = panelToPlotly(rocPanel)
+  assertTracesHaveTooltips(rocSpec, 'multi-roc')
+  assertNoNonFiniteNumbers(rocSpec.data, 'multi-roc.data')
+  // 3 score series + 1 chance diagonal = 4 traces
+  assert.equal(rocSpec.data.length, 4)
+  assert.equal(rocSpec.data[0].customdata[1], '0.65')
+
+  const prSpec = panelToPlotly(prPanel)
+  assertTracesHaveTooltips(prSpec, 'multi-pr')
+  assertNoNonFiniteNumbers(prSpec.data, 'multi-pr.data')
+  assert.equal(prSpec.data.length, 3)
+  assert.equal(prSpec.data[0].customdata[1], '0.65')
+
+  const html = renderToStaticMarkup(createElement(ScientificVisualization, { model }))
+  assert.ok(!html.includes('No visual renderer is registered'))
+  assert.equal(/(^|[^A-Za-z])NaN([^A-Za-z]|$)/.test(html), false)
 })

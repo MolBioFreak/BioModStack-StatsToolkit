@@ -898,10 +898,206 @@ function DataTablePanel({ panel }: { panel: VisualizationPanel }) {
   )
 }
 
+function FactorialHeatmapPanel({ panel }: { panel: VisualizationPanel }) {
+  const rawCells = asArray(panel.cells).map(asObject)
+  const cells = rawCells
+    .map((cell) => ({
+      factorA: typeof cell.factorA === 'string' ? cell.factorA : String(cell.factor_a_level ?? ''),
+      factorB: typeof cell.factorB === 'string' ? cell.factorB : String(cell.factor_b_level ?? ''),
+      n: numeric(cell.n) ?? 0,
+      mean: numeric(cell.mean),
+      std: numeric(cell.std),
+    }))
+    .filter((cell): cell is { factorA: string; factorB: string; n: number; mean: number; std: number | null } =>
+      cell.factorA.length > 0 && cell.factorB.length > 0 && cell.mean !== null)
+  const factorALevels = asArray(panel.factorALevels).length > 0
+    ? asArray(panel.factorALevels).map(String)
+    : [...new Set(cells.map((c) => c.factorA))]
+  const factorBLevels = asArray(panel.factorBLevels).length > 0
+    ? asArray(panel.factorBLevels).map(String)
+    : [...new Set(cells.map((c) => c.factorB))]
+  if (cells.length === 0) return <p className="empty-result">No factorial cell summaries available.</p>
+  const lookup = new Map(cells.map((c) => [`${c.factorA}\0${c.factorB}`, c]))
+  const domain = extent(cells.map((c) => c.mean), 0)
+  return (
+    <div className="matrix-wrap">
+      <table className="design-table heatmap-table">
+        <thead>
+          <tr>
+            <th scope="col">{String(panel.yLabel ?? 'Factor A')} \ {String(panel.xLabel ?? 'Factor B')}</th>
+            {factorBLevels.map((bLevel) => <th key={bLevel} scope="col">{bLevel}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {factorALevels.map((aLevel) => (
+            <tr key={aLevel}>
+              <th scope="row">{aLevel}</th>
+              {factorBLevels.map((bLevel) => {
+                const cell = lookup.get(`${aLevel}\0${bLevel}`)
+                if (!cell) return <td key={bLevel}>—</td>
+                const ratio = domain[1] > domain[0] ? (cell.mean - domain[0]) / (domain[1] - domain[0]) : 0.5
+                const pct = Math.round(14 + ratio * 52)
+                return (
+                  <td
+                    key={bLevel}
+                    style={{ background: `color-mix(in srgb, var(--accent-primary) ${pct}%, var(--bg-secondary))` }}
+                    title={`${aLevel} × ${bLevel}: mean ${labelNumber(cell.mean)}${cell.std !== null ? ` ± ${labelNumber(cell.std)}` : ''} (n=${cell.n})`}
+                  >
+                    <strong>{labelNumber(cell.mean)}{cell.std !== null ? ` ± ${labelNumber(cell.std)}` : ''}</strong>
+                    <span className="sig-stars">{`n=${cell.n}`}</span>
+                  </td>
+                )
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function InteractionPlotPanel({ panel }: { panel: VisualizationPanel }) {
+  const rawCells = asArray(panel.cells).map(asObject)
+  const cells = rawCells
+    .map((cell) => ({
+      factorA: typeof cell.factorA === 'string' ? cell.factorA : String(cell.factor_a_level ?? ''),
+      factorB: typeof cell.factorB === 'string' ? cell.factorB : String(cell.factor_b_level ?? ''),
+      mean: numeric(cell.mean),
+      se: numeric(cell.se) ?? 0,
+      n: numeric(cell.n) ?? 0,
+    }))
+    .filter((cell): cell is { factorA: string; factorB: string; mean: number; se: number; n: number } =>
+      cell.factorA.length > 0 && cell.factorB.length > 0 && cell.mean !== null)
+  const factorALevels = asArray(panel.factorALevels).length > 0
+    ? asArray(panel.factorALevels).map(String)
+    : [...new Set(cells.map((c) => c.factorA))]
+  const factorBLevels = asArray(panel.factorBLevels).length > 0
+    ? asArray(panel.factorBLevels).map(String)
+    : [...new Set(cells.map((c) => c.factorB))]
+  if (cells.length === 0 || factorBLevels.length === 0) return <p className="empty-result">No interaction profile data available.</p>
+  const lookup = new Map(cells.map((c) => [`${c.factorA}\0${c.factorB}`, c]))
+  const yValues = cells.flatMap((c) => [c.mean - c.se, c.mean + c.se])
+  const yDomain = extent(yValues, 0.12)
+  const bottom = HEIGHT - MARGIN.bottom
+  const plotWidth = WIDTH - MARGIN.left - MARGIN.right
+  const xPos = (idx: number) =>
+    factorBLevels.length === 1
+      ? MARGIN.left + plotWidth / 2
+      : MARGIN.left + (idx / (factorBLevels.length - 1)) * plotWidth
+  const yPos = (value: number) => scale(value, yDomain, [bottom, MARGIN.top])
+  return (
+    <>
+      <div className="chart-legend">
+        {factorALevels.map((aLevel, idx) => (
+          <span key={aLevel}><i style={{ background: COLORS[idx % COLORS.length] }} />{aLevel}</span>
+        ))}
+      </div>
+      <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={String(panel.title ?? 'Interaction profile')}>
+        <line className="axis-line" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={bottom} y2={bottom} />
+        <line className="axis-line" x1={MARGIN.left} x2={MARGIN.left} y1={MARGIN.top} y2={bottom} />
+        <text x={MARGIN.left - 8} y={MARGIN.top + 6} textAnchor="end">{labelNumber(yDomain[1])}</text>
+        <text x={MARGIN.left - 8} y={bottom} textAnchor="end">{labelNumber(yDomain[0])}</text>
+        <text className="axis-label" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - 7} textAnchor="middle">{String(panel.xLabel ?? 'Factor B')}</text>
+        <text className="axis-label" transform={`translate(14 ${(MARGIN.top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{String(panel.yLabel ?? 'Cell mean (± SE)')}</text>
+        {factorBLevels.map((bLevel, bIdx) => (
+          <text key={bLevel} x={xPos(bIdx)} y={bottom + 18} textAnchor="middle">{bLevel}</text>
+        ))}
+        {factorALevels.map((aLevel, aIdx) => {
+          const color = COLORS[aIdx % COLORS.length]
+          const seriesPts = factorBLevels
+            .map((bLevel, bIdx) => {
+              const cell = lookup.get(`${aLevel}\0${bLevel}`)
+              return cell ? { x: xPos(bIdx), y: yPos(cell.mean), cell, bLevel } : null
+            })
+            .filter((pt): pt is { x: number; y: number; cell: { factorA: string; factorB: string; mean: number; se: number; n: number }; bLevel: string } => pt !== null)
+          return (
+            <g key={aLevel}>
+              {seriesPts.length > 1 ? (
+                <polyline className="chart-line" style={{ stroke: color }} points={seriesPts.map((pt) => `${pt.x},${pt.y}`).join(' ')} />
+              ) : null}
+              {seriesPts.map((pt) => (
+                <g key={`${aLevel}-${pt.bLevel}`}>
+                  {pt.cell.se > 0 ? (
+                    <g className="error-bar">
+                      <line x1={pt.x} x2={pt.x} y1={yPos(pt.cell.mean - pt.cell.se)} y2={yPos(pt.cell.mean + pt.cell.se)} style={{ stroke: color }} />
+                      <line x1={pt.x - 4} x2={pt.x + 4} y1={yPos(pt.cell.mean - pt.cell.se)} y2={yPos(pt.cell.mean - pt.cell.se)} style={{ stroke: color }} />
+                      <line x1={pt.x - 4} x2={pt.x + 4} y1={yPos(pt.cell.mean + pt.cell.se)} y2={yPos(pt.cell.mean + pt.cell.se)} style={{ stroke: color }} />
+                    </g>
+                  ) : null}
+                  <circle className="chart-point" cx={pt.x} cy={pt.y} r={4.5} style={{ fill: color }}>
+                    <title>{`${aLevel} × ${pt.bLevel}: mean ${labelNumber(pt.cell.mean)} ± SE ${labelNumber(pt.cell.se)} (n=${pt.cell.n})`}</title>
+                  </circle>
+                </g>
+              ))}
+            </g>
+          )
+        })}
+      </svg>
+    </>
+  )
+}
+
+function PairedDeltaPanel({ panel }: { panel: VisualizationPanel }) {
+  const pairs = asArray(panel.pairs)
+    .map(asObject)
+    .map((pair, idx) => {
+      const before = numeric(pair.before)
+      const after = numeric(pair.after)
+      const delta = numeric(pair.delta) ?? (before !== null && after !== null ? after - before : null)
+      const label = typeof pair.label === 'string' && pair.label.trim() ? pair.label.trim() : `Pair ${idx + 1}`
+      return { label, delta }
+    })
+    .filter((p): p is { label: string; delta: number } => p.delta !== null)
+    .sort((a, b) => a.delta - b.delta)
+  if (pairs.length === 0) return <p className="empty-result">No paired differences available.</p>
+  const yDomain = extent([...pairs.map((p) => p.delta), 0], 0.12)
+  const bottom = HEIGHT - MARGIN.bottom
+  const y = (value: number) => scale(value, yDomain, [bottom, MARGIN.top])
+  const plotWidth = WIDTH - MARGIN.left - MARGIN.right
+  const slotWidth = plotWidth / pairs.length
+  const barWidth = Math.min(34, Math.max(3, slotWidth * 0.65))
+  const convention = String(panel.deltaConvention ?? 'after minus before')
+  return (
+    <>
+      <div className="chart-legend">
+        <span><i style={{ background: 'var(--accent-primary)' }} />Positive Δ</span>
+        <span><i style={{ background: 'var(--accent-secondary)' }} />Negative Δ</span>
+        <span>Convention: Δ = {convention}</span>
+      </div>
+      <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={String(panel.title ?? 'Sorted paired differences')}>
+        <line className="axis-line" x1={MARGIN.left} x2={WIDTH - MARGIN.right} y1={y(0)} y2={y(0)} />
+        <line className="axis-line" x1={MARGIN.left} x2={MARGIN.left} y1={MARGIN.top} y2={bottom} />
+        <text x={MARGIN.left - 8} y={MARGIN.top + 6} textAnchor="end">{labelNumber(yDomain[1])}</text>
+        <text x={MARGIN.left - 8} y={y(0) + 4} textAnchor="end">0</text>
+        <text x={MARGIN.left - 8} y={bottom} textAnchor="end">{labelNumber(yDomain[0])}</text>
+        <text className="axis-label" x={(MARGIN.left + WIDTH - MARGIN.right) / 2} y={HEIGHT - 7} textAnchor="middle">{String(panel.xLabel ?? 'Pair')}</text>
+        <text className="axis-label" transform={`translate(14 ${(MARGIN.top + bottom) / 2}) rotate(-90)`} textAnchor="middle">{String(panel.yLabel ?? 'Delta (after − before)')}</text>
+        {pairs.map((item, idx) => {
+          const cx = MARGIN.left + slotWidth * (idx + 0.5)
+          const topY = Math.min(y(item.delta), y(0))
+          const barH = Math.max(1.5, Math.abs(y(item.delta) - y(0)))
+          const fill = item.delta > 0 ? 'var(--accent-primary)' : item.delta < 0 ? 'var(--accent-secondary)' : 'var(--text-muted)'
+          return (
+            <g key={`${item.label}-${idx}`}>
+              <rect x={cx - barWidth / 2} y={topY} width={barWidth} height={barH} rx="2" style={{ fill }}>
+                <title>{`${item.label}: Δ = ${labelNumber(item.delta)}`}</title>
+              </rect>
+              {pairs.length <= 16 ? <text x={cx} y={bottom + 18} textAnchor="middle">{item.label}</text> : null}
+            </g>
+          )
+        })}
+      </svg>
+    </>
+  )
+}
+
 function renderPanel(panel: VisualizationPanel) {
   if (panel.kind === 'distribution') return <DistributionPanel panel={panel} />
   if (panel.kind === 'comparison') return <ComparisonPanel panel={panel} />
   if (panel.kind === 'paired-lines') return <PairedPanel panel={panel} />
+  if (panel.kind === 'paired-delta') return <PairedDeltaPanel panel={panel} />
+  if (panel.kind === 'factorial-heatmap') return <FactorialHeatmapPanel panel={panel} />
+  if (panel.kind === 'interaction-plot') return <InteractionPlotPanel panel={panel} />
   if (panel.kind === 'design-matrix') return <MatrixPanel panel={panel} />
   if (panel.kind === 'capability-strip') return <CapabilityPanel panel={panel} />
   if (panel.kind === 'surface-map') return <SurfacePanel panel={panel} />
@@ -917,13 +1113,23 @@ function renderPanel(panel: VisualizationPanel) {
   if (panel.kind === 'acf-bars') return <AcfBarsPanel panel={panel} />
   if (panel.kind === 'summary-table') return <DataTablePanel panel={panel} />
   if (panel.kind === 'roc-curve') {
+    const rawSeries = asArray(panel.series)
+      .map(asObject)
+      .map((entry, idx) => ({
+        label: String(entry.aucLabel ?? entry.label ?? `Series ${idx + 1}`),
+        points: asArray(entry.points).map(asObject) as unknown as Point[],
+        line: true,
+        preserveOrder: true,
+        color: COLORS[idx % COLORS.length],
+      }))
+      .filter((entry) => entry.points.length >= 2)
     return <XYChart
       xLabel={String(panel.xLabel ?? 'FPR')}
       yLabel={String(panel.yLabel ?? 'TPR')}
       xDomainOverride={[0, 1]}
       yDomainOverride={[0, 1]}
       identity
-      series={[{
+      series={rawSeries.length > 0 ? rawSeries : [{
         label: String(panel.aucLabel ?? 'ROC curve'),
         points: asArray(panel.points).map(asObject) as unknown as Point[],
         line: true,
@@ -934,13 +1140,23 @@ function renderPanel(panel: VisualizationPanel) {
   }
   if (panel.kind === 'pr-curve') {
     const baseRate = numeric(panel.baseRate)
+    const rawSeries = asArray(panel.series)
+      .map(asObject)
+      .map((entry, idx) => ({
+        label: String(entry.aucLabel ?? entry.label ?? `Series ${idx + 1}`),
+        points: asArray(entry.points).map(asObject) as unknown as Point[],
+        line: true,
+        preserveOrder: true,
+        color: COLORS[idx % COLORS.length],
+      }))
+      .filter((entry) => entry.points.length >= 2)
     return <XYChart
       xLabel={String(panel.xLabel ?? 'Recall')}
       yLabel={String(panel.yLabel ?? 'Precision')}
       xDomainOverride={[0, 1]}
       yDomainOverride={[0, 1]}
       referenceLines={baseRate !== null ? [{ axis: 'y', value: baseRate, label: `Base rate (${labelNumber(baseRate)})` }] : []}
-      series={[{
+      series={rawSeries.length > 0 ? rawSeries : [{
         label: String(panel.aucLabel ?? 'PR curve'),
         points: asArray(panel.points).map(asObject) as unknown as Point[],
         line: true,

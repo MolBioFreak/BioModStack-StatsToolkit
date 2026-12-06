@@ -43,6 +43,10 @@ class PcaResult:
     explained_variance_ratio: list[float]
     cumulative_explained_variance_ratio: list[float]
     plot_scores: list[list[float]] | None = None
+    sample_labels: list[str] | None = None
+    group_labels: list[str] | None = None
+    plot_sample_indices: list[int] | None = None
+    group_summaries: list[dict[str, Any]] | None = None
     method_version: str = "1.0.0"
 
 
@@ -305,12 +309,81 @@ def distance_clustering(
     )
 
 
+def _parse_pca_labels(
+    raw: Sequence[str] | np.ndarray | None, *, name: str, expected_length: int
+) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1:
+            raise ValueError(f"{name} must be a 1D sequence of nonempty strings")
+        items = raw.tolist()
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        items = list(raw)
+    else:
+        raise ValueError(f"{name} must be a sequence of nonempty strings")
+    if len(items) != expected_length:
+        raise ValueError(f"{name} length must match number of rows")
+    parsed: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or item == "":
+            raise ValueError(f"{name} must contain only nonempty strings")
+        parsed.append(item)
+    return parsed
+
+
+def _pca_group_summaries(
+    scores: np.ndarray, group_labels: list[str], k: int
+) -> list[dict[str, Any]]:
+    grouped_indices: dict[str, list[int]] = {}
+    for idx, label in enumerate(group_labels):
+        grouped_indices.setdefault(label, []).append(idx)
+    summaries: list[dict[str, Any]] = []
+    for group_name, indices in grouped_indices.items():
+        count = len(indices)
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        centroid_pc1 = float(np.mean(scores[idx_arr, 0]))
+        centroid_pc2 = float(np.mean(scores[idx_arr, 1])) if k >= 2 else None
+        rx: float | None = None
+        ry: float | None = None
+        angle_deg: float | None = None
+        if count >= 2 and k >= 2:
+            pts = scores[idx_arr, :2]
+            cov = np.cov(pts, rowvar=False, ddof=1)
+            cov = 0.5 * (cov + cov.T)
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            major_val = max(0.0, float(eigvals[1]))
+            minor_val = max(0.0, float(eigvals[0]))
+            major_vec = eigvecs[:, 1]
+            if major_vec[0] < 0.0 or (major_vec[0] == 0.0 and major_vec[1] < 0.0):
+                major_vec = -major_vec
+            rx = float(1.5 * math.sqrt(major_val))
+            ry = float(1.5 * math.sqrt(minor_val))
+            angle_deg = float(
+                math.degrees(math.atan2(float(major_vec[1]), float(major_vec[0])))
+            )
+        summaries.append(
+            {
+                "group": group_name,
+                "count": count,
+                "centroid_pc1": centroid_pc1,
+                "centroid_pc2": centroid_pc2,
+                "rx": rx,
+                "ry": ry,
+                "angle_deg": angle_deg,
+            }
+        )
+    return summaries
+
+
 def pca(
     matrix: Sequence[Sequence[float]] | np.ndarray,
     *,
     n_components: int = 2,
     standardize: bool = False,
     feature_names: Sequence[str] | None = None,
+    sample_labels: Sequence[str] | np.ndarray | None = None,
+    group_labels: Sequence[str] | np.ndarray | None = None,
 ) -> PcaResult:
     """Compute deterministic-sign SVD PCA scores, loadings, and explained variance ratios."""
     max_rows = effective_max_rows(5000)
@@ -375,6 +448,12 @@ def pca(
         names = [str(x_name) for x_name in feature_names]
     else:
         names = [f"feature_{j}" for j in range(n_features)]
+    parsed_sample_labels = _parse_pca_labels(
+        sample_labels, name="sample_labels", expected_length=n_samples
+    )
+    parsed_group_labels = _parse_pca_labels(
+        group_labels, name="group_labels", expected_length=n_samples
+    )
     x_centered = x - np.mean(x, axis=0, keepdims=True)
     if standardize:
         stds = np.std(x_centered, axis=0, ddof=1)
@@ -402,15 +481,35 @@ def pca(
     cum = [float(val) for val in np.cumsum(ratios_all[:k])]
 
     plot_scores: list[list[float]] | None = None
+    plot_sample_indices: list[int] | None = None
     if n_samples > 1000:
         sample_idx = np.linspace(0, n_samples - 1, 1000, dtype=np.int64)
+        plot_sample_indices = [int(idx) for idx in sample_idx]
         plot_dims = min(2, k)
         plot_scores = [
             [float(val) for val in row] for row in scores[sample_idx, :plot_dims]
         ]
-    scores_out = (
-        [[float(val) for val in row] for row in scores] if n_samples <= 5000 else []
+    group_summaries = (
+        _pca_group_summaries(scores, parsed_group_labels, k)
+        if parsed_group_labels is not None
+        else None
     )
+    if n_samples <= 5000:
+        scores_out = [[float(val) for val in row] for row in scores]
+        sample_labels_out = parsed_sample_labels
+        group_labels_out = parsed_group_labels
+    else:
+        scores_out = []
+        sample_labels_out = (
+            [parsed_sample_labels[idx] for idx in plot_sample_indices]
+            if parsed_sample_labels is not None and plot_sample_indices is not None
+            else None
+        )
+        group_labels_out = (
+            [parsed_group_labels[idx] for idx in plot_sample_indices]
+            if parsed_group_labels is not None and plot_sample_indices is not None
+            else None
+        )
     return PcaResult(
         n_samples=n_samples,
         n_features=n_features,
@@ -424,6 +523,10 @@ def pca(
         explained_variance_ratio=evr,
         cumulative_explained_variance_ratio=cum,
         plot_scores=plot_scores,
+        sample_labels=sample_labels_out,
+        group_labels=group_labels_out,
+        plot_sample_indices=plot_sample_indices,
+        group_summaries=group_summaries,
     )
 
 

@@ -7,7 +7,7 @@ from copy import deepcopy
 from typing import Any, Final
 
 MAX_VECTOR_ITEMS: Final = 10_000
-MAX_DESIGN_COLUMNS: Final = 32
+MAX_DESIGN_COLUMNS: Final = 64
 MAX_RESAMPLES: Final = 50_000
 MAX_GROUP_LEVELS: Final = 100
 
@@ -201,7 +201,10 @@ EXPANDED_TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
                     "minItems": 2,
                     "maxItems": MAX_VECTOR_ITEMS,
                 },
-                "method": {"type": "string", "enum": ["holm", "benjamini_hochberg", "bonferroni"]},
+                "method": {
+                    "type": "string",
+                    "enum": ["holm", "benjamini_hochberg", "bonferroni"],
+                },
                 "alpha": deepcopy(_ALPHA),
                 "labels": _string_list(minimum=2, maximum=MAX_VECTOR_ITEMS),
             },
@@ -305,6 +308,12 @@ EXPANDED_TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
             {
                 "before": _numbers(),
                 "after": _numbers(),
+                "pair_labels": {
+                    "type": ["array", "null"],
+                    "items": deepcopy(_SHORT_STRING),
+                    "minItems": 2,
+                    "maxItems": MAX_VECTOR_ITEMS,
+                },
                 "alternative": {
                     "type": "string",
                     "enum": ["two_sided", "less", "greater"],

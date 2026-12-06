@@ -114,6 +114,11 @@ export const FIELD_LABELS: Record<string, string> = {
   log_base: 'Logarithm base',
   enrichment_fractions: 'Enrichment fractions',
   top_k: 'Top-k cutoffs',
+  sample_labels: 'Sample labels',
+  group_labels: 'Group labels',
+  pair_labels: 'Pair labels',
+  score_label: 'Primary score label',
+  comparison_series: 'Comparison score series',
 }
 
 export const FIELD_HELP: Record<string, string> = {
@@ -150,6 +155,11 @@ export const FIELD_HELP: Record<string, string> = {
   objectives: 'JSON array of {"key", "direction": "min"|"max", "weight"} entries.',
   times: 'Optional time coordinate column aligned with measurements.',
   standardize: 'Scale each feature to zero mean and unit variance before PCA.',
+  sample_labels: 'Optional per-sample identifiers aligned with matrix rows.',
+  group_labels: 'Optional per-sample group labels for coloring and 2D spread ellipses.',
+  pair_labels: 'Optional per-pair identifiers aligned with Before and After measurements.',
+  score_label: 'Optional display name for the primary score vector.',
+  comparison_series: 'Optional mapping of up to 12 additional score vectors aligned with binary labels.',
 }
 
 const EXPANDED_TOOL_IDS = new Set([
@@ -336,7 +346,12 @@ export function buildGuidedFields(
     const itemType = schemaPrimaryType(property.items?.type)
     const options = Array.isArray(property.enum) ? property.enum.map(String) : []
     let kind: GuidedField['kind'] = 'text'
-    let value: GuidedField['value'] = typeof request[key] === 'number' ? (request[key] as number) : ''
+    let value: GuidedField['value'] =
+      typeof request[key] === 'number'
+        ? (request[key] as number)
+        : typeof request[key] === 'string'
+          ? (request[key] as string)
+          : ''
     if (options.length > 0) {
       kind = 'select'
       value = typeof request[key] === 'string' ? request[key] : (options[0] ?? '')
@@ -452,6 +467,10 @@ export function updateGuidedRequest(
     } catch {
       throw new Error(`${field.label} must be valid JSON`)
     }
+    return next
+  }
+  if (!field.required && field.kind === 'text' && source.trim() === '') {
+    delete next[field.key]
     return next
   }
   next[field.key] = source
@@ -1097,6 +1116,41 @@ export function buildAnalysisCsv(
       ]),
     )
   }
+  if (toolId === 'inference.factorial_anova') {
+    const table = Array.isArray(result.anova_table) ? result.anova_table.map(objectValue) : []
+    if (table.length > 0) {
+      return csvTable(
+        ['term', 'degrees_of_freedom', 'sum_of_squares', 'mean_square', 'f_statistic', 'p_value', 'partial_eta_squared', 'reject'],
+        table.map((row) => [
+          row.term,
+          row.degrees_of_freedom,
+          row.sum_of_squares,
+          row.mean_square,
+          row.f_statistic,
+          row.p_value,
+          row.partial_eta_squared,
+          row.reject,
+        ]),
+      )
+    }
+  }
+  if (toolId === 'inference.wilcoxon_signed_rank') {
+    const plotPairs = Array.isArray(result.plot_pairs) ? result.plot_pairs.map(objectValue) : []
+    if (plotPairs.length > 0) {
+      return csvTable(
+        ['label', 'before', 'after', 'delta_after_minus_before'],
+        plotPairs.map((pair) => [pair.label, pair.before, pair.after, pair.delta]),
+      )
+    }
+    const before = numberArray(request.before)
+    const after = numberArray(request.after)
+    if (before.length > 0 && before.length === after.length) {
+      return csvTable(
+        ['pair', 'before', 'after', 'delta_after_minus_before'],
+        before.map((value, index) => [index + 1, value, after[index], after[index] - value]),
+      )
+    }
+  }
   if (toolId === 'inference.paired_t') {
     const before = numberArray(request.before)
     const after = numberArray(request.after)
@@ -1131,11 +1185,247 @@ const LEGACY_INFERENCE_IDS = new Set([
   'inference.one_sample_t', 'inference.paired_t', 'inference.welch_t',
 ])
 
+function factorialTermLabel(term: string): string {
+  if (term === 'factor_a') return 'Factor A'
+  if (term === 'factor_b') return 'Factor B'
+  if (term === 'factor_a:factor_b') return 'Factor A × Factor B'
+  if (term === 'residual') return 'Residual'
+  return titleCase(term)
+}
+
+function factorialAnovaVisualization(result: JsonObject): VisualizationModel {
+  const anovaTable = Array.isArray(result.anova_table) ? result.anova_table.map(objectValue) : []
+  const cellSummaries = Array.isArray(result.cell_summaries) ? result.cell_summaries.map(objectValue) : []
+  const marginalSummaries = Array.isArray(result.marginal_summaries) ? result.marginal_summaries.map(objectValue) : []
+  const cells = cellSummaries
+    .map((cell) => ({
+      factorA: String(cell.factor_a_level ?? ''),
+      factorB: String(cell.factor_b_level ?? ''),
+      n: finiteNumber(cell.n) ?? 0,
+      mean: finiteNumber(cell.mean),
+      std: finiteNumber(cell.std),
+      se: finiteNumber(cell.se),
+    }))
+    .filter(
+      (cell): cell is {
+        factorA: string
+        factorB: string
+        n: number
+        mean: number
+        std: number | null
+        se: number | null
+      } => cell.factorA.length > 0 && cell.factorB.length > 0 && cell.mean !== null,
+    )
+  const marginals = marginalSummaries
+    .map((item) => ({
+      factor: String(item.factor ?? ''),
+      level: String(item.level ?? ''),
+      n: finiteNumber(item.n) ?? 0,
+      mean: finiteNumber(item.mean),
+      std: finiteNumber(item.std),
+      se: finiteNumber(item.se),
+    }))
+    .filter(
+      (item): item is {
+        factor: string
+        level: string
+        n: number
+        mean: number
+        std: number | null
+        se: number | null
+      } => item.factor.length > 0 && item.level.length > 0 && item.mean !== null,
+    )
+  const factorALevels = Array.isArray(result.factor_a_levels) && result.factor_a_levels.length > 0
+    ? result.factor_a_levels.map(String)
+    : [...new Set(cells.map((cell) => cell.factorA))]
+  const factorBLevels = Array.isArray(result.factor_b_levels) && result.factor_b_levels.length > 0
+    ? result.factor_b_levels.map(String)
+    : [...new Set(cells.map((cell) => cell.factorB))]
+
+  const panels: VisualizationPanel[] = []
+  if (cells.length > 0 && factorALevels.length > 0 && factorBLevels.length > 0) {
+    panels.push({
+      kind: 'factorial-heatmap',
+      title: 'Cell means heatmap (Factor A × Factor B)',
+      purpose: 'Visualizes observed cell means annotated with sample SD and replicate counts across every Factor A by Factor B combination to highlight main shifts and non-additive cell structure.',
+      xLabel: 'Factor B',
+      yLabel: 'Factor A',
+      factorALevels,
+      factorBLevels,
+      cells,
+    })
+    panels.push({
+      kind: 'interaction-plot',
+      title: 'Interaction profile (Factor A across Factor B)',
+      purpose: 'Traces cell mean profiles for each Factor A level across Factor B levels with ± SE error bars; diverging or crossing trajectories indicate interaction between factors.',
+      xLabel: 'Factor B',
+      yLabel: 'Cell mean (± SE)',
+      factorALevels,
+      factorBLevels,
+      cells,
+      marginals,
+    })
+  }
+  if (anovaTable.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Two-factor ANOVA decomposition',
+      purpose: 'Reports exact degrees of freedom, sums of squares, mean squares, F statistics, p-values, partial η², and significance calls for main effects, interaction, and residual error.',
+      columns: ['Term', 'df', 'Sum of squares', 'Mean square', 'F', 'p-value', 'Partial η²', 'Significant'],
+      rows: anovaTable.map((row) => [
+        factorialTermLabel(String(row.term ?? '')),
+        finiteNumber(row.degrees_of_freedom),
+        finiteNumber(row.sum_of_squares),
+        finiteNumber(row.mean_square),
+        finiteNumber(row.f_statistic),
+        finiteNumber(row.p_value),
+        finiteNumber(row.partial_eta_squared),
+        typeof row.reject === 'boolean' ? (row.reject ? 'Yes' : 'No') : '—',
+      ]),
+    })
+  }
+
+  const effectRows = anovaTable.filter((row) => String(row.term ?? '') !== 'residual')
+  const interactionRow = effectRows.find((row) => String(row.term ?? '') === 'factor_a:factor_b')
+  const anySignificant = effectRows.some((row) => row.reject === true)
+  const interactionSignificant = interactionRow?.reject === true
+  const metrics: VisualizationMetric[] = effectRows.map((row) => {
+    const term = String(row.term ?? '')
+    const label = term === 'factor_a:factor_b' ? 'Interaction F' : `${factorialTermLabel(term)} F`
+    const pVal = finiteNumber(row.p_value)
+    const eta = finiteNumber(row.partial_eta_squared)
+    const detailParts: string[] = []
+    if (pVal !== null) detailParts.push(`p = ${displayNumber(pVal, 4)}`)
+    if (eta !== null) detailParts.push(`ηp² = ${displayNumber(eta, 3)}`)
+    return metric(
+      label,
+      row.f_statistic,
+      row.reject === true ? 'positive' : 'neutral',
+      detailParts.length > 0 ? detailParts.join(' · ') : undefined,
+    )
+  })
+  const residualDf = finiteNumber(result.residual_degrees_of_freedom)
+  if (finiteNumber(result.n_analyzed) !== null || residualDf !== null) {
+    metrics.push(
+      metric(
+        'Observations',
+        result.n_analyzed ?? '—',
+        'neutral',
+        residualDf !== null ? `Residual df = ${displayNumber(residualDf, 0)}` : undefined,
+      ),
+    )
+  }
+
+  const ssLabel = String(result.sum_of_squares ?? 'type_2').replaceAll('_', ' ')
+  return {
+    family: 'statistical inference',
+    title: interactionSignificant
+      ? 'Significant factorial interaction detected'
+      : anySignificant
+        ? 'Significant factorial effect detected'
+        : 'No significant factorial effect detected',
+    subtitle: `${factorALevels.length} × ${factorBLevels.length} design · ${ssLabel} SS · α = ${displayNumber(result.alpha ?? 0.05, 3)} · ${String(result.n_analyzed ?? '—')} observations`,
+    metrics,
+    panels,
+    notes: warningsFrom(result),
+  }
+}
+
+function wilcoxonSignedRankVisualization(
+  request: JsonObject,
+  result: JsonObject,
+): VisualizationModel {
+  const significant = result.significant === true
+  const pValue = finiteNumber(result.p_value)
+  const alpha = finiteNumber(result.alpha) ?? 0.05
+  const signConvention = typeof result.sign_convention === 'string' && result.sign_convention.trim()
+    ? result.sign_convention.trim()
+    : 'before minus after'
+  const deltaConvention = typeof result.plot_pairs_delta_convention === 'string' && result.plot_pairs_delta_convention.trim()
+    ? result.plot_pairs_delta_convention.trim()
+    : 'after minus before'
+
+  const rawPlotPairs = Array.isArray(result.plot_pairs) ? result.plot_pairs.map(objectValue) : []
+  let pairs: Array<{ index: number; label: string; before: number; after: number; delta: number }> = rawPlotPairs
+    .map((pair, idx) => {
+      const before = finiteNumber(pair.before)
+      const after = finiteNumber(pair.after)
+      if (before === null || after === null) return null
+      const delta = finiteNumber(pair.delta) ?? (after - before)
+      const label = typeof pair.label === 'string' && pair.label.trim() ? pair.label.trim() : `Pair ${idx + 1}`
+      return { index: idx + 1, label, before, after, delta }
+    })
+    .filter((pair): pair is { index: number; label: string; before: number; after: number; delta: number } => pair !== null)
+
+  if (pairs.length === 0) {
+    const before = numberArray(request.before)
+    const after = numberArray(request.after)
+    const reqLabels = Array.isArray(request.pair_labels) ? request.pair_labels.map(String) : []
+    const pairCount = Math.min(before.length, after.length)
+    pairs = Array.from({ length: pairCount }, (_, idx) => ({
+      index: idx + 1,
+      label: reqLabels[idx]?.trim() ? reqLabels[idx].trim() : `Pair ${idx + 1}`,
+      before: before[idx],
+      after: after[idx],
+      delta: after[idx] - before[idx],
+    }))
+  }
+
+  const panels: VisualizationPanel[] = []
+  if (pairs.length > 0) {
+    panels.push({
+      kind: 'paired-lines',
+      title: 'Within-pair before and after trajectories',
+      purpose: 'Connects matched before and after observations for each pair so individual shift direction, consistency, and extreme pairs remain visible alongside the signed-rank test.',
+      yLabel: 'Observed measurement',
+      p_value: pValue,
+      alpha,
+      pairs,
+    })
+    panels.push({
+      kind: 'paired-delta',
+      title: 'Sorted paired shifts (After − Before)',
+      purpose: 'Orders individual paired differences (after minus before) around zero so net shift direction, asymmetry, and extreme paired changes are directly comparable.',
+      xLabel: 'Pair',
+      yLabel: 'Delta (after − before)',
+      deltaConvention,
+      pairs,
+    })
+  }
+
+  const notes = warningsFrom(result)
+  const matchedPairs = finiteNumber(result.matched_pair_count)
+  if (matchedPairs !== null && pairs.length > 0 && matchedPairs > pairs.length) {
+    notes.push(`Pair plots display ${pairs.length} evenly sampled pairs out of ${matchedPairs} total matched pairs.`)
+  }
+
+  return {
+    family: 'statistical inference',
+    title: significant ? 'Significant paired shift detected' : 'No significant paired shift detected',
+    subtitle: `${String(result.method ?? 'scipy_wilcoxon_signed_rank')} (${String(result.method_used ?? 'auto')}) · α = ${displayNumber(alpha, 3)} · ${String(result.matched_pair_count ?? pairs.length)} matched pairs`,
+    metrics: [
+      ...(finiteNumber(result.statistic) !== null ? [metric('Statistic', result.statistic)] : []),
+      ...(pValue !== null ? [metric('p-value', pValue, significant ? 'positive' : 'neutral')] : []),
+      ...(finiteNumber(result.median_paired_difference) !== null ? [metric('Median paired diff', result.median_paired_difference, 'neutral', signConvention)] : []),
+      ...(finiteNumber(result.rank_biserial_correlation) !== null ? [metric('Rank-biserial r', result.rank_biserial_correlation)] : []),
+      ...(matchedPairs !== null ? [metric('Matched pairs', matchedPairs)] : []),
+    ],
+    panels,
+    notes,
+  }
+}
+
 function expandedInferenceVisualization(
   toolId: string,
   request: JsonObject,
   result: JsonObject,
 ): VisualizationModel {
+  if (toolId === 'inference.factorial_anova') {
+    return factorialAnovaVisualization(result)
+  }
+  if (toolId === 'inference.wilcoxon_signed_rank') {
+    return wilcoxonSignedRankVisualization(request, result)
+  }
   const significant = result.significant === true
   const pValue = finiteNumber(result.corrected_p_value) ?? finiteNumber(result.p_value)
   const statistic = finiteNumber(result.observed_statistic) ?? finiteNumber(result.statistic)
@@ -1918,6 +2208,10 @@ function pcaVisualization(result: JsonObject): VisualizationModel {
   const sv = numberArray(result.singular_values)
   const featureNames = Array.isArray(result.feature_names) ? result.feature_names.map(String) : []
   const loadings = Array.isArray(result.loadings) ? result.loadings.map((row) => numberArray(row)) : []
+  const sampleLabels = Array.isArray(result.sample_labels) ? result.sample_labels.map(String) : []
+  const groupLabels = Array.isArray(result.group_labels) ? result.group_labels.map(String) : []
+  const plotSampleIndices = Array.isArray(result.plot_sample_indices) ? numberArray(result.plot_sample_indices) : []
+  const rawGroupSummaries = Array.isArray(result.group_summaries) ? result.group_summaries.map(objectValue) : []
   const nSamples = finiteNumber(result.n_samples) ?? 0
   const nFeatures = finiteNumber(result.n_features) ?? featureNames.length
   const nComponents = finiteNumber(result.n_components) ?? evr.length
@@ -1927,6 +2221,54 @@ function pcaVisualization(result: JsonObject): VisualizationModel {
     : Array.isArray(result.scores) ? (result.scores as unknown[]) : []
   const panels: VisualizationPanel[] = []
   const notes = warningsFrom(result)
+
+  const resolveIndexedLabel = (labels: string[], plotIdx: number, origIdx: number, fallback: string): string => {
+    if (labels.length === 0) return fallback
+    if (hasPlotScores && labels.length === rawScores.length && nSamples !== rawScores.length) {
+      const candidate = labels[plotIdx]?.trim()
+      return candidate || fallback
+    }
+    if (origIdx >= 0 && origIdx < labels.length) {
+      const candidate = labels[origIdx]?.trim()
+      return candidate || fallback
+    }
+    if (plotIdx >= 0 && plotIdx < labels.length) {
+      const candidate = labels[plotIdx]?.trim()
+      return candidate || fallback
+    }
+    return fallback
+  }
+
+  const loadingVectors = nComponents >= 2 && loadings.length >= 2 && loadings[0].length > 0 && loadings[1].length === loadings[0].length
+    ? loadings[0]
+        .map((dx, idx) => ({
+          label: featureNames[idx] ?? `feature_${idx}`,
+          dx,
+          dy: loadings[1][idx],
+          mag: Math.hypot(dx, loadings[1][idx]),
+        }))
+        .filter((vec) => Number.isFinite(vec.dx) && Number.isFinite(vec.dy) && vec.mag > 0)
+        .sort((a, b) => b.mag - a.mag)
+        .slice(0, 12)
+        .map(({ label, dx, dy }) => ({ label, dx, dy }))
+    : []
+
+  const groupEllipses = nComponents >= 2
+    ? rawGroupSummaries
+        .map((summary) => {
+          const group = typeof summary.group === 'string' && summary.group.trim() ? summary.group.trim() : ''
+          const cx = finiteNumber(summary.centroid_pc1)
+          const cy = finiteNumber(summary.centroid_pc2)
+          const rx = finiteNumber(summary.rx)
+          const ry = finiteNumber(summary.ry)
+          const angleDeg = finiteNumber(summary.angle_deg)
+          const count = finiteNumber(summary.count) ?? 0
+          if (!group || cx === null || cy === null || rx === null || ry === null || angleDeg === null) return null
+          if (rx <= 0 && ry <= 0) return null
+          return { group, cx, cy, rx, ry, angleDeg, count }
+        })
+        .filter((item): item is { group: string; cx: number; cy: number; rx: number; ry: number; angleDeg: number; count: number } => item !== null)
+    : []
 
   if (rawScores.length > 0) {
     const maxPoints = 1000
@@ -1945,7 +2287,12 @@ function pcaVisualization(result: JsonObject): VisualizationModel {
         pc2 = finiteNumber(obj.pc2 ?? obj.y ?? obj.PC2) ?? index + 1
       }
       if (pc1 !== null && pc2 !== null) {
-        points.push({ x: pc1, y: pc2, group: 'Samples', label: `Sample ${index + 1}` })
+        const origIdx = hasPlotScores && plotSampleIndices.length === rawScores.length
+          ? plotSampleIndices[index]
+          : index
+        const sampleLabel = resolveIndexedLabel(sampleLabels, index, origIdx, `Sample ${origIdx + 1}`)
+        const groupLabel = resolveIndexedLabel(groupLabels, index, origIdx, 'Samples')
+        points.push({ x: pc1, y: pc2, group: groupLabel, label: sampleLabel })
       }
     }
     if (hasPlotScores || rawScores.length > maxPoints) {
@@ -1954,11 +2301,15 @@ function pcaVisualization(result: JsonObject): VisualizationModel {
     if (points.length > 0) {
       panels.push({
         kind: 'cluster-scatter',
-        title: nComponents >= 2 ? 'PC1 vs PC2 score scatter' : 'PC1 score profile',
-        purpose: 'Projects observations onto leading principal components to expose clusters, gradients, and outliers using server-computed or bounded sampled scores.',
+        title: nComponents >= 2
+          ? (loadingVectors.length > 0 ? 'PC1 vs PC2 score biplot' : 'PC1 vs PC2 score scatter')
+          : 'PC1 score profile',
+        purpose: 'Projects observations onto leading principal components colored by group with scaled feature loading vectors and spread ellipses to expose separation, gradients, and dominant feature axes.',
         xLabel: evr[0] !== undefined ? `PC1 (${formatPercent(evr[0])})` : 'PC1',
         yLabel: nComponents >= 2 ? (evr[1] !== undefined ? `PC2 (${formatPercent(evr[1])})` : 'PC2') : 'Sample index',
         points,
+        ...(loadingVectors.length > 0 ? { loadingVectors } : {}),
+        ...(groupEllipses.length > 0 ? { groupEllipses } : {}),
       })
     }
   }
@@ -2021,37 +2372,141 @@ function classificationMetricsVisualization(result: JsonObject): VisualizationMo
   const rocHigh = finiteNumber(result.roc_auc_ci_high)
   const prAuc = finiteNumber(result.pr_auc)
   const baseRate = finiteNumber(result.base_rate)
+  const scoreLabel = typeof result.score_label === 'string' && result.score_label.trim()
+    ? result.score_label.trim()
+    : null
+  const primaryName = scoreLabel ?? 'Primary score'
+
+  const mapRocPoints = (raw: JsonObject[]) =>
+    raw
+      .map((pt) => ({
+        x: finiteNumber(pt.fpr),
+        y: finiteNumber(pt.tpr),
+        threshold: finiteNumber(pt.threshold),
+      }))
+      .filter((pt): pt is { x: number; y: number; threshold: number | null } => pt.x !== null && pt.y !== null)
+
+  const mapPrPoints = (raw: JsonObject[]) =>
+    raw
+      .map((pt) => ({
+        x: finiteNumber(pt.recall),
+        y: finiteNumber(pt.precision),
+        threshold: finiteNumber(pt.threshold),
+      }))
+      .filter((pt): pt is { x: number; y: number; threshold: number | null } => pt.x !== null && pt.y !== null)
+
   const rawRoc = Array.isArray(result.roc_curve) ? result.roc_curve.map(objectValue) : []
   const rawPr = Array.isArray(result.pr_curve) ? result.pr_curve.map(objectValue) : []
-  const rocPoints = rawRoc
-    .map((pt) => ({ x: finiteNumber(pt.fpr), y: finiteNumber(pt.tpr) }))
-    .filter((pt): pt is { x: number; y: number } => pt.x !== null && pt.y !== null)
-  const prPoints = rawPr
-    .map((pt) => ({ x: finiteNumber(pt.recall), y: finiteNumber(pt.precision) }))
-    .filter((pt): pt is { x: number; y: number } => pt.x !== null && pt.y !== null)
+  const rocPoints = mapRocPoints(rawRoc)
+  const prPoints = mapPrPoints(rawPr)
+  const comparisonResults = Array.isArray(result.comparison_results)
+    ? result.comparison_results.map(objectValue)
+    : []
+  const hasComparisons = comparisonResults.length > 0
   const panels: VisualizationPanel[] = []
 
-  if (rocPoints.length >= 2) {
+  const primaryRocLabel = hasComparisons || scoreLabel
+    ? `${primaryName}${rocAuc !== null ? ` (AUC ${displayNumber(rocAuc, 3)})` : ''}`
+    : (rocAuc !== null ? `ROC-AUC ${displayNumber(rocAuc, 3)}` : 'ROC curve')
+  const primaryPrLabel = hasComparisons || scoreLabel
+    ? `${primaryName}${prAuc !== null ? ` (PR-AUC ${displayNumber(prAuc, 3)})` : ''}`
+    : (prAuc !== null ? `PR-AUC ${displayNumber(prAuc, 3)}` : 'PR curve')
+
+  const rocSeries = hasComparisons
+    ? [
+        ...(rocPoints.length >= 2 ? [{ label: primaryName, aucLabel: primaryRocLabel, points: rocPoints }] : []),
+        ...comparisonResults.map((comp, idx) => {
+          const compLabel = typeof comp.label === 'string' && comp.label.trim() ? comp.label.trim() : `Series ${idx + 1}`
+          const compAuc = finiteNumber(comp.roc_auc)
+          const compPoints = mapRocPoints(Array.isArray(comp.roc_curve) ? comp.roc_curve.map(objectValue) : [])
+          return {
+            label: compLabel,
+            aucLabel: `${compLabel}${compAuc !== null ? ` (AUC ${displayNumber(compAuc, 3)})` : ''}`,
+            points: compPoints,
+          }
+        }).filter((entry) => entry.points.length >= 2),
+      ]
+    : []
+
+  const prSeries = hasComparisons
+    ? [
+        ...(prPoints.length >= 2 ? [{ label: primaryName, aucLabel: primaryPrLabel, points: prPoints }] : []),
+        ...comparisonResults.map((comp, idx) => {
+          const compLabel = typeof comp.label === 'string' && comp.label.trim() ? comp.label.trim() : `Series ${idx + 1}`
+          const compPr = finiteNumber(comp.pr_auc)
+          const compPoints = mapPrPoints(Array.isArray(comp.pr_curve) ? comp.pr_curve.map(objectValue) : [])
+          return {
+            label: compLabel,
+            aucLabel: `${compLabel}${compPr !== null ? ` (PR-AUC ${displayNumber(compPr, 3)})` : ''}`,
+            points: compPoints,
+          }
+        }).filter((entry) => entry.points.length >= 2),
+      ]
+    : []
+
+  if (rocPoints.length >= 2 || rocSeries.length > 0) {
     panels.push({
       kind: 'roc-curve',
-      title: 'ROC curve',
+      title: hasComparisons ? 'ROC curve comparison' : 'ROC curve',
       purpose: 'Plots true positive rate against false positive rate from server-sampled thresholds against the chance diagonal to diagnose global ranking discrimination.',
       xLabel: 'False positive rate (FPR)',
       yLabel: 'True positive rate (TPR)',
       points: rocPoints,
-      aucLabel: rocAuc !== null ? `ROC-AUC ${displayNumber(rocAuc, 3)}` : 'ROC curve',
+      aucLabel: primaryRocLabel,
+      ...(rocSeries.length > 0 ? { series: rocSeries } : {}),
     })
   }
-  if (prPoints.length >= 2) {
+  if (prPoints.length >= 2 || prSeries.length > 0) {
     panels.push({
       kind: 'pr-curve',
-      title: 'Precision–recall curve',
+      title: hasComparisons ? 'Precision–recall curve comparison' : 'Precision–recall curve',
       purpose: 'Tracks positive predictive precision across recall levels relative to the base rate so minority-class screening performance is clear.',
       xLabel: 'Recall',
       yLabel: 'Precision',
       points: prPoints,
       baseRate,
-      aucLabel: prAuc !== null ? `PR-AUC ${displayNumber(prAuc, 3)}` : 'PR curve',
+      aucLabel: primaryPrLabel,
+      ...(prSeries.length > 0 ? { series: prSeries } : {}),
+    })
+  }
+  if (hasComparisons) {
+    const rankedEntries = [
+      {
+        label: primaryName,
+        rocAuc,
+        ciLow: rocLow,
+        ciHigh: rocHigh,
+        prAuc,
+        youdenJ: finiteNumber(result.youden_j),
+        youdenThreshold: finiteNumber(result.youden_threshold),
+      },
+      ...comparisonResults.map((comp, idx) => ({
+        label: typeof comp.label === 'string' && comp.label.trim() ? comp.label.trim() : `Series ${idx + 1}`,
+        rocAuc: finiteNumber(comp.roc_auc),
+        ciLow: finiteNumber(comp.roc_auc_ci_low),
+        ciHigh: finiteNumber(comp.roc_auc_ci_high),
+        prAuc: finiteNumber(comp.pr_auc),
+        youdenJ: finiteNumber(comp.youden_j),
+        youdenThreshold: finiteNumber(comp.youden_threshold),
+      })),
+    ].sort((a, b) => (b.rocAuc ?? -1) - (a.rocAuc ?? -1) || (b.prAuc ?? -1) - (a.prAuc ?? -1))
+
+    panels.push({
+      kind: 'summary-table',
+      title: 'Ranked score series comparison',
+      purpose: 'Ranks the primary and comparison score vectors by DeLong ROC-AUC with 95% confidence intervals, PR-AUC, and Youden J operating thresholds on identical labels.',
+      columns: ['Rank', 'Score series', 'ROC-AUC', 'DeLong 95% CI', 'PR-AUC', 'Youden J', 'Youden threshold'],
+      rows: rankedEntries.map((entry, idx) => [
+        idx + 1,
+        entry.label,
+        entry.rocAuc,
+        entry.ciLow !== null && entry.ciHigh !== null
+          ? `[${displayNumber(entry.ciLow, 3)}, ${displayNumber(entry.ciHigh, 3)}]`
+          : '—',
+        entry.prAuc,
+        entry.youdenJ,
+        entry.youdenThreshold,
+      ]),
     })
   }
   if (rocPoints.length < 2 && prPoints.length < 2 && (rocAuc !== null || prAuc !== null)) {

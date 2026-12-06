@@ -340,6 +340,9 @@ _COLUMNAR_ROW_DATA_PATHS: Final[frozenset[str]] = frozenset(
         "input.categorical_predictors",
         "input.random_slope_predictors",
         "input.design_rows",
+        "input.sample_labels",
+        "input.group_labels",
+        "input.pair_labels",
     }
 )
 _MAX_PARETO_HIGHDIM_ROWS: Final = 10_000
@@ -353,6 +356,8 @@ def _should_lift_max_items(
     if path in _COLUMNAR_ROW_DATA_PATHS:
         return True
     if path.startswith("input.columns.") and path.count(".") == 2:
+        return True
+    if path.startswith("input.comparison_series.") and path.count(".") == 2:
         return True
     return False
 

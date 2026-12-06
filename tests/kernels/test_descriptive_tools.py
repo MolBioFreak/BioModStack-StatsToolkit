@@ -159,7 +159,9 @@ def test_descriptive_summary_matches_numpy_reference_to_1e_12() -> None:
         assert col_e["histogram"] is None
 
 
-def test_descriptive_summary_shared_bins_and_explicit_range_and_nonfinite_python() -> None:
+def test_descriptive_summary_shared_bins_and_explicit_range_and_nonfinite_python() -> (
+    None
+):
     res = execute_tool(
         "descriptive.summary",
         {
@@ -224,7 +226,9 @@ def test_descriptive_summary_100k_vector_and_durable_run(tmp_path: Path) -> None
 
         # Artifacts, outputs, and events endpoints succeed
         assert client.get(f"/api/v1/runs/{run['run_id']}/artifacts").status_code == 200
-        assert client.get(f"/api/v1/runs/{run['run_id']}/outputs/keys").status_code == 200
+        assert (
+            client.get(f"/api/v1/runs/{run['run_id']}/outputs/keys").status_code == 200
+        )
         assert client.get(f"/api/v1/runs/{run['run_id']}/events").status_code == 200
 
         # >100,000 items rejected with 422
@@ -272,13 +276,19 @@ def test_hierarchical_summary_reproduces_cm_reference_to_1e_9(tmp_path: Path) ->
     )
     assert got["has_valid_data"] is True
     assert got["mean"] == pytest.approx(ref["mean"], abs=1e-12)
-    assert got["outer_support_fraction"] == pytest.approx(ref["outer_support_fraction"], abs=1e-12)
-    assert got["coordinate_support_fraction"] == pytest.approx(ref["coordinate_support_fraction"], abs=1e-12)
+    assert got["outer_support_fraction"] == pytest.approx(
+        ref["outer_support_fraction"], abs=1e-12
+    )
+    assert got["coordinate_support_fraction"] == pytest.approx(
+        ref["coordinate_support_fraction"], abs=1e-12
+    )
     assert got["valid_coordinate_count"] == ref["valid_coordinate_count"]
     assert got["expected_coordinate_count"] == ref["expected_coordinate_count"]
     assert got["between_variance"] == pytest.approx(ref["between_variance"], abs=1e-12)
     assert got["between_range"] == pytest.approx(ref["between_range"], abs=1e-12)
-    assert got["stratum_mean_median"] == pytest.approx(ref["stratum_mean_median"], abs=1e-12)
+    assert got["stratum_mean_median"] == pytest.approx(
+        ref["stratum_mean_median"], abs=1e-12
+    )
     assert got["stratum_mean_iqr"] == pytest.approx(ref["stratum_mean_iqr"], abs=1e-12)
 
     for outer, ref_stratum in ref["strata"].items():
@@ -295,9 +305,15 @@ def test_hierarchical_summary_reproduces_cm_reference_to_1e_9(tmp_path: Path) ->
             if ref_stratum["variance"] is None:
                 assert got_stratum["variance"] is None
             else:
-                assert got_stratum["variance"] == pytest.approx(ref_stratum["variance"], abs=1e-12)
-            assert got_stratum["range"] == pytest.approx(ref_stratum["range"], abs=1e-12)
-            assert got_stratum["median"] == pytest.approx(ref_stratum["median"], abs=1e-12)
+                assert got_stratum["variance"] == pytest.approx(
+                    ref_stratum["variance"], abs=1e-12
+                )
+            assert got_stratum["range"] == pytest.approx(
+                ref_stratum["range"], abs=1e-12
+            )
+            assert got_stratum["median"] == pytest.approx(
+                ref_stratum["median"], abs=1e-12
+            )
 
     # Boolean fraction equivalence
     bool_pairs = {
@@ -316,11 +332,19 @@ def test_hierarchical_summary_reproduces_cm_reference_to_1e_9(tmp_path: Path) ->
 
     got_frac = execute_tool(
         "descriptive.hierarchical_summary",
-        {"expected": expected, "values": nested_flags, "value_mode": "boolean_fraction"},
+        {
+            "expected": expected,
+            "values": nested_flags,
+            "value_mode": "boolean_fraction",
+        },
     )
     assert got_frac["mean"] == pytest.approx(ref_frac["mean"], abs=1e-12)
-    assert got_frac["between_variance"] == pytest.approx(ref_frac["between_variance"], abs=1e-12)
-    assert got_frac["stratum_mean_iqr"] == pytest.approx(ref_frac["stratum_mean_iqr"], abs=1e-12)
+    assert got_frac["between_variance"] == pytest.approx(
+        ref_frac["between_variance"], abs=1e-12
+    )
+    assert got_frac["stratum_mean_iqr"] == pytest.approx(
+        ref_frac["stratum_mean_iqr"], abs=1e-12
+    )
 
     # Empty / all-missing grid returns has_valid_data=False cleanly
     empty_res = execute_tool(
@@ -356,7 +380,10 @@ def test_hierarchical_summary_reproduces_cm_reference_to_1e_9(tmp_path: Path) ->
         assert batch_run["result"]["series_results"]["item_1"]["mean"] == pytest.approx(
             ref["mean"], abs=1e-12
         )
-        assert batch_run["result"]["series_results"]["item_empty"]["has_valid_data"] is False
+        assert (
+            batch_run["result"]["series_results"]["item_empty"]["has_valid_data"]
+            is False
+        )
         fetched = client.get(f"/api/v1/runs/{batch_run['run_id']}")
         assert fetched.status_code == 200
         assert fetched.json()["result"] == batch_run["result"]
@@ -374,10 +401,18 @@ def test_hierarchical_summary_rejects_invalid_inputs() -> None:
     with pytest.raises(ValueError, match="finite number or null"):
         execute_tool(
             "descriptive.hierarchical_summary",
-            {"expected": expected, "values": {"a": {"x": True}}, "value_mode": "numeric"},
+            {
+                "expected": expected,
+                "values": {"a": {"x": True}},
+                "value_mode": "numeric",
+            },
         )
     with pytest.raises(ValueError, match="boolean or 0/1"):
         execute_tool(
             "descriptive.hierarchical_summary",
-            {"expected": expected, "values": {"a": {"x": 2.5}}, "value_mode": "boolean_fraction"},
+            {
+                "expected": expected,
+                "values": {"a": {"x": 2.5}},
+                "value_mode": "boolean_fraction",
+            },
         )

@@ -52,6 +52,7 @@ _TOOL_DICT_ROLES = frozenset(
     {
         ("descriptive.summary", "columns"),
         ("inference.correlation_matrix", "columns"),
+        ("ranking.classification_metrics", "comparison_series"),
         ("ranking.pareto_front", "rows"),
         ("ranking.pareto_front", "objectives"),
     }
@@ -74,6 +75,9 @@ _STRING_VECTOR_ROLES = frozenset(
         "factor_a",
         "factor_b",
         "group_ids",
+        "sample_labels",
+        "group_labels",
+        "pair_labels",
     }
 )
 _TOOL_STRING_VECTOR_ROLES = frozenset({("inference.adjust_p_values", "labels")})

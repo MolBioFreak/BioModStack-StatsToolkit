@@ -287,6 +287,9 @@ export function getInspectorCapabilities(panelKind: string): InspectorCapabiliti
     'distribution',
     'comparison',
     'paired-lines',
+    'paired-delta',
+    'factorial-heatmap',
+    'interaction-plot',
     'design-matrix',
     'correlation-heatmap',
     'bar-chart',
@@ -295,6 +298,7 @@ export function getInspectorCapabilities(panelKind: string): InspectorCapabiliti
   ])
   const categoricalY = new Set([
     'design-matrix',
+    'factorial-heatmap',
     'correlation-heatmap',
     'coefficient-bars',
     'range-intervals',
@@ -322,6 +326,9 @@ function inferDefaultXLabel(panel: VisualizationPanel): string {
   if (panel.kind === 'distribution') return 'Group'
   if (panel.kind === 'comparison') return 'Condition'
   if (panel.kind === 'paired-lines') return 'Condition'
+  if (panel.kind === 'paired-delta') return stringField(panel, 'xLabel') || 'Pair'
+  if (panel.kind === 'factorial-heatmap') return stringField(panel, 'xLabel') || 'Factor B'
+  if (panel.kind === 'interaction-plot') return stringField(panel, 'xLabel') || 'Factor B'
   if (panel.kind === 'design-matrix') return 'Factor'
   if (panel.kind === 'correlation-heatmap') return 'Variable'
   if (panel.kind === 'scree-chart') return 'Principal component'
@@ -344,6 +351,9 @@ function inferDefaultYLabel(panel: VisualizationPanel): string {
   if (panel.kind === 'distribution') return stringField(panel, 'yLabel') || stringField(panel, 'xLabel') || 'Observed measurement'
   if (panel.kind === 'comparison') return stringField(panel, 'yLabel') || 'Estimated mean'
   if (panel.kind === 'paired-lines') return stringField(panel, 'yLabel') || 'Observed measurement'
+  if (panel.kind === 'paired-delta') return stringField(panel, 'yLabel') || 'Delta (after − before)'
+  if (panel.kind === 'factorial-heatmap') return stringField(panel, 'yLabel') || 'Factor A'
+  if (panel.kind === 'interaction-plot') return stringField(panel, 'yLabel') || 'Cell mean (± SE)'
   if (panel.kind === 'design-matrix') return 'Run'
   if (panel.kind === 'correlation-heatmap') return 'Variable'
   if (panel.kind === 'coefficient-bars') return 'Term'
@@ -370,7 +380,7 @@ export function defaultInspectorState(
   const defaultPalette: PaletteId =
     panel.kind === 'correlation-heatmap'
       ? 'rdbu'
-      : panel.kind === 'surface-map'
+      : panel.kind === 'surface-map' || panel.kind === 'factorial-heatmap'
         ? 'viridis'
         : 'okabe-ito'
   return {

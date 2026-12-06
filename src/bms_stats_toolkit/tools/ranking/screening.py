@@ -21,6 +21,7 @@ _MAX_PARETO_HIGHDIM_ROWS = 10_000
 _MAX_FULL_PARETO_OUTPUT_ROWS = 5_000
 _MAX_CURVE_POINTS = 200
 _MAX_PARETO_PLOT_POINTS = 500
+_MAX_COMPARISON_SERIES = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,8 @@ class ClassificationMetricsResult:
     alpha: float
     roc_curve: list[dict[str, float]] = field(default_factory=list)
     pr_curve: list[dict[str, float]] = field(default_factory=list)
+    score_label: str | None = None
+    comparison_results: list[dict[str, Any]] | None = None
     method_version: str = "1.0.0"
 
 
@@ -110,35 +113,29 @@ def _parse_binary_labels(
     return np.asarray(y_list, dtype=np.int64)
 
 
-def classification_metrics(
-    labels: Sequence[int] | np.ndarray,
-    scores: Sequence[float] | np.ndarray,
+def _evaluate_score_series(
+    y: np.ndarray,
+    s: np.ndarray,
     *,
-    enrichment_fractions: Sequence[float] | None = None,
-    top_k: Sequence[int] | None = None,
-    alpha: float = 0.05,
-) -> ClassificationMetricsResult:
-    """Compute ROC-AUC with DeLong CI, step-wise PR-AUC, Youden J, enrichment factors, and top-k."""
-    max_rows = effective_max_rows(50_000)
-    y = _parse_binary_labels(labels, max_rows=max_rows)
-    s = finite_vector(scores, name="scores", minimum_size=int(y.size))
-    if s.size != y.size:
-        raise ValueError("scores must have the same length as labels")
-    level = significance_level(alpha)
-
+    n_pos: int,
+    n_neg: int,
+    z_crit: float,
+) -> tuple[
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    list[dict[str, float]],
+    list[dict[str, float]],
+    np.ndarray,
+]:
     n = int(y.size)
-    n_pos = int(np.sum(y == 1))
-    n_neg = n - n_pos
-    if n_pos == 0 or n_neg == 0:
-        raise ValueError(
-            "labels must contain both positive (1) and negative (0) classes"
-        )
-    base_rate = float(n_pos / n)
-
     pos_scores = s[y == 1]
     neg_scores = s[y == 0]
     auc, se = _delong_auc_and_se(pos_scores, neg_scores)
-    z_crit = float(stats.norm.ppf(1.0 - level / 2.0))
     ci_low = float(max(0.0, auc - z_crit * se))
     ci_high = float(min(1.0, auc + z_crit * se))
 
@@ -209,6 +206,118 @@ def classification_metrics(
                 "threshold": float(thresholds[idx_pos]),
             }
         )
+    return (
+        auc,
+        se,
+        ci_low,
+        ci_high,
+        pr_auc,
+        youden_threshold,
+        youden_j,
+        roc_curve,
+        pr_curve,
+        y_sorted,
+    )
+
+
+def classification_metrics(
+    labels: Sequence[int] | np.ndarray,
+    scores: Sequence[float] | np.ndarray,
+    *,
+    enrichment_fractions: Sequence[float] | None = None,
+    top_k: Sequence[int] | None = None,
+    alpha: float = 0.05,
+    score_label: str | None = None,
+    comparison_series: Mapping[str, Sequence[float] | np.ndarray] | None = None,
+) -> ClassificationMetricsResult:
+    """Compute ROC-AUC with DeLong CI, step-wise PR-AUC, Youden J, enrichment factors, and top-k."""
+    max_rows = effective_max_rows(50_000)
+    y = _parse_binary_labels(labels, max_rows=max_rows)
+    s = finite_vector(scores, name="scores", minimum_size=int(y.size))
+    if s.size != y.size:
+        raise ValueError("scores must have the same length as labels")
+    level = significance_level(alpha)
+
+    parsed_score_label: str | None = None
+    if score_label is not None:
+        if not isinstance(score_label, str) or not (1 <= len(score_label) <= 200):
+            raise ValueError("score_label must be a nonempty string (<= 200 chars)")
+        parsed_score_label = score_label
+
+    n = int(y.size)
+    n_pos = int(np.sum(y == 1))
+    n_neg = n - n_pos
+    if n_pos == 0 or n_neg == 0:
+        raise ValueError(
+            "labels must contain both positive (1) and negative (0) classes"
+        )
+    base_rate = float(n_pos / n)
+    z_crit = float(stats.norm.ppf(1.0 - level / 2.0))
+
+    (
+        auc,
+        se,
+        ci_low,
+        ci_high,
+        pr_auc,
+        youden_threshold,
+        youden_j,
+        roc_curve,
+        pr_curve,
+        y_sorted,
+    ) = _evaluate_score_series(y, s, n_pos=n_pos, n_neg=n_neg, z_crit=z_crit)
+
+    comparison_results: list[dict[str, Any]] | None = None
+    if comparison_series is not None:
+        if not isinstance(comparison_series, Mapping) or not (
+            1 <= len(comparison_series) <= _MAX_COMPARISON_SERIES
+        ):
+            raise ValueError(
+                f"comparison_series must map between 1 and {_MAX_COMPARISON_SERIES} named score vectors"
+            )
+        comparison_results = []
+        for series_name, raw_series in comparison_series.items():
+            if not isinstance(series_name, str) or not (1 <= len(series_name) <= 200):
+                raise ValueError(
+                    "comparison_series keys must be nonempty strings (<= 200 chars)"
+                )
+            comp_scores = finite_vector(
+                raw_series,
+                name=f"comparison_series.{series_name}",
+                minimum_size=4,
+            )
+            if comp_scores.size != n:
+                raise ValueError(
+                    f"comparison_series[{series_name!r}] must have the same length as labels"
+                )
+            (
+                c_auc,
+                c_se,
+                c_ci_low,
+                c_ci_high,
+                c_pr_auc,
+                c_youden_threshold,
+                c_youden_j,
+                c_roc_curve,
+                c_pr_curve,
+                _,
+            ) = _evaluate_score_series(
+                y, comp_scores, n_pos=n_pos, n_neg=n_neg, z_crit=z_crit
+            )
+            comparison_results.append(
+                {
+                    "label": series_name,
+                    "roc_auc": c_auc,
+                    "roc_auc_se": c_se,
+                    "roc_auc_ci_low": c_ci_low,
+                    "roc_auc_ci_high": c_ci_high,
+                    "pr_auc": c_pr_auc,
+                    "youden_threshold": c_youden_threshold,
+                    "youden_j": c_youden_j,
+                    "roc_curve": c_roc_curve,
+                    "pr_curve": c_pr_curve,
+                }
+            )
 
     fracs = (
         list(enrichment_fractions)
@@ -277,6 +386,8 @@ def classification_metrics(
         alpha=level,
         roc_curve=roc_curve,
         pr_curve=pr_curve,
+        score_label=parsed_score_label,
+        comparison_results=comparison_results,
     )
 
 

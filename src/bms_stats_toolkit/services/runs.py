@@ -513,6 +513,8 @@ class RunService:
                     continue
                 if name not in signature.parameters:
                     raise ValueError(f"unknown parameter: {name}")
+                if name in dataset_bound and value is None:
+                    continue
                 inputs[name] = value
             if (
                 tool_id == "ranking.pareto_front"
@@ -537,6 +539,19 @@ class RunService:
                             dataset_version_id,
                             [str(item) for item in x_cols],
                         )
+            if (
+                tool_id == "ranking.classification_metrics"
+                and "score_label" not in inputs
+                and "comparison_series" in inputs
+            ):
+                score_cols = variables.get("scores") or variables.get("y_score")
+                if isinstance(score_cols, list) and len(score_cols) == 1:
+                    names = self.datasets.column_display_names(
+                        dataset_version_id,
+                        [str(score_cols[0])],
+                    )
+                    if names:
+                        inputs["score_label"] = names[0]
         if not isinstance(inputs, dict):
             raise ValueError("inputs must be an object")
         return workspace_id, tool_id, dict(inputs), dataset_version_id, dataset_bound

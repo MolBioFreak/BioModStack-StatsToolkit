@@ -23,6 +23,9 @@ export const GRAPHICAL_PANEL_KINDS = [
   'distribution',
   'comparison',
   'paired-lines',
+  'paired-delta',
+  'factorial-heatmap',
+  'interaction-plot',
   'design-matrix',
   'capability-strip',
   'surface-map',
@@ -947,12 +950,17 @@ function buildPairedLinesSpec(
 ): PlotlyPanelSpec {
   const rawPairs = asArray(panel.pairs)
     .map(asObject)
-    .map((pair, idx) => ({
-      index: finite(pair.index) ?? idx + 1,
-      before: finite(pair.before),
-      after: finite(pair.after),
-    }))
-    .filter((p): p is { index: number; before: number; after: number } => p.before !== null && p.after !== null)
+    .map((pair, idx) => {
+      const index = finite(pair.index) ?? idx + 1
+      const label = typeof pair.label === 'string' && pair.label.trim() ? pair.label.trim() : `Pair #${index}`
+      return {
+        index,
+        label,
+        before: finite(pair.before),
+        after: finite(pair.after),
+      }
+    })
+    .filter((p): p is { index: number; label: string; before: number; after: number } => p.before !== null && p.after !== null)
 
   const allVals = rawPairs.flatMap((p) => [p.before, p.after])
   const logCheck = sanitizePositiveForLog(allVals, state.yScale, 'Y-axis', warnings)
@@ -988,9 +996,9 @@ function buildPairedLinesSpec(
       name: 'Before',
       x: pairs.map(() => 'Before'),
       y: pairs.map((p) => p.before),
-      customdata: pairs.map((p) => [p.index, p.after, p.after - p.before]),
+      customdata: pairs.map((p) => [p.label, p.after, p.after - p.before]),
       marker: { color: beforeColor, size: useWebGL ? 4.5 : 8 },
-      hovertemplate: '<b>Pair #%{customdata[0]}</b><br>Before: %{y:.4g}<br>After: %{customdata[1]:.4g}<br>Δ: %{customdata[2]:+.4g}<extra></extra>',
+      hovertemplate: '<b>%{customdata[0]}</b><br>Before: %{y:.4g}<br>After: %{customdata[1]:.4g}<br>Δ (after − before): %{customdata[2]:+.4g}<extra></extra>',
     } as Data)
     data.push({
       type: traceType,
@@ -998,9 +1006,9 @@ function buildPairedLinesSpec(
       name: 'After',
       x: pairs.map(() => 'After'),
       y: pairs.map((p) => p.after),
-      customdata: pairs.map((p) => [p.index, p.before, p.after - p.before]),
+      customdata: pairs.map((p) => [p.label, p.before, p.after - p.before]),
       marker: { color: afterColor, size: useWebGL ? 4.5 : 8 },
-      hovertemplate: '<b>Pair #%{customdata[0]}</b><br>Before: %{customdata[1]:.4g}<br>After: %{y:.4g}<br>Δ: %{customdata[2]:+.4g}<extra></extra>',
+      hovertemplate: '<b>%{customdata[0]}</b><br>Before: %{customdata[1]:.4g}<br>After: %{y:.4g}<br>Δ (after − before): %{customdata[2]:+.4g}<extra></extra>',
     } as Data)
     const meanBefore = pairs.reduce((s, p) => s + p.before, 0) / pairs.length
     const meanAfter = pairs.reduce((s, p) => s + p.after, 0) / pairs.length
@@ -1070,6 +1078,362 @@ function buildPairedLinesSpec(
     height,
     warnings,
     usesWebGL: useWebGL,
+  }
+}
+
+function buildPairedDeltaSpec(
+  panel: VisualizationPanel,
+  state: FigureInspectorState,
+  warnings: string[],
+): PlotlyPanelSpec {
+  const rawPairs = asArray(panel.pairs)
+    .map(asObject)
+    .map((pair, idx) => {
+      const before = finite(pair.before)
+      const after = finite(pair.after)
+      const delta = finite(pair.delta) ?? (before !== null && after !== null ? after - before : null)
+      const label = typeof pair.label === 'string' && pair.label.trim() ? pair.label.trim() : `Pair ${idx + 1}`
+      return { label, before, after, delta }
+    })
+    .filter((p): p is { label: string; before: number | null; after: number | null; delta: number } => p.delta !== null)
+    .sort((a, b) => a.delta - b.delta)
+
+  const yCheck = sanitizePositiveForLog(rawPairs.map((p) => p.delta), state.yScale, 'Y-axis', warnings)
+  const yType = yCheck.effectiveScale
+  const active = yType === 'log' ? rawPairs.filter((p) => p.delta > 0) : rawPairs
+  const deltaConvention = typeof panel.deltaConvention === 'string' && panel.deltaConvention.trim()
+    ? panel.deltaConvention.trim()
+    : 'after minus before'
+
+  const labelCounts = new Map<string, number>()
+  const uniqueLabels = active.map((item) => {
+    const seen = labelCounts.get(item.label) ?? 0
+    labelCounts.set(item.label, seen + 1)
+    return seen === 0 ? item.label : `${item.label} (${seen + 1})`
+  })
+
+  const posColor = paletteColor(state.palette, 0)
+  const negColor = paletteColor(state.palette, 1)
+  const barColors = active.map((item) =>
+    item.delta > 0 ? posColor : item.delta < 0 ? negColor : MUTED_COLOR,
+  )
+
+  const data: Data[] = [
+    {
+      type: 'bar',
+      name: `Delta (${deltaConvention})`,
+      x: uniqueLabels,
+      y: active.map((item) => item.delta),
+      marker: {
+        color: barColors.map((c) => hexToRgba(c, 0.82)),
+        line: { color: barColors, width: 1.2 },
+      },
+      customdata: active.map((item) => [
+        item.label,
+        item.before !== null ? formatMetric(item.before) : '—',
+        item.after !== null ? formatMetric(item.after) : '—',
+      ]),
+      hovertemplate: `<b>%{customdata[0]}</b><br>Δ (${deltaConvention}): %{y:+.4g}<br>Before: %{customdata[1]}<br>After: %{customdata[2]}<extra></extra>`,
+    } as Data,
+  ]
+
+  const shapes: Partial<Shape>[] = []
+  const annotations: Partial<Annotations>[] = [
+    {
+      x: 1,
+      y: 1.04,
+      xref: 'paper',
+      yref: 'paper',
+      text: `Sign convention: Δ = ${deltaConvention}`,
+      showarrow: false,
+      xanchor: 'right',
+      yanchor: 'bottom',
+      font: { size: Math.max(9, state.fontSize - 2), color: REFERENCE_COLOR },
+    },
+  ]
+  if (yType === 'linear') {
+    shapes.push({
+      type: 'line',
+      xref: 'paper',
+      yref: 'y',
+      x0: 0,
+      x1: 1,
+      y0: 0,
+      y1: 0,
+      line: { color: REFERENCE_COLOR, width: 1.7, dash: 'dash' },
+    })
+  }
+
+  const height = 380
+  return {
+    data,
+    layout: buildBaseLayout(state, height, {
+      xaxis: {
+        title: { text: state.xLabel },
+        type: 'category',
+        categoryorder: 'array',
+        categoryarray: uniqueLabels,
+        tickangle: uniqueLabels.length > 8 ? -35 : 0,
+        showticklabels: uniqueLabels.length <= 40,
+        automargin: true,
+      },
+      yaxis: {
+        title: { text: state.yLabel },
+        type: yType,
+        zeroline: false,
+      },
+      shapes,
+      annotations,
+      showlegend: false,
+      margin: { l: 64, r: 28, t: state.subtitle.trim() ? 72 : 56, b: 82 },
+    }),
+    config: buildBaseConfig(state),
+    height,
+    warnings,
+    usesWebGL: false,
+  }
+}
+
+function buildFactorialHeatmapSpec(
+  panel: VisualizationPanel,
+  state: FigureInspectorState,
+  warnings: string[],
+): PlotlyPanelSpec {
+  const rawCells = asArray(panel.cells)
+    .map(asObject)
+    .map((cell) => ({
+      factorA: typeof cell.factorA === 'string' ? cell.factorA : String(cell.factor_a_level ?? ''),
+      factorB: typeof cell.factorB === 'string' ? cell.factorB : String(cell.factor_b_level ?? ''),
+      n: finite(cell.n) ?? 0,
+      mean: finite(cell.mean),
+      std: finite(cell.std),
+      se: finite(cell.se),
+    }))
+    .filter(
+      (cell): cell is {
+        factorA: string
+        factorB: string
+        n: number
+        mean: number
+        std: number | null
+        se: number | null
+      } => cell.factorA.length > 0 && cell.factorB.length > 0 && cell.mean !== null,
+    )
+
+  const factorALevels = asArray(panel.factorALevels).length > 0
+    ? asArray(panel.factorALevels).map(String)
+    : [...new Set(rawCells.map((c) => c.factorA))]
+  const factorBLevels = asArray(panel.factorBLevels).length > 0
+    ? asArray(panel.factorBLevels).map(String)
+    : [...new Set(rawCells.map((c) => c.factorB))]
+
+  const lookup = new Map(rawCells.map((cell) => [`${cell.factorA}\0${cell.factorB}`, cell]))
+  const zMatrix: Array<Array<number | null>> = []
+  const hoverText: string[][] = []
+  const finiteMeans = rawCells.map((c) => c.mean)
+  const zMin = finiteMeans.length > 0 ? Math.min(...finiteMeans) : 0
+  const zMax = finiteMeans.length > 0 ? Math.max(...finiteMeans) : 1
+  const zSpan = zMax - zMin
+
+  const annotations: Partial<Annotations>[] = []
+  const annotateCells = factorALevels.length * factorBLevels.length <= 100
+
+  for (const levelA of factorALevels) {
+    const zRow: Array<number | null> = []
+    const textRow: string[] = []
+    for (const levelB of factorBLevels) {
+      const cell = lookup.get(`${levelA}\0${levelB}`)
+      if (!cell) {
+        zRow.push(null)
+        textRow.push(`<b>${levelA} × ${levelB}</b><br>No observations`)
+        continue
+      }
+      zRow.push(cell.mean)
+      const sdText = cell.std !== null ? formatMetric(cell.std, 3) : '—'
+      const seText = cell.se !== null ? formatMetric(cell.se, 3) : '—'
+      textRow.push(
+        `<b>${levelA} × ${levelB}</b><br>Mean: ${formatMetric(cell.mean, 4)}<br>SD: ${sdText} · SE: ${seText}<br>n = ${cell.n}`,
+      )
+      if (annotateCells) {
+        const norm = zSpan > 0 ? (cell.mean - zMin) / zSpan : 0.5
+        const isDark = state.palette === 'rdbu' ? Math.abs(norm - 0.5) > 0.32 : norm < 0.48
+        const labelText = cell.std !== null
+          ? `${formatMetric(cell.mean, 2)} ± ${formatMetric(cell.std, 2)}<br>(n=${cell.n})`
+          : `${formatMetric(cell.mean, 2)}<br>(n=${cell.n})`
+        annotations.push({
+          x: levelB,
+          y: levelA,
+          text: labelText,
+          showarrow: false,
+          font: {
+            size: Math.max(9, Math.min(state.fontSize - 1, factorBLevels.length > 6 ? 9 : 11)),
+            color: isDark ? '#ffffff' : '#0f172a',
+          },
+        })
+      }
+    }
+    zMatrix.push(zRow)
+    hoverText.push(textRow)
+  }
+
+  const data: Data[] = [
+    {
+      type: 'heatmap',
+      x: factorBLevels,
+      y: factorALevels,
+      z: zMatrix,
+      colorscale: paletteColorscale(state.palette, false),
+      xgap: 2,
+      ygap: 2,
+      text: hoverText,
+      hovertemplate: '%{text}<extra></extra>',
+      colorbar: { title: { text: 'Cell mean' } },
+    } as unknown as Data,
+  ]
+
+  const height = Math.max(360, Math.min(680, 170 + factorALevels.length * 52))
+  return {
+    data,
+    layout: buildBaseLayout(state, height, {
+      xaxis: {
+        title: { text: state.xLabel },
+        type: 'category',
+        categoryorder: 'array',
+        categoryarray: factorBLevels,
+        tickangle: factorBLevels.length > 5 ? -30 : 0,
+        automargin: true,
+      },
+      yaxis: {
+        title: { text: state.yLabel },
+        type: 'category',
+        categoryorder: 'array',
+        categoryarray: factorALevels,
+        autorange: 'reversed',
+        automargin: true,
+      },
+      annotations,
+      margin: { l: 96, r: 30, t: state.subtitle.trim() ? 66 : 48, b: 80 },
+    }),
+    config: buildBaseConfig(state),
+    height,
+    warnings,
+    usesWebGL: false,
+  }
+}
+
+function buildInteractionPlotSpec(
+  panel: VisualizationPanel,
+  state: FigureInspectorState,
+  warnings: string[],
+): PlotlyPanelSpec {
+  const rawCells = asArray(panel.cells)
+    .map(asObject)
+    .map((cell) => ({
+      factorA: typeof cell.factorA === 'string' ? cell.factorA : String(cell.factor_a_level ?? ''),
+      factorB: typeof cell.factorB === 'string' ? cell.factorB : String(cell.factor_b_level ?? ''),
+      n: finite(cell.n) ?? 0,
+      mean: finite(cell.mean),
+      std: finite(cell.std),
+      se: finite(cell.se),
+    }))
+    .filter(
+      (cell): cell is {
+        factorA: string
+        factorB: string
+        n: number
+        mean: number
+        std: number | null
+        se: number | null
+      } => cell.factorA.length > 0 && cell.factorB.length > 0 && cell.mean !== null,
+    )
+
+  const factorALevels = asArray(panel.factorALevels).length > 0
+    ? asArray(panel.factorALevels).map(String)
+    : [...new Set(rawCells.map((c) => c.factorA))]
+  const factorBLevels = asArray(panel.factorBLevels).length > 0
+    ? asArray(panel.factorBLevels).map(String)
+    : [...new Set(rawCells.map((c) => c.factorB))]
+
+  const yCheck = sanitizePositiveForLog(rawCells.map((c) => c.mean), state.yScale, 'Y-axis', warnings)
+  const yType = yCheck.effectiveScale
+  const lookup = new Map(rawCells.map((cell) => [`${cell.factorA}\0${cell.factorB}`, cell]))
+  const data: Data[] = []
+
+  factorALevels.forEach((levelA, aIdx) => {
+    const xs: string[] = []
+    const ys: number[] = []
+    const sePlus: number[] = []
+    const seMinus: number[] = []
+    const customdata: Array<[string, number, string, string]> = []
+    for (const levelB of factorBLevels) {
+      const cell = lookup.get(`${levelA}\0${levelB}`)
+      if (!cell) continue
+      if (yType === 'log' && cell.mean <= 0) continue
+      const se = cell.se !== null && cell.se >= 0 ? cell.se : 0
+      xs.push(levelB)
+      ys.push(cell.mean)
+      sePlus.push(se)
+      seMinus.push(clampLogErrorMinus(cell.mean, se, yType === 'log'))
+      customdata.push([
+        levelA,
+        cell.n,
+        cell.std !== null ? formatMetric(cell.std, 3) : '—',
+        cell.se !== null ? formatMetric(cell.se, 3) : '—',
+      ])
+    }
+    if (xs.length === 0) return
+    const color = paletteColor(state.palette, aIdx)
+    const hasSe = sePlus.some((v) => v > 0)
+    data.push({
+      type: 'scatter',
+      mode: 'lines+markers',
+      name: levelA,
+      x: xs,
+      y: ys,
+      line: { color, width: 2.4 },
+      marker: { color, size: 9 },
+      ...(hasSe
+        ? {
+            error_y: {
+              type: 'data',
+              symmetric: false,
+              array: sePlus,
+              arrayminus: seMinus,
+              visible: true,
+              color,
+              thickness: 1.8,
+              width: 6,
+            },
+          }
+        : {}),
+      customdata,
+      hovertemplate: `<b>%{customdata[0]} × %{x}</b><br>Mean: %{y:.4g}<br>SE: %{customdata[3]} · SD: %{customdata[2]}<br>n = %{customdata[1]}<extra></extra>`,
+    } as Data)
+  })
+
+  const height = 390
+  return {
+    data,
+    layout: buildBaseLayout(state, height, {
+      xaxis: {
+        title: { text: state.xLabel },
+        type: 'category',
+        categoryorder: 'array',
+        categoryarray: factorBLevels,
+        tickangle: factorBLevels.length > 6 ? -30 : 0,
+        automargin: true,
+      },
+      yaxis: {
+        title: { text: state.yLabel },
+        type: yType,
+      },
+      legend: { orientation: 'h', y: -0.22, x: 0 },
+      margin: { l: 64, r: 28, t: state.subtitle.trim() ? 66 : 48, b: 84 },
+    }),
+    config: buildBaseConfig(state),
+    height,
+    warnings,
+    usesWebGL: false,
   }
 }
 
@@ -2102,9 +2466,11 @@ function buildClusterScatterSpec(
   const groups = [...new Set(points.map((p) => p.group))]
 
   const data: Data[] = []
+  const groupColorMap = new Map<string, string>()
   groups.forEach((group, gIdx) => {
     const subset = points.filter((p) => p.group === group)
     const color = group === 'Noise' ? MUTED_COLOR : paletteColor(state.palette, gIdx)
+    groupColorMap.set(group, color)
     data.push({
       type: traceType,
       mode: 'markers',
@@ -2140,12 +2506,114 @@ function buildClusterScatterSpec(
     } as Data)
   }
 
+  const annotations: Partial<Annotations>[] = []
+  if (xType === 'linear' && yType === 'linear') {
+    const rawEllipses = asArray(panel.groupEllipses)
+      .map(asObject)
+      .map((item) => ({
+        group: typeof item.group === 'string' && item.group.trim() ? item.group.trim() : '',
+        cx: finite(item.cx) ?? finite(item.centroid_pc1),
+        cy: finite(item.cy) ?? finite(item.centroid_pc2),
+        rx: finite(item.rx),
+        ry: finite(item.ry),
+        angleDeg: finite(item.angleDeg) ?? finite(item.angle_deg) ?? 0,
+      }))
+      .filter(
+        (e): e is { group: string; cx: number; cy: number; rx: number; ry: number; angleDeg: number } =>
+          e.group.length > 0 && e.cx !== null && e.cy !== null && e.rx !== null && e.ry !== null && (e.rx > 0 || e.ry > 0),
+      )
+
+    rawEllipses.forEach((ellipse, eIdx) => {
+      const color = groupColorMap.get(ellipse.group) ?? paletteColor(state.palette, eIdx)
+      const rad = (ellipse.angleDeg * Math.PI) / 180
+      const cosA = Math.cos(rad)
+      const sinA = Math.sin(rad)
+      const segments = 64
+      const ex: number[] = []
+      const ey: number[] = []
+      for (let step = 0; step <= segments; step += 1) {
+        const theta = (2 * Math.PI * step) / segments
+        const lx = ellipse.rx * Math.cos(theta)
+        const ly = ellipse.ry * Math.sin(theta)
+        ex.push(ellipse.cx + lx * cosA - ly * sinA)
+        ey.push(ellipse.cy + lx * sinA + ly * cosA)
+      }
+      data.push({
+        type: 'scatter',
+        mode: 'lines',
+        name: `${ellipse.group} contour`,
+        x: ex,
+        y: ey,
+        line: { color, width: 1.8, dash: 'dash' },
+        hoverinfo: 'skip',
+        showlegend: false,
+      } as Data)
+    })
+
+    const rawLoadings = asArray(panel.loadingVectors)
+      .map(asObject)
+      .map((vec, idx) => ({
+        label: typeof vec.label === 'string' && vec.label.trim() ? vec.label.trim() : `Feature ${idx + 1}`,
+        dx: finite(vec.dx) ?? finite(vec.pc1),
+        dy: finite(vec.dy) ?? finite(vec.pc2),
+      }))
+      .filter((v): v is { label: string; dx: number; dy: number } => v.dx !== null && v.dy !== null && Math.hypot(v.dx, v.dy) > 0)
+
+    if (rawLoadings.length > 0 && points.length > 0) {
+      const maxAbsX = Math.max(...points.map((p) => Math.abs(p.x)), 0)
+      const maxAbsY = Math.max(...points.map((p) => Math.abs(p.y)), 0)
+      const maxLoad = Math.max(...rawLoadings.map((v) => Math.hypot(v.dx, v.dy)), 0)
+      if (maxLoad > 0 && (maxAbsX > 0 || maxAbsY > 0)) {
+        const scaleX = ((maxAbsX > 0 ? maxAbsX : maxAbsY) * 0.75) / maxLoad
+        const scaleY = ((maxAbsY > 0 ? maxAbsY : maxAbsX) * 0.75) / maxLoad
+        const tipX: number[] = []
+        const tipY: number[] = []
+        const tipCustom: Array<[string, number, number]> = []
+        for (const vec of rawLoadings) {
+          const tx = vec.dx * scaleX
+          const ty = vec.dy * scaleY
+          tipX.push(tx)
+          tipY.push(ty)
+          tipCustom.push([vec.label, vec.dx, vec.dy])
+          annotations.push({
+            x: tx,
+            y: ty,
+            ax: 0,
+            ay: 0,
+            xref: 'x',
+            yref: 'y',
+            axref: 'x',
+            ayref: 'y',
+            text: vec.label,
+            showarrow: true,
+            arrowhead: 2,
+            arrowsize: 1,
+            arrowwidth: 1.8,
+            arrowcolor: REFERENCE_COLOR,
+            font: { size: Math.max(9, state.fontSize - 1), color: REFERENCE_COLOR },
+          })
+        }
+        data.push({
+          type: 'scatter',
+          mode: 'markers',
+          name: 'Feature loadings',
+          x: tipX,
+          y: tipY,
+          customdata: tipCustom,
+          marker: { color: REFERENCE_COLOR, size: 6, symbol: 'triangle-up', opacity: 0.85 },
+          hovertemplate: '<b>Loading: %{customdata[0]}</b><br>PC1: %{customdata[1]:.4f}<br>PC2: %{customdata[2]:.4f}<extra></extra>',
+        } as Data)
+      }
+    }
+  }
+
   const height = 400
   return {
     data,
     layout: buildBaseLayout(state, height, {
       xaxis: { title: { text: state.xLabel }, type: xType },
       yaxis: { title: { text: state.yLabel }, type: yType },
+      ...(annotations.length > 0 ? { annotations } : {}),
       legend: { orientation: 'h', y: -0.22, x: 0 },
       margin: { l: 64, r: 28, t: state.subtitle.trim() ? 66 : 48, b: 82 },
     }),
@@ -2421,30 +2889,55 @@ function buildRocCurveSpec(
   state: FigureInspectorState,
   warnings: string[],
 ): PlotlyPanelSpec {
-  const rawPoints = asArray(panel.points)
-    .map(asObject)
-    .map((pt) => ({ x: finite(pt.x), y: finite(pt.y), threshold: finite(pt.threshold) }))
-    .filter((pt): pt is { x: number; y: number; threshold: number | null } => pt.x !== null && pt.y !== null)
-  const { points, xType, yType } = filterPointsForScales(rawPoints, state.xScale, state.yScale, warnings)
-  const useWebGL = points.length > WEBGL_POINT_THRESHOLD
-  const color = paletteColor(state.palette, 0)
-  const aucLabel = typeof panel.aucLabel === 'string' && panel.aucLabel.trim() ? panel.aucLabel.trim() : 'ROC curve'
+  type CurvePoint = { x: number; y: number; threshold: number | null; seriesIdx: number }
+  const parseCurvePoints = (raw: unknown, seriesIdx: number): CurvePoint[] =>
+    asArray(raw)
+      .map(asObject)
+      .map((pt) => ({ x: finite(pt.x), y: finite(pt.y), threshold: finite(pt.threshold), seriesIdx }))
+      .filter((pt): pt is CurvePoint => pt.x !== null && pt.y !== null)
 
-  const data: Data[] = [
-    {
-      type: scatterTraceType(points.length),
-      mode: points.length > 120 ? 'lines' : 'lines+markers',
-      name: aucLabel,
-      x: points.map((p) => p.x),
-      y: points.map((p) => p.y),
-      fill: yType === 'linear' && xType === 'linear' ? 'tozeroy' : undefined,
-      fillcolor: hexToRgba(color, 0.14),
-      line: { color, width: 2.5 },
+  const rawSeries = asArray(panel.series)
+    .map(asObject)
+    .map((entry, idx) => ({
+      name:
+        typeof entry.aucLabel === 'string' && entry.aucLabel.trim()
+          ? entry.aucLabel.trim()
+          : typeof entry.label === 'string' && entry.label.trim()
+            ? entry.label.trim()
+            : `Series ${idx + 1}`,
+      points: parseCurvePoints(entry.points, idx),
+    }))
+    .filter((entry) => entry.points.length >= 2)
+
+  const fallbackLabel = typeof panel.aucLabel === 'string' && panel.aucLabel.trim() ? panel.aucLabel.trim() : 'ROC curve'
+  const seriesEntries = rawSeries.length > 0
+    ? rawSeries
+    : [{ name: fallbackLabel, points: parseCurvePoints(panel.points, 0) }]
+
+  const allRawPoints = seriesEntries.flatMap((entry) => entry.points)
+  const { points: filteredAll, xType, yType } = filterPointsForScales(allRawPoints, state.xScale, state.yScale, warnings)
+  const useWebGL = filteredAll.length > WEBGL_POINT_THRESHOLD
+  const isMultiSeries = seriesEntries.length > 1
+
+  const data: Data[] = []
+  seriesEntries.forEach((entry, idx) => {
+    const pts = filteredAll.filter((p) => p.seriesIdx === idx)
+    if (pts.length === 0 && isMultiSeries) return
+    const color = paletteColor(state.palette, idx)
+    data.push({
+      type: scatterTraceType(pts.length),
+      mode: pts.length > 120 || isMultiSeries ? 'lines' : 'lines+markers',
+      name: entry.name,
+      x: pts.map((p) => p.x),
+      y: pts.map((p) => p.y),
+      fill: !isMultiSeries && yType === 'linear' && xType === 'linear' ? 'tozeroy' : undefined,
+      fillcolor: !isMultiSeries ? hexToRgba(color, 0.14) : undefined,
+      line: { color, width: isMultiSeries && idx === 0 ? 2.8 : 2.3 },
       marker: { color, size: 6 },
-      customdata: points.map((p) => (p.threshold !== null ? formatMetric(p.threshold, 4) : '—')),
-      hovertemplate: `<b>${aucLabel}</b><br>FPR: %{x:.4f}<br>TPR: %{y:.4f}<br>Threshold: %{customdata}<extra></extra>`,
-    } as Data,
-  ]
+      customdata: pts.map((p) => (p.threshold !== null ? formatMetric(p.threshold, 4) : '—')),
+      hovertemplate: `<b>${entry.name}</b><br>FPR: %{x:.4f}<br>TPR: %{y:.4f}<br>Threshold: %{customdata}<extra></extra>`,
+    } as Data)
+  })
 
   if (xType === 'linear' && yType === 'linear') {
     data.push({
@@ -2479,31 +2972,56 @@ function buildPrCurveSpec(
   state: FigureInspectorState,
   warnings: string[],
 ): PlotlyPanelSpec {
-  const rawPoints = asArray(panel.points)
+  type CurvePoint = { x: number; y: number; threshold: number | null; seriesIdx: number }
+  const parseCurvePoints = (raw: unknown, seriesIdx: number): CurvePoint[] =>
+    asArray(raw)
+      .map(asObject)
+      .map((pt) => ({ x: finite(pt.x), y: finite(pt.y), threshold: finite(pt.threshold), seriesIdx }))
+      .filter((pt): pt is CurvePoint => pt.x !== null && pt.y !== null)
+
+  const rawSeries = asArray(panel.series)
     .map(asObject)
-    .map((pt) => ({ x: finite(pt.x), y: finite(pt.y), threshold: finite(pt.threshold) }))
-    .filter((pt): pt is { x: number; y: number; threshold: number | null } => pt.x !== null && pt.y !== null)
-  const { points, xType, yType } = filterPointsForScales(rawPoints, state.xScale, state.yScale, warnings)
-  const useWebGL = points.length > WEBGL_POINT_THRESHOLD
-  const color = paletteColor(state.palette, 1)
-  const aucLabel = typeof panel.aucLabel === 'string' && panel.aucLabel.trim() ? panel.aucLabel.trim() : 'PR curve'
+    .map((entry, idx) => ({
+      name:
+        typeof entry.aucLabel === 'string' && entry.aucLabel.trim()
+          ? entry.aucLabel.trim()
+          : typeof entry.label === 'string' && entry.label.trim()
+            ? entry.label.trim()
+            : `Series ${idx + 1}`,
+      points: parseCurvePoints(entry.points, idx),
+    }))
+    .filter((entry) => entry.points.length >= 2)
+
+  const fallbackLabel = typeof panel.aucLabel === 'string' && panel.aucLabel.trim() ? panel.aucLabel.trim() : 'PR curve'
+  const seriesEntries = rawSeries.length > 0
+    ? rawSeries
+    : [{ name: fallbackLabel, points: parseCurvePoints(panel.points, 0) }]
+
+  const allRawPoints = seriesEntries.flatMap((entry) => entry.points)
+  const { points: filteredAll, xType, yType } = filterPointsForScales(allRawPoints, state.xScale, state.yScale, warnings)
+  const useWebGL = filteredAll.length > WEBGL_POINT_THRESHOLD
+  const isMultiSeries = seriesEntries.length > 1
   const baseRate = finite(panel.baseRate)
 
-  const data: Data[] = [
-    {
-      type: scatterTraceType(points.length),
-      mode: points.length > 120 ? 'lines' : 'lines+markers',
-      name: aucLabel,
-      x: points.map((p) => p.x),
-      y: points.map((p) => p.y),
-      fill: yType === 'linear' && xType === 'linear' ? 'tozeroy' : undefined,
-      fillcolor: hexToRgba(color, 0.14),
-      line: { color, width: 2.5 },
+  const data: Data[] = []
+  seriesEntries.forEach((entry, idx) => {
+    const pts = filteredAll.filter((p) => p.seriesIdx === idx)
+    if (pts.length === 0 && isMultiSeries) return
+    const color = isMultiSeries ? paletteColor(state.palette, idx) : paletteColor(state.palette, 1)
+    data.push({
+      type: scatterTraceType(pts.length),
+      mode: pts.length > 120 || isMultiSeries ? 'lines' : 'lines+markers',
+      name: entry.name,
+      x: pts.map((p) => p.x),
+      y: pts.map((p) => p.y),
+      fill: !isMultiSeries && yType === 'linear' && xType === 'linear' ? 'tozeroy' : undefined,
+      fillcolor: !isMultiSeries ? hexToRgba(color, 0.14) : undefined,
+      line: { color, width: isMultiSeries && idx === 0 ? 2.8 : 2.3 },
       marker: { color, size: 6 },
-      customdata: points.map((p) => (p.threshold !== null ? formatMetric(p.threshold, 4) : '—')),
-      hovertemplate: `<b>${aucLabel}</b><br>Recall: %{x:.4f}<br>Precision: %{y:.4f}<br>Threshold: %{customdata}<extra></extra>`,
-    } as Data,
-  ]
+      customdata: pts.map((p) => (p.threshold !== null ? formatMetric(p.threshold, 4) : '—')),
+      hovertemplate: `<b>${entry.name}</b><br>Recall: %{x:.4f}<br>Precision: %{y:.4f}<br>Threshold: %{customdata}<extra></extra>`,
+    } as Data)
+  })
 
   const shapes: Partial<Shape>[] = []
   const annotations: Partial<Annotations>[] = []
@@ -2969,6 +3487,12 @@ export function panelToPlotly(
       return buildComparisonSpec(panel, state, context, warnings)
     case 'paired-lines':
       return buildPairedLinesSpec(panel, state, context, warnings)
+    case 'paired-delta':
+      return buildPairedDeltaSpec(panel, state, warnings)
+    case 'factorial-heatmap':
+      return buildFactorialHeatmapSpec(panel, state, warnings)
+    case 'interaction-plot':
+      return buildInteractionPlotSpec(panel, state, warnings)
     case 'design-matrix':
       return buildDesignMatrixSpec(panel, state, warnings)
     case 'capability-strip':

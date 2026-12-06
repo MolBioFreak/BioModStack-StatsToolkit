@@ -639,7 +639,11 @@ def test_deployed_ui_uses_same_origin_for_exact_api_surface() -> None:
     assert "location /api/" not in nginx
     assert "location /stats/api/" not in nginx
     assert "location /stats/embed/api/" not in nginx
-    for path in ("/api/v1/datasets/import", "/stats/api/v1/datasets/import", "/stats/embed/api/v1/datasets/import"):
+    for path in (
+        "/api/v1/datasets/import",
+        "/stats/api/v1/datasets/import",
+        "/stats/embed/api/v1/datasets/import",
+    ):
         assert f"location = {path} {{" in nginx
     for path in ("/api/v1/runs", "/stats/api/v1/runs", "/stats/embed/api/v1/runs"):
         assert f"location = {path} {{" in nginx

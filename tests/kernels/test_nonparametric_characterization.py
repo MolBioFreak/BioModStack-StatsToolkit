@@ -78,6 +78,51 @@ def test_wilcoxon_matches_scipy_and_reconstructs_signed_rank_effect() -> None:
     assert result.matched_pair_count == 6
     assert result.zero_difference_count == 0
     assert result.sign_convention == "before minus after"
+    assert result.plot_pairs_delta_convention == "after minus before"
+    assert result.plot_pairs is not None
+    assert len(result.plot_pairs) == 6
+    assert result.plot_pairs[0] == {
+        "label": "Pair 1",
+        "before": 12.0,
+        "after": 11.0,
+        "delta": -1.0,
+    }
+
+
+def test_wilcoxon_pair_labels_and_bounded_plot_pairs_preserve_sign_convention() -> None:
+    before = [10.0, 12.0, 15.0, 18.0, 20.0]
+    after = [13.0, 11.0, 19.0, 23.0, 26.0]
+    labels = ["U1", "U2", "U3", "U4", "U5"]
+
+    labeled = wilcoxon_signed_rank(before, after, pair_labels=labels, method="exact")
+    assert labeled.sign_convention == "before minus after"
+    assert labeled.median_paired_difference == pytest.approx(
+        float(np.median(np.asarray(before) - np.asarray(after)))
+    )
+    assert labeled.plot_pairs_delta_convention == "after minus before"
+    assert labeled.plot_pairs is not None
+    assert [row["label"] for row in labeled.plot_pairs] == labels
+    assert [row["delta"] for row in labeled.plot_pairs] == pytest.approx(
+        [a - b for b, a in zip(before, after, strict=True)]
+    )
+
+    # Bounded sampling when n_pairs > 500
+    n_large = 720
+    rng = np.random.default_rng(7)
+    b_large = rng.normal(10.0, 2.0, size=n_large).tolist()
+    a_large = (np.asarray(b_large) + rng.normal(1.2, 0.5, size=n_large)).tolist()
+    l_large = [f"item_{idx}" for idx in range(n_large)]
+    bounded = wilcoxon_signed_rank(b_large, a_large, pair_labels=l_large)
+    assert bounded.matched_pair_count == n_large
+    assert bounded.plot_pairs is not None
+    assert len(bounded.plot_pairs) == 500
+    assert bounded.plot_pairs[0]["label"] == "item_0"
+    assert bounded.plot_pairs[-1]["label"] == f"item_{n_large - 1}"
+
+    with pytest.raises(ValueError, match="equal length"):
+        wilcoxon_signed_rank(before, after, pair_labels=["U1", "U2"])
+    with pytest.raises(ValueError, match="nonempty string"):
+        wilcoxon_signed_rank(before, after, pair_labels=["U1", "", "U3", "U4", "U5"])
 
 
 def test_wilcoxon_handles_pratt_zeros_but_rejects_invalid_exact_and_all_zero() -> None:

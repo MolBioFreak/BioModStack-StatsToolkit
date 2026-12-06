@@ -270,6 +270,91 @@ def test_factorial_anova_rejects_empty_cells_rank_or_contract_violations() -> No
         )
 
 
+def test_factorial_anova_reports_cell_and_marginal_std_se_and_handles_singleton_cells() -> (
+    None
+):
+    values = [8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 22.0]
+    factor_a = ["a0", "a0", "a0", "a1", "a1", "a1", "a1"]
+    factor_b = ["b0", "b0", "b1", "b0", "b0", "b1", "b1"]
+
+    result = factorial_anova(values, factor_a, factor_b, sum_of_squares="type_2")
+    cells = {
+        (cell.factor_a_level, cell.factor_b_level): cell
+        for cell in result.cell_summaries
+    }
+    marginals = {(row.factor, row.level): row for row in result.marginal_summaries}
+
+    assert cells[("a0", "b0")].n == 2
+    assert cells[("a0", "b0")].std == pytest.approx(math.sqrt(2.0))
+    assert cells[("a0", "b0")].se == pytest.approx(1.0)
+    # Singleton cell (a0, b1) has n=1 so sample SD/SE must be None
+    assert cells[("a0", "b1")].n == 1
+    assert cells[("a0", "b1")].mean == pytest.approx(12.0)
+    assert cells[("a0", "b1")].std is None
+    assert cells[("a0", "b1")].se is None
+
+    expected_a0 = np.asarray([8.0, 10.0, 12.0])
+    assert marginals[("factor_a", "a0")].n == 3
+    assert marginals[("factor_a", "a0")].std == pytest.approx(
+        float(np.std(expected_a0, ddof=1))
+    )
+    assert marginals[("factor_a", "a0")].se == pytest.approx(
+        float(np.std(expected_a0, ddof=1)) / math.sqrt(3.0)
+    )
+    _assert_finite_tree(asdict(result))
+
+
+def test_factorial_anova_supports_up_to_64_design_columns_and_rejects_above() -> None:
+    rng = np.random.default_rng(123)
+    # 6 x 6 design = 36 columns (exceeds old 32 cap, within new 64 cap)
+    vals_36: list[float] = []
+    fa_36: list[str] = []
+    fb_36: list[str] = []
+    for i in range(6):
+        for j in range(6):
+            for _rep in range(2):
+                vals_36.append(
+                    float(2.0 * i - 1.5 * j + 0.5 * i * j + rng.normal(0, 0.2))
+                )
+                fa_36.append(f"A{i}")
+                fb_36.append(f"B{j}")
+    res_36 = factorial_anova(vals_36, fa_36, fb_36, include_interaction=True)
+    assert res_36.design_rank == 36
+    assert res_36.residual_degrees_of_freedom == 36
+    assert len(res_36.cell_summaries) == 36
+    assert all(
+        cell.std is not None and cell.se is not None for cell in res_36.cell_summaries
+    )
+
+    # 8 x 8 design = 64 columns (exact boundary)
+    vals_64: list[float] = []
+    fa_64: list[str] = []
+    fb_64: list[str] = []
+    for i in range(8):
+        for j in range(8):
+            for _rep in range(2):
+                vals_64.append(float(i + 2.0 * j + rng.normal(0, 0.3)))
+                fa_64.append(f"A{i}")
+                fb_64.append(f"B{j}")
+    res_64 = factorial_anova(vals_64, fa_64, fb_64, include_interaction=True)
+    assert res_64.design_rank == 64
+    assert res_64.residual_degrees_of_freedom == 64
+    _assert_finite_tree(asdict(res_64))
+
+    # 9 x 8 design = 72 columns (exceeds 64 cap)
+    vals_72: list[float] = []
+    fa_72: list[str] = []
+    fb_72: list[str] = []
+    for i in range(9):
+        for j in range(8):
+            for _rep in range(2):
+                vals_72.append(float(i + j + rng.normal(0, 0.2)))
+                fa_72.append(f"A{i}")
+                fb_72.append(f"B{j}")
+    with pytest.raises(ValueError, match="exceeds 64 generated design columns"):
+        factorial_anova(vals_72, fa_72, fb_72, include_interaction=True)
+
+
 def test_repeated_measures_anova_matches_statsmodels_oracle_and_reports_effects() -> (
     None
 ):
