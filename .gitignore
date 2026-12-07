@@ -4,6 +4,32 @@ __pycache__/
 .pytest_cache/
 .venv/
 .ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local assistant/agent state
+.hermes/
+
+# Local databases, logs, SBOMs, and analytical artifacts
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite-journal
+*.sqlite3-journal
+*.duckdb
+*.duckdb.wal
+*.log
+*.parquet
+sbom/
 
 # Node / Vite
 node_modules/
@@ -17,6 +43,9 @@ ui/.vite/
 .env
 .env.*
 !.env.example
+!.env.sample
+!.env.template
 
 # OS/editor
 *.swp
+.DS_Store
