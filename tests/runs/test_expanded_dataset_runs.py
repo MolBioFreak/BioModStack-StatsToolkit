@@ -233,3 +233,94 @@ def test_upgraded_tools_support_optional_dataset_bindings_and_reruns(
         assert cls_res["score_label"] == "score_primary"
         assert len(cls_res["comparison_results"]) == 1
         assert cls_res["comparison_results"][0]["label"] == "score_alt"
+
+
+def test_state_occupancy_supports_dataset_role_and_columns_bindings_and_reruns(
+    tmp_path: Path,
+) -> None:
+    records = [
+        {
+            "states": "open" if idx in (0, 1, 2, 5, 6, 7, 8) else "closed",
+            "groups": "baseline" if idx < 5 else "variant",
+            "observation_ids": f"obs_{idx}",
+            "ev_open": 1 if idx in (0, 1, 2, 5, 6, 7, 8) else 0,
+        }
+        for idx in range(10)
+    ]
+    settings = Settings.from_root(tmp_path / "state", backup_root=tmp_path / "backups")
+    with TestClient(create_app(settings=settings)) as client:
+        imported = client.post(
+            "/api/v1/datasets/import",
+            json={
+                "workspace_id": "ws_default",
+                "name": "State occupancy bindings fixture",
+                "records": records,
+            },
+        )
+        assert imported.status_code == 201, imported.text
+        vid = imported.json()["dataset_version_id"]
+        dataset = client.get(f"/api/v1/datasets/{vid}").json()
+        cols = {item["display_name"]: item["column_id"] for item in dataset["columns"]}
+
+        params = {
+            "sampling_basis": "independent",
+            "event_mode": "exclusive",
+            "unit_of_independence": "observation",
+            "categories": ["open", "closed"],
+            "target_state": "open",
+            "contrasts": [
+                {
+                    "left": "baseline",
+                    "right": "variant",
+                    "label": "variant_minus_baseline",
+                }
+            ],
+            "interval_method": "auto",
+            "alpha": 0.05,
+        }
+        r_roles = client.post(
+            "/api/v1/runs",
+            json={
+                "schema_version": "1.0",
+                "workspace_id": "ws_default",
+                "dataset_version_id": vid,
+                "tool_id": "descriptive.state_occupancy",
+                "variables": {
+                    "states": [cols["states"]],
+                    "groups": [cols["groups"]],
+                    "observation_ids": [cols["observation_ids"]],
+                },
+                "parameters": params,
+            },
+        )
+        assert r_roles.status_code == 200, r_roles.text
+        p_roles = r_roles.json()
+        assert p_roles["status"] == "completed"
+        assert p_roles["dataset_version_id"] == vid
+        assert "inputs" not in p_roles["request"]
+        assert p_roles["result"]["eligible_count"] == 10
+
+        r_cols = client.post(
+            "/api/v1/runs",
+            json={
+                "schema_version": "1.0",
+                "workspace_id": "ws_default",
+                "dataset_version_id": vid,
+                "tool_id": "descriptive.state_occupancy",
+                "variables": {
+                    "columns": [
+                        cols["states"],
+                        cols["groups"],
+                        cols["observation_ids"],
+                    ]
+                },
+                "parameters": params,
+            },
+        )
+        assert r_cols.status_code == 200, r_cols.text
+        assert r_cols.json()["result"] == p_roles["result"]
+
+        rerun = client.post(f"/api/v1/runs/{p_roles['run_id']}/rerun")
+        assert rerun.status_code == 200, rerun.text
+        assert rerun.json()["result"] == p_roles["result"]
+        assert rerun.json()["rerun_of_run_id"] == p_roles["run_id"]

@@ -51,11 +51,41 @@ _MULTI_COLUMN_DICT_ROLES = frozenset(
 _TOOL_DICT_ROLES = frozenset(
     {
         ("descriptive.summary", "columns"),
+        ("descriptive.state_occupancy", "columns"),
+        ("descriptive.state_occupancy", "event_indicators"),
         ("inference.correlation_matrix", "columns"),
         ("ranking.classification_metrics", "comparison_series"),
         ("ranking.pareto_front", "rows"),
         ("ranking.pareto_front", "objectives"),
     }
+)
+_STATE_OCCUPANCY_STRING_ROLES = frozenset(
+    {
+        "states",
+        "groups",
+        "observation_ids",
+        "unit_ids",
+        "pair_ids",
+        "replica_ids",
+        "segment_ids",
+        "exclusion_reasons",
+    }
+)
+_STATE_OCCUPANCY_FLOAT_ROLES = frozenset(
+    {
+        "times",
+        "durations",
+        "interval_starts",
+        "interval_ends",
+        "weights",
+        "values",
+    }
+)
+_STATE_OCCUPANCY_LIST_ROLES = frozenset({"additional_flags"})
+_STATE_OCCUPANCY_SINGLE_ROLES = (
+    _STATE_OCCUPANCY_STRING_ROLES
+    | _STATE_OCCUPANCY_FLOAT_ROLES
+    | _STATE_OCCUPANCY_LIST_ROLES
 )
 _TOOL_MATRIX_2D_ROLES = frozenset(
     {
@@ -280,6 +310,16 @@ class DatasetService:
                 max_len = pc.max(lengths).as_py()
                 if max_len is not None and int(max_len) > max_chars:
                     raise ValueError("dataset cell exceeds character limit")
+            elif (pa.types.is_list(col_type) or pa.types.is_large_list(col_type)) and (
+                pa.types.is_string(col_type.value_type)
+                or pa.types.is_large_string(col_type.value_type)
+            ):
+                flattened = pc.list_flatten(pc.drop_null(col))
+                if len(flattened) > 0:
+                    lengths = pc.utf8_length(pc.drop_null(flattened))
+                    max_len = pc.max(lengths).as_py()
+                    if max_len is not None and int(max_len) > max_chars:
+                        raise ValueError("dataset cell exceeds character limit")
             elif max_chars < 64 and col.null_count < len(col):
                 lengths = pc.utf8_length(pc.cast(col, pa.string()))
                 max_len = pc.max(lengths).as_py()
@@ -1934,6 +1974,50 @@ class DatasetService:
             return pa.types.is_string(vt) or pa.types.is_large_string(vt)
         return False
 
+    @staticmethod
+    def _arrow_col_nullable_string(column: pa.ChunkedArray) -> pa.ChunkedArray:
+        if pa.types.is_null(column.type):
+            return pc.cast(column, pa.string())
+        if pa.types.is_dictionary(column.type):
+            vt = column.type.value_type
+            if pa.types.is_string(vt) or pa.types.is_large_string(vt):
+                return pc.cast(column, pa.string())
+        return column
+
+    @staticmethod
+    def _arrow_col_nullable_float(column: pa.ChunkedArray) -> pa.ChunkedArray:
+        if pa.types.is_null(column.type) or pa.types.is_decimal(column.type):
+            return pc.cast(column, pa.float64())
+        return column
+
+    @staticmethod
+    def _arrow_col_nullable_binary_int(column: pa.ChunkedArray) -> pa.ChunkedArray:
+        if pa.types.is_null(column.type):
+            return pc.cast(column, pa.int64())
+        if pa.types.is_boolean(column.type):
+            return pc.cast(column, pa.int8())
+        return column
+
+    @staticmethod
+    def _arrow_col_nullable_string_list(column: pa.ChunkedArray) -> pa.ChunkedArray:
+        if pa.types.is_null(column.type):
+            return pc.cast(column, pa.list_(pa.string()))
+        return column
+
+    @classmethod
+    def _arrow_col_state_occupancy_field(
+        cls, column: pa.ChunkedArray, *, field_name: str
+    ) -> pa.ChunkedArray:
+        if field_name in _STATE_OCCUPANCY_STRING_ROLES:
+            return cls._arrow_col_nullable_string(column)
+        if field_name in _STATE_OCCUPANCY_FLOAT_ROLES:
+            return cls._arrow_col_nullable_float(column)
+        if field_name in _STATE_OCCUPANCY_LIST_ROLES:
+            return cls._arrow_col_nullable_string_list(column)
+        if field_name.startswith("event_indicators."):
+            return cls._arrow_col_nullable_binary_int(column)
+        return column
+
     def resolve_variables_columnar(
         self,
         version_id: str,
@@ -1965,6 +2049,32 @@ class DatasetService:
         resolved: dict[str, Any] = {}
         for role, column_ids, names in role_bindings:
             pair = (tool_id, role) if tool_id is not None else (None, role)
+            if tool_id == "descriptive.state_occupancy":
+                if role == "columns":
+                    keys = self._column_output_keys(version, column_ids)
+                    resolved["columns"] = {
+                        key: self._arrow_col_state_occupancy_field(
+                            table[src], field_name=key
+                        )
+                        for key, src in zip(keys, names, strict=True)
+                    }
+                    continue
+                if role == "event_indicators":
+                    keys = self._column_output_keys(version, column_ids)
+                    resolved["event_indicators"] = {
+                        key: self._arrow_col_nullable_binary_int(table[src])
+                        for key, src in zip(keys, names, strict=True)
+                    }
+                    continue
+                if role in _STATE_OCCUPANCY_SINGLE_ROLES:
+                    if len(names) != 1:
+                        raise ValueError(
+                            f"variable role '{role}' requires exactly one column"
+                        )
+                    resolved[role] = self._arrow_col_state_occupancy_field(
+                        table[names[0]], field_name=role
+                    )
+                    continue
             if pair in _TOOL_MATRIX_2D_ROLES or (
                 tool_id is None
                 and role in {"matrix", "X", "design_rows"}
@@ -2186,7 +2296,20 @@ class DatasetService:
             col_table = pq.read_table(local_path, columns=[name])
             arr = col_table.column(0).combine_chunks()
             missing = int(arr.null_count)
-            distinct = int(pc.count_distinct(arr).as_py() or 0)
+            is_nested = (
+                pa.types.is_list(arr.type)
+                or pa.types.is_large_list(arr.type)
+                or pa.types.is_struct(arr.type)
+                or pa.types.is_map(arr.type)
+            )
+            if is_nested:
+                serialized_non_null = [
+                    canonical_json(entry) for entry in pc.drop_null(arr).to_pylist()
+                ]
+                distinct = len(set(serialized_non_null))
+            else:
+                serialized_non_null = []
+                distinct = int(pc.count_distinct(arr).as_py() or 0)
             item: dict[str, Any] = {
                 "column_id": str(column["column_id"]),
                 "name": name,
@@ -2220,6 +2343,15 @@ class DatasetService:
                                 else None
                             ),
                         }
+            elif is_nested:
+                counts_map: dict[str, int] = {}
+                for entry in serialized_non_null:
+                    counts_map[entry] = counts_map.get(entry, 0) + 1
+                pairs = sorted(counts_map.items(), key=lambda pair: (-pair[1], pair[0]))
+                item["top_values"] = [
+                    {"value": value, "count": count}
+                    for value, count in pairs[:max_top_values]
+                ]
             else:
                 non_null = pc.drop_null(arr)
                 if len(non_null) == 0:
@@ -2276,7 +2408,11 @@ class DatasetService:
     def _json_row(row: Mapping[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in row.items():
-            if pd.isna(value):
+            if isinstance(value, np.ndarray):
+                result[key] = value.tolist()
+            elif isinstance(value, (list, tuple, dict)):
+                result[key] = value
+            elif pd.isna(value):
                 result[key] = None
             elif hasattr(value, "isoformat"):
                 result[key] = value.isoformat()

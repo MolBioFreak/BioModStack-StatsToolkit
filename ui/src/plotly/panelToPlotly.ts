@@ -2258,12 +2258,36 @@ function buildCorrelationHeatmapSpec(
   }
 }
 
+function formatRangeValue(value: number, unitSuffix: string, signed: boolean): string {
+  const rounded2 = Math.round(value * 100) / 100
+  const core = unitSuffix
+    ? (Math.abs(value - rounded2) < 1e-6 ? Math.abs(rounded2).toFixed(2) : Number(Math.abs(value).toFixed(4)).toString())
+    : formatMetric(value)
+  if (!unitSuffix) return core
+  const sign = signed ? (value > 0 ? '+' : value < 0 ? '-' : '') : (value < 0 ? '-' : '')
+  return `${sign}${core}${unitSuffix}`
+}
+
 function buildRangeIntervalsSpec(
   panel: VisualizationPanel,
   state: FigureInspectorState,
   warnings: string[],
 ): PlotlyPanelSpec {
   const rawItems = asArray(panel.items).map(asObject)
+  const unitSuffix = typeof panel.unitSuffix === 'string' ? panel.unitSuffix : ''
+  const zeroCentered = panel.zeroCentered === true
+  const signedUnit = zeroCentered && unitSuffix.length > 0
+  const rawXRange = Array.isArray(panel.xRange) && panel.xRange.length === 2
+    ? [finite(panel.xRange[0]), finite(panel.xRange[1])]
+    : null
+  const fixedXRange: [number, number] | null =
+    rawXRange && rawXRange[0] !== null && rawXRange[1] !== null && rawXRange[0] < rawXRange[1]
+      ? [rawXRange[0], rawXRange[1]]
+      : null
+  const maxAbsRange = finite(panel.maxAbsRange)
+  const panelYLabel = typeof panel.yLabel === 'string' && panel.yLabel.trim() ? panel.yLabel.trim() : ''
+  const effectiveYLabel = panelYLabel && state.yLabel === 'Item' ? panelYLabel : state.yLabel
+
   const items = rawItems
     .map((item, idx) => {
       const estimate = finite(item.estimate)
@@ -2276,6 +2300,7 @@ function buildRangeIntervalsSpec(
         low,
         high,
         badge: typeof item.badge === 'string' ? item.badge : '',
+        unavailableReason: typeof item.unavailableReason === 'string' ? item.unavailableReason : '',
         significant: item.significant === true,
       }
     })
@@ -2296,6 +2321,12 @@ function buildRangeIntervalsSpec(
       ]
     : [{ name: 'Estimate & Interval', rows: active, color: sigColor, symbol: 'diamond' }]
 
+  const hoverXExpr = signedUnit
+    ? `%{x:+.2f}${unitSuffix}`
+    : unitSuffix
+      ? `%{x:.2f}${unitSuffix}`
+      : '%{x:.4g}'
+
   const data: Data[] = []
   for (const grp of groups) {
     if (grp.rows.length === 0) continue
@@ -2305,6 +2336,7 @@ function buildRangeIntervalsSpec(
       name: grp.name,
       x: grp.rows.map((r) => r.estimate),
       y: grp.rows.map((r) => r.label),
+      cliponaxis: fixedXRange === null,
       marker: { color: grp.color, size: 10, symbol: grp.symbol },
       error_x: {
         type: 'data',
@@ -2319,10 +2351,14 @@ function buildRangeIntervalsSpec(
         width: 6,
       },
       customdata: grp.rows.map((r) => [
-        r.low !== null && r.high !== null ? `[${formatMetric(r.low)}, ${formatMetric(r.high)}]` : 'point only',
+        r.low !== null && r.high !== null
+          ? `[${formatRangeValue(r.low, unitSuffix, signedUnit)}, ${formatRangeValue(r.high, unitSuffix, signedUnit)}]`
+          : r.unavailableReason
+            ? `interval unavailable (${r.unavailableReason})`
+            : 'point only',
         r.badge || '—',
       ]),
-      hovertemplate: `<b>%{y}</b><br>${state.xLabel}: %{x:.4g}<br>Interval: %{customdata[0]}<br>Detail: %{customdata[1]}<extra></extra>`,
+      hovertemplate: `<b>%{y}</b><br>${state.xLabel}: ${hoverXExpr}<br>Interval: %{customdata[0]}<br>Detail: %{customdata[1]}<extra></extra>`,
     } as Data)
   }
 
@@ -2356,13 +2392,37 @@ function buildRangeIntervalsSpec(
     })
   }
 
+  const xaxis: Partial<Layout['xaxis']> = {
+    title: { text: state.xLabel },
+    type: xType,
+    ...(unitSuffix ? { ticksuffix: unitSuffix } : {}),
+  }
+  if (xType === 'linear') {
+    if (fixedXRange !== null) {
+      xaxis.range = fixedXRange
+    } else if (zeroCentered) {
+      let maxAbs = 0
+      for (const item of active) {
+        maxAbs = Math.max(maxAbs, Math.abs(item.estimate))
+        if (item.low !== null) maxAbs = Math.max(maxAbs, Math.abs(item.low))
+        if (item.high !== null) maxAbs = Math.max(maxAbs, Math.abs(item.high))
+      }
+      const padded = maxAbs > 0 ? maxAbs * 1.15 : 5
+      const bound = maxAbsRange !== null && maxAbsRange > 0
+        ? Math.min(maxAbsRange, Math.max(maxAbs, padded))
+        : padded
+      xaxis.range = [-bound, bound]
+      xaxis.zeroline = true
+    }
+  }
+
   const height = Math.max(300, Math.min(680, 120 + active.length * 38))
   return {
     data,
     layout: buildBaseLayout(state, height, {
-      xaxis: { title: { text: state.xLabel }, type: xType },
+      xaxis,
       yaxis: {
-        title: { text: state.yLabel },
+        title: { text: effectiveYLabel },
         type: 'category',
         categoryorder: 'array',
         categoryarray: categories,

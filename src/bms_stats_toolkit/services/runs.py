@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bms_stats_toolkit.execution import (
+    MAX_VECTOR_ITEMS,
     TOOL_HANDLERS,
     execute_tool,
     validate_tool_request,
@@ -162,6 +163,26 @@ _RUN_REQUEST_FIELDS = frozenset(
         "parameters",
     }
 )
+_STATE_OCCUPANCY_COLUMN_FIELDS = frozenset(
+    {
+        "states",
+        "groups",
+        "observation_ids",
+        "unit_ids",
+        "pair_ids",
+        "replica_ids",
+        "segment_ids",
+        "times",
+        "durations",
+        "interval_starts",
+        "interval_ends",
+        "weights",
+        "values",
+        "exclusion_reasons",
+        "additional_flags",
+    }
+)
+_STATE_OCCUPANCY_VECTOR_ROLES = _STATE_OCCUPANCY_COLUMN_FIELDS | {"event_indicators"}
 _SAFE_VALIDATION_DETAIL = re.compile(
     r"^input(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\])*(?: "
     r"(?:must|is missing required fields:|has unexpected fields:).*)$"
@@ -285,6 +306,12 @@ class RunService:
         self.coordination = coordination or MutationGate(timeout_seconds=30)
         self.max_columnar_rows = max_columnar_rows
 
+    def _max_inline_items(self) -> int | None:
+        if self.datasets is None:
+            return None
+        configured = int(self.datasets.settings.max_vector_items)
+        return configured if configured != MAX_VECTOR_ITEMS else None
+
     def normalize(
         self,
         *,
@@ -304,6 +331,7 @@ class RunService:
             supplied,
             is_columnar=dataset_version_id is not None,
             max_columnar_rows=self.max_columnar_rows,
+            max_inline_items=self._max_inline_items(),
         )
         signature = inspect.signature(TOOL_HANDLERS[tool_id])
         effective = dict(supplied)
@@ -318,7 +346,9 @@ class RunService:
         parameter_rows: list[dict[str, Any]] = []
         parameter_summary: dict[str, Any] = {}
         for name, value in effective.items():
-            if isinstance(value, (list, tuple, dict, np.ndarray)):
+            if isinstance(
+                value, (list, tuple, dict, np.ndarray, pa.Array, pa.ChunkedArray)
+            ):
                 if name in origins:
                     bound_value = {
                         "dataset_version_id": dataset_version_id,
@@ -504,6 +534,40 @@ class RunService:
                 columnar_rows = inputs.pop("objectives")
                 if "rows" not in inputs:
                     inputs["rows"] = columnar_rows
+            if (
+                tool_id == "descriptive.state_occupancy"
+                and "columns" in inputs
+                and isinstance(inputs["columns"], Mapping)
+            ):
+                column_bundle = inputs.pop("columns")
+                for col_key, col_val in column_bundle.items():
+                    if (
+                        col_key.startswith("event_indicators.")
+                        and col_key.count(".") == 1
+                        and len(col_key) > len("event_indicators.")
+                    ):
+                        event_name = col_key.split(".", 1)[1]
+                        existing_ind = inputs.get("event_indicators")
+                        if existing_ind is None:
+                            existing_ind = {}
+                            inputs["event_indicators"] = existing_ind
+                        elif not isinstance(existing_ind, dict):
+                            raise ValueError(
+                                "event_indicators binding must be a mapping"
+                            )
+                        if event_name in existing_ind:
+                            raise ValueError(
+                                f"duplicate column binding for event_indicators.{event_name}"
+                            )
+                        existing_ind[event_name] = col_val
+                    elif col_key in _STATE_OCCUPANCY_COLUMN_FIELDS:
+                        if col_key in inputs:
+                            raise ValueError(f"duplicate column binding for {col_key}")
+                        inputs[col_key] = col_val
+                    else:
+                        raise ValueError(
+                            f"unknown state_occupancy column binding: {col_key}"
+                        )
             dataset_bound = set(inputs)
             parameters = request.get("parameters", {})
             if not isinstance(parameters, dict):
@@ -519,6 +583,14 @@ class RunService:
                     raise ValueError(f"unknown parameter: {name}")
                 if name in dataset_bound and value is None:
                     continue
+                if (
+                    tool_id == "descriptive.state_occupancy"
+                    and name in _STATE_OCCUPANCY_VECTOR_ROLES
+                    and value is not None
+                ):
+                    raise ValueError(
+                        f"observation vector '{name}' must be bound via variables, not inline parameters"
+                    )
                 inputs[name] = value
             if (
                 tool_id == "ranking.pareto_front"
@@ -853,6 +925,7 @@ class RunService:
                 normalized["inputs"],
                 is_columnar=dataset_version_id is not None,
                 max_columnar_rows=self.max_columnar_rows,
+                max_inline_items=self._max_inline_items(),
             )
             run = self.metadata.transition_run(
                 run_id, "running", "materializing", actor=actor
@@ -1063,12 +1136,25 @@ class RunService:
     ) -> list[ArtifactReceipt]:
         receipts: list[ArtifactReceipt] = []
         for role, value in inputs.items():
-            if isinstance(value, np.ndarray):
+            if isinstance(value, (pa.Array, pa.ChunkedArray)):
+                if dataset_version_id is not None and len(value) > 10_000:
+                    continue
+                item_count = len(value)
+                if pa.types.is_list(value.type) or pa.types.is_large_list(value.type):
+                    stored_values: Any = [
+                        canonical_json(item)
+                        if isinstance(item, (dict, list, tuple))
+                        else item
+                        for item in value.to_pylist()
+                    ]
+                else:
+                    stored_values = value
+            elif isinstance(value, np.ndarray):
                 if value.ndim != 1 or (
                     dataset_version_id is not None and value.shape[0] > 10_000
                 ):
                     continue
-                stored_values: Any = pa.array(value)
+                stored_values = pa.array(value)
                 item_count = int(value.shape[0])
             elif isinstance(value, (list, tuple)):
                 if dataset_version_id is not None and len(value) > 10_000:
@@ -1339,6 +1425,8 @@ class RunService:
 
     @classmethod
     def _value_row_count(cls, value: Any) -> int:
+        if isinstance(value, (pa.Array, pa.ChunkedArray)):
+            return len(value)
         if isinstance(value, np.ndarray):
             return int(value.shape[0]) if value.ndim >= 1 else 1
         if isinstance(value, (list, tuple)):
@@ -1347,7 +1435,9 @@ class RunService:
             col_lengths = [
                 cls._value_row_count(item)
                 for item in value.values()
-                if isinstance(item, (np.ndarray, list, tuple))
+                if isinstance(
+                    item, (pa.Array, pa.ChunkedArray, np.ndarray, list, tuple)
+                )
             ]
             if col_lengths:
                 return max(col_lengths)
@@ -1377,11 +1467,13 @@ class RunService:
         for key, value in inputs.items():
             if key in skip_keys:
                 continue
-            if isinstance(value, (list, tuple, np.ndarray)):
+            if isinstance(value, (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)):
                 lengths.append(cls._value_row_count(value))
             elif isinstance(value, Mapping):
                 for item in value.values():
-                    if isinstance(item, (list, tuple, np.ndarray)):
+                    if isinstance(
+                        item, (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+                    ):
                         lengths.append(cls._value_row_count(item))
         return max(lengths, default=0)
 

@@ -119,6 +119,21 @@ export const FIELD_LABELS: Record<string, string> = {
   pair_labels: 'Pair labels',
   score_label: 'Primary score label',
   comparison_series: 'Comparison score series',
+  sampling_basis: 'Sampling basis',
+  event_mode: 'Event mode',
+  unit_of_independence: 'Unit of independence',
+  states: 'State labels',
+  event_indicators: 'Event indicator vectors',
+  target_state: 'Target state',
+  categories: 'State categories',
+  unknown_labels: 'Unknown labels',
+  group_order: 'Group order',
+  contrasts: 'Planned contrasts',
+  interval_method: 'Interval method',
+  replica_ids: 'Replica IDs',
+  segment_ids: 'Segment IDs',
+  durations: 'Durations',
+  weights: 'External weights',
 }
 
 export const FIELD_HELP: Record<string, string> = {
@@ -160,6 +175,13 @@ export const FIELD_HELP: Record<string, string> = {
   pair_labels: 'Optional per-pair identifiers aligned with Before and After measurements.',
   score_label: 'Optional display name for the primary score vector.',
   comparison_series: 'Optional mapping of up to 12 additional score vectors aligned with binary labels.',
+  sampling_basis: 'Declared sampling structure (independent, paired, nested, time_series, weighted, or unknown).',
+  event_mode: 'Event representation (binary, exclusive categories, or overlapping indicators).',
+  unit_of_independence: 'Declared independent statistical unit used for uncertainty intervals.',
+  states: 'Observed state label per observation in row order.',
+  event_indicators: 'Mapping of event names to 0/1/null indicator vectors.',
+  target_state: 'Primary state evaluated in binary mode or highlighted in contrasts.',
+  contrasts: 'Planned right-minus-left group contrasts.',
 }
 
 const EXPANDED_TOOL_IDS = new Set([
@@ -850,6 +872,12 @@ function extractResult(executionResponse: unknown): JsonObject {
   return response
 }
 
+function scalePct(val: number | null): number | null {
+  if (val === null) return null
+  const scaled = val * 100
+  return scaled === 0 ? 0 : Number(scaled.toPrecision(12))
+}
+
 function formatPercent(value: unknown, digits = 1): string {
   const num = finiteNumber(value)
   if (num === null) return '—'
@@ -883,6 +911,126 @@ export function buildAnalysisCsv(
           col.max,
         ]
       }),
+    )
+  }
+  if (toolId === 'descriptive.state_occupancy') {
+    const samplingBasis = String(result.sampling_basis ?? '')
+    const eventMode = String(result.event_mode ?? '')
+    const unitOfIndep = String(result.unit_of_independence ?? '')
+    const groups = Array.isArray(result.groups) ? result.groups.map(objectValue) : []
+    const contrasts = Array.isArray(result.contrasts) ? result.contrasts.map(objectValue) : []
+    const rows: unknown[][] = []
+    for (const grp of groups) {
+      const groupName = String(grp.group ?? '')
+      const support = objectValue(grp.support)
+      const weighting = grp.weighting && typeof grp.weighting === 'object' ? objectValue(grp.weighting) : null
+      const concentrationCount = weighting ? finiteNumber(weighting.concentration_count) : null
+      const states = Array.isArray(grp.states) ? grp.states.map(objectValue) : []
+      for (const st of states) {
+        const frac = finiteNumber(st.fraction)
+        const interval = objectValue(st.interval)
+        const ciLow = finiteNumber(interval.low)
+        const ciHigh = finiteNumber(interval.high)
+        rows.push([
+          'occupancy',
+          groupName,
+          String(st.state ?? ''),
+          '',
+          '',
+          samplingBasis,
+          eventMode,
+          String(interval.independent_unit ?? support.independent_unit ?? unitOfIndep),
+          frac,
+          scalePct(frac),
+          '%',
+          ciLow,
+          ciHigh,
+          scalePct(ciLow),
+          scalePct(ciHigh),
+          finiteNumber(interval.coverage) ?? finiteNumber(result.coverage),
+          interval.method ?? '',
+          interval.scope ?? '',
+          finiteNumber(interval.unit_count) ?? finiteNumber(support.independent_unit_count),
+          finiteNumber(st.positive_count),
+          finiteNumber(st.negative_count),
+          finiteNumber(st.eligible_count),
+          finiteNumber(st.excluded_count),
+          finiteNumber(st.numerator_mass),
+          finiteNumber(st.denominator_mass),
+          concentrationCount,
+          st.unavailable_reason ?? '',
+          interval.unavailable_reason ?? '',
+        ])
+      }
+    }
+    for (const contrast of contrasts) {
+      const diff = finiteNumber(contrast.difference)
+      const interval = objectValue(contrast.interval)
+      const ciLow = finiteNumber(interval.low)
+      const ciHigh = finiteNumber(interval.high)
+      rows.push([
+        'contrast',
+        String(contrast.label ?? `${String(contrast.right_group ?? '')} - ${String(contrast.left_group ?? '')}`),
+        String(contrast.state ?? ''),
+        String(contrast.left_group ?? ''),
+        String(contrast.right_group ?? ''),
+        samplingBasis,
+        eventMode,
+        String(interval.independent_unit ?? unitOfIndep),
+        diff,
+        scalePct(diff),
+        'pp',
+        ciLow,
+        ciHigh,
+        scalePct(ciLow),
+        scalePct(ciHigh),
+        finiteNumber(interval.coverage) ?? finiteNumber(result.coverage),
+        interval.method ?? '',
+        interval.scope ?? 'contrast',
+        finiteNumber(interval.unit_count),
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        contrast.unavailable_reason ?? '',
+        interval.unavailable_reason ?? '',
+      ])
+    }
+    return csvTable(
+      [
+        'record_type',
+        'group_or_contrast',
+        'state',
+        'left_group',
+        'right_group',
+        'sampling_basis',
+        'event_mode',
+        'unit_of_independence',
+        'fraction_or_difference',
+        'value_pct_or_pp',
+        'unit',
+        'ci_low',
+        'ci_high',
+        'ci_low_pct_or_pp',
+        'ci_high_pct_or_pp',
+        'coverage',
+        'interval_method',
+        'interval_scope',
+        'independent_unit_count',
+        'positive_count',
+        'negative_count',
+        'eligible_count',
+        'excluded_count',
+        'numerator_mass',
+        'denominator_mass',
+        'concentration_count',
+        'unavailable_reason',
+        'interval_unavailable_reason',
+      ],
+      rows,
     )
   }
   if (toolId === 'descriptive.hierarchical_summary') {
@@ -2816,6 +2964,347 @@ function convergenceDiagnosticsVisualization(result: JsonObject): VisualizationM
   }
 }
 
+function formatScaledPercentValue(scaled: number): string {
+  const rounded2 = Math.round(scaled * 100) / 100
+  if (Math.abs(scaled - rounded2) < 1e-6) return rounded2.toFixed(2)
+  return Number(scaled.toFixed(4)).toString()
+}
+
+function formatOccupancyPercent(fraction: unknown): string {
+  const num = finiteNumber(fraction)
+  if (num === null) return '—'
+  return `${formatScaledPercentValue(num * 100)}%`
+}
+
+function formatSignedPercentagePoints(difference: unknown): string {
+  const num = finiteNumber(difference)
+  if (num === null) return '—'
+  const scaled = num * 100
+  const sign = scaled > 0 ? '+' : scaled < 0 ? '-' : ''
+  return `${sign}${formatScaledPercentValue(Math.abs(scaled))} pp`
+}
+
+function formatRecordCounts(record: JsonObject): string {
+  const entries = Object.entries(record).filter(([, v]) => finiteNumber(v) !== null)
+  if (entries.length === 0) return 'none'
+  return entries.map(([k, v]) => `${k}: ${displayNumber(v, 4)}`).join(', ')
+}
+
+function stateOccupancyVisualization(result: JsonObject): VisualizationModel {
+  const samplingBasis = String(result.sampling_basis ?? 'unknown')
+  const eventMode = String(result.event_mode ?? 'binary')
+  const unitOfIndep = String(result.unit_of_independence ?? 'unknown')
+  const targetState = typeof result.target_state === 'string' && result.target_state ? result.target_state : null
+  const categories = Array.isArray(result.categories) ? result.categories.map(String) : []
+  const alpha = finiteNumber(result.alpha) ?? 0.05
+  const coverage = finiteNumber(result.coverage) ?? (1 - alpha)
+  const timeUnit = typeof result.time_unit === 'string' && result.time_unit ? result.time_unit : null
+  const reconciliation = objectValue(result.reconciliation)
+  const groups = Array.isArray(result.groups) ? result.groups.map(objectValue) : []
+  const contrasts = Array.isArray(result.contrasts) ? result.contrasts.map(objectValue) : []
+  const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics.map(String).filter(Boolean) : []
+  const singleDefaultGroup = groups.length === 1 && String(groups[0]?.group ?? '') === 'all'
+
+  const occupancyItems: Array<Record<string, unknown>> = []
+  const occupancyRows: unknown[][] = []
+  let headlineState: { group: string; state: string; fraction: number; ciLow: number | null; ciHigh: number | null; method: string; unavail: string | null } | null = null
+
+  for (const grp of groups) {
+    const grpName = String(grp.group ?? 'all')
+    const support = objectValue(grp.support)
+    const weighting = grp.weighting && typeof grp.weighting === 'object' ? objectValue(grp.weighting) : null
+    const states = Array.isArray(grp.states) ? grp.states.map(objectValue) : []
+    for (const st of states) {
+      const stateName = String(st.state ?? 'state')
+      const frac = finiteNumber(st.fraction)
+      const interval = objectValue(st.interval)
+      const ciLow = finiteNumber(interval.low)
+      const ciHigh = finiteNumber(interval.high)
+      const method = typeof interval.method === 'string' && interval.method ? interval.method : 'none'
+      const scope = typeof interval.scope === 'string' && interval.scope ? interval.scope : ''
+      const unavail = typeof st.unavailable_reason === 'string' && st.unavailable_reason ? st.unavailable_reason : null
+      const intervalUnavail = typeof interval.unavailable_reason === 'string' && interval.unavailable_reason ? interval.unavailable_reason : null
+      const posCount = finiteNumber(st.positive_count)
+      const eligCount = finiteNumber(st.eligible_count)
+      const numMass = finiteNumber(st.numerator_mass)
+      const denMass = finiteNumber(st.denominator_mass)
+      const isMeasuredZero = st.is_measured_zero === true
+
+      const countText = posCount !== null && eligCount !== null ? `${posCount}/${eligCount}` : '—'
+      const massParts: string[] = []
+      if (numMass !== null && denMass !== null) {
+        massParts.push(`${displayNumber(numMass, 4)} / ${displayNumber(denMass, 4)}${timeUnit ? ` ${timeUnit}` : ''}`)
+      }
+      if (weighting && finiteNumber(weighting.concentration_count) !== null) {
+        massParts.push(`n_eff_w=${displayNumber(weighting.concentration_count, 3)}`)
+      }
+      const pointSupport = typeof support.point_estimate_support === 'string' && support.point_estimate_support ? support.point_estimate_support : ''
+      const supportDetail = massParts.length > 0 ? massParts.join(' · ') : (pointSupport || '—')
+
+      const methodScope = scope ? `${method} (${scope})` : method
+      const ciText = ciLow !== null && ciHigh !== null
+        ? `[${formatOccupancyPercent(ciLow)}, ${formatOccupancyPercent(ciHigh)}]`
+        : intervalUnavail
+          ? `Unavailable (${intervalUnavail})`
+          : '—'
+      const occText = frac !== null
+        ? formatOccupancyPercent(frac)
+        : unavail
+          ? `Unavailable (${unavail})`
+          : '—'
+      const statusParts: string[] = []
+      if (unavail) statusParts.push(`unavailable: ${unavail}`)
+      else if (isMeasuredZero) statusParts.push('measured zero')
+      if (intervalUnavail && !unavail) statusParts.push(`CI: ${intervalUnavail}`)
+      if (finiteNumber(st.equal_replica_fraction) !== null && finiteNumber(st.pooled_time_fraction) !== null) {
+        statusParts.push(`eq-rep ${formatOccupancyPercent(st.equal_replica_fraction)} · pooled ${formatOccupancyPercent(st.pooled_time_fraction)}`)
+      }
+
+      occupancyRows.push([
+        grpName,
+        stateName,
+        occText,
+        ciText,
+        methodScope,
+        countText,
+        supportDetail,
+        statusParts.length > 0 ? statusParts.join(' · ') : 'ok',
+      ])
+
+      if (frac !== null) {
+        const itemLabel = singleDefaultGroup ? stateName : `${grpName} · ${stateName}`
+        const badgeParts = [countText]
+        if (ciLow !== null && ciHigh !== null) {
+          badgeParts.push(methodScope)
+        } else if (intervalUnavail) {
+          badgeParts.push(`interval unavailable: ${intervalUnavail}`)
+        }
+        occupancyItems.push({
+          label: itemLabel,
+          estimate: frac * 100,
+          low: scalePct(ciLow),
+          high: scalePct(ciHigh),
+          badge: badgeParts.join(' · '),
+          unavailableReason: ciLow === null || ciHigh === null ? (intervalUnavail ?? undefined) : undefined,
+          significant: false,
+        })
+        if (
+          headlineState === null
+          || (targetState !== null && stateName === targetState && headlineState.state !== targetState)
+        ) {
+          headlineState = { group: grpName, state: stateName, fraction: frac, ciLow, ciHigh, method, unavail: intervalUnavail }
+        }
+      }
+    }
+  }
+
+  const contrastItems: Array<Record<string, unknown>> = []
+  const contrastRows: unknown[][] = []
+  let headlineContrast: { label: string; difference: number; ciLow: number | null; ciHigh: number | null; unavail: string | null } | null = null
+
+  for (const contrast of contrasts) {
+    const leftGroup = String(contrast.left_group ?? '')
+    const rightGroup = String(contrast.right_group ?? '')
+    const stateName = String(contrast.state ?? targetState ?? '')
+    const rawLabel = typeof contrast.label === 'string' && contrast.label ? contrast.label : `${rightGroup} − ${leftGroup}`
+    const diff = finiteNumber(contrast.difference)
+    const leftFrac = finiteNumber(contrast.left_fraction)
+    const rightFrac = finiteNumber(contrast.right_fraction)
+    const interval = objectValue(contrast.interval)
+    const ciLow = finiteNumber(interval.low)
+    const ciHigh = finiteNumber(interval.high)
+    const method = typeof interval.method === 'string' && interval.method ? interval.method : 'none'
+    const unitCount = finiteNumber(interval.unit_count)
+    const indepUnit = String(interval.independent_unit ?? unitOfIndep)
+    const unavail = typeof contrast.unavailable_reason === 'string' && contrast.unavailable_reason ? contrast.unavailable_reason : null
+    const intervalUnavail = typeof interval.unavailable_reason === 'string' && interval.unavailable_reason ? interval.unavailable_reason : null
+
+    const diffText = diff !== null
+      ? formatSignedPercentagePoints(diff)
+      : unavail
+        ? `Unavailable (${unavail})`
+        : '—'
+    const ciText = ciLow !== null && ciHigh !== null
+      ? `[${formatSignedPercentagePoints(ciLow)}, ${formatSignedPercentagePoints(ciHigh)}]`
+      : intervalUnavail
+        ? `Unavailable (${intervalUnavail})`
+        : '—'
+    const methodDetail = unitCount !== null ? `${method} (${unitCount} ${indepUnit})` : `${method} (${indepUnit})`
+    const statusParts: string[] = []
+    if (unavail) statusParts.push(`unavailable: ${unavail}`)
+    if (intervalUnavail && !unavail) statusParts.push(`CI: ${intervalUnavail}`)
+    const fam = contrast.confirmatory_family && typeof contrast.confirmatory_family === 'object' ? objectValue(contrast.confirmatory_family) : null
+    if (fam && typeof fam.adjustment === 'string' && fam.adjustment !== 'none') {
+      statusParts.push(`family ${String(fam.name ?? '')}: ${fam.adjustment}`)
+    }
+
+    contrastRows.push([
+      rawLabel,
+      stateName || '—',
+      `${leftGroup} → ${rightGroup}`,
+      formatOccupancyPercent(leftFrac),
+      formatOccupancyPercent(rightFrac),
+      diffText,
+      ciText,
+      methodDetail,
+      statusParts.length > 0 ? statusParts.join(' · ') : 'ok',
+    ])
+
+    if (diff !== null) {
+      const axisLabel = stateName ? `${rawLabel} (${stateName})` : rawLabel
+      const badgeParts = [`${rightGroup} − ${leftGroup}`]
+      if (ciLow !== null && ciHigh !== null) {
+        badgeParts.push(method)
+      } else if (intervalUnavail) {
+        badgeParts.push(`interval unavailable: ${intervalUnavail}`)
+      }
+      contrastItems.push({
+        label: axisLabel,
+        estimate: diff * 100,
+        low: scalePct(ciLow),
+        high: scalePct(ciHigh),
+        badge: badgeParts.join(' · '),
+        unavailableReason: ciLow === null || ciHigh === null ? (intervalUnavail ?? undefined) : undefined,
+        significant: false,
+      })
+      if (headlineContrast === null) {
+        headlineContrast = { label: rawLabel, difference: diff, ciLow, ciHigh, unavail: intervalUnavail }
+      }
+    }
+  }
+
+  const panels: VisualizationPanel[] = []
+  if (occupancyItems.length > 0) {
+    panels.push({
+      kind: 'range-intervals',
+      title: 'Saved state occupancy (0–100% with CI)',
+      purpose: 'Plots persisted group-by-state occupancy percentages on a 0–100% axis with saved confidence intervals directly from the Toolkit run without recomputation.',
+      xLabel: 'State occupancy (%)',
+      yLabel: singleDefaultGroup ? 'State' : 'Group · State',
+      xRange: [0, 100],
+      unitSuffix: '%',
+      items: occupancyItems,
+    })
+  }
+  if (contrastItems.length > 0) {
+    panels.push({
+      kind: 'range-intervals',
+      title: 'Signed occupancy contrasts (right − left, pp)',
+      purpose: 'Plots persisted right-minus-left signed percentage-point contrasts centered on zero with saved confidence intervals directly from the Toolkit run.',
+      xLabel: 'Contrast Δ (right − left, pp)',
+      yLabel: 'Contrast',
+      reference: 0,
+      referenceLabel: 'Zero difference (0 pp)',
+      zeroCentered: true,
+      maxAbsRange: 100,
+      unitSuffix: ' pp',
+      items: contrastItems,
+    })
+  }
+  if (occupancyRows.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'State occupancy table',
+      purpose: 'Provides the accessible tabular view of saved occupancy percentages, confidence intervals, counts/mass, sampling support, and unavailability reasons.',
+      columns: ['Group', 'State', 'Occupancy (%)', 'CI (%)', 'Method / Scope', 'Counts (pos/elig)', 'Support / Mass', 'Status / Note'],
+      rows: occupancyRows,
+    })
+  }
+  if (contrastRows.length > 0) {
+    panels.push({
+      kind: 'summary-table',
+      title: 'Signed contrasts table (right − left)',
+      purpose: 'Provides the accessible tabular view of saved right-minus-left percentage-point contrasts, intervals, independent units, and adjustment status.',
+      columns: ['Contrast', 'State', 'Left → Right', 'Left (%)', 'Right (%)', 'Difference (pp)', 'CI (pp)', 'Method / Units', 'Status / Note'],
+      rows: contrastRows,
+    })
+  }
+
+  const eligibleCount = finiteNumber(reconciliation.eligible_count) ?? finiteNumber(result.eligible_count) ?? 0
+  const excludedCount = finiteNumber(reconciliation.excluded_count) ?? finiteNumber(result.excluded_count) ?? 0
+  const selectedUnique = finiteNumber(reconciliation.selected_unique_count) ?? finiteNumber(result.selected_unique_count) ?? (eligibleCount + excludedCount)
+  const returnedCount = finiteNumber(reconciliation.returned_count) ?? finiteNumber(result.returned_count) ?? selectedUnique
+  const requestedCount = finiteNumber(reconciliation.requested_count) ?? finiteNumber(result.requested_count)
+  const dupCount = finiteNumber(reconciliation.duplicate_observation_count) ?? finiteNumber(result.duplicate_observation_count) ?? 0
+  const exclByReason = objectValue(reconciliation.excluded_by_reason)
+  const flagCounts = objectValue(reconciliation.additional_flag_counts)
+  const eligDur = finiteNumber(reconciliation.eligible_duration)
+  const exclDur = finiteNumber(reconciliation.excluded_duration)
+  const gapDur = finiteNumber(reconciliation.unbridged_gap_duration)
+
+  const recRows: unknown[][] = [
+    ['Sampling basis / event mode', `${samplingBasis} / ${eventMode}`, `Independent unit: ${unitOfIndep}`],
+    ['Requested / returned / selected unique', `${requestedCount !== null ? requestedCount : '—'} / ${returnedCount} / ${selectedUnique}`, dupCount > 0 ? `${dupCount} duplicate observation(s) deduplicated` : 'no duplicates removed'],
+    ['Eligible / excluded observations', `${eligibleCount} / ${excludedCount}`, `Excluded by reason: ${formatRecordCounts(exclByReason)}`],
+  ]
+  if (eligDur !== null || exclDur !== null) {
+    recRows.push([
+      `Covered duration${timeUnit ? ` (${timeUnit})` : ''}`,
+      `eligible ${displayNumber(eligDur, 4)} · excluded ${displayNumber(exclDur, 4)}`,
+      `unbridged gap: ${displayNumber(gapDur, 4)} · gaps=${displayNumber(reconciliation.gap_count, 0)}, restarts=${displayNumber(reconciliation.restart_break_count, 0)}, overlaps=${displayNumber(reconciliation.overlapping_interval_count, 0)}`,
+    ])
+  }
+  if (Object.keys(flagCounts).length > 0) {
+    recRows.push(['Additional flags', formatRecordCounts(flagCounts), 'Non-excluding observation annotations'])
+  }
+  panels.push({
+    kind: 'summary-table',
+    title: 'Denominator reconciliation & provenance',
+    purpose: 'Documents exact observation and duration reconciliation, exclusions, and declared sampling assumptions from the persisted Toolkit run.',
+    columns: ['Field', 'Value', 'Detail'],
+    rows: recRows,
+  })
+
+  const metrics: VisualizationMetric[] = [
+    metric('Eligible / Selected', `${eligibleCount} / ${selectedUnique}`, eligibleCount > 0 ? 'neutral' : 'warning', `${excludedCount} excluded`),
+    metric('Sampling basis', samplingBasis.replaceAll('_', ' '), 'neutral', `unit: ${unitOfIndep}`),
+  ]
+  if (headlineState !== null) {
+    const ciDetail = headlineState.ciLow !== null && headlineState.ciHigh !== null
+      ? `[${formatOccupancyPercent(headlineState.ciLow)}, ${formatOccupancyPercent(headlineState.ciHigh)}] (${headlineState.method})`
+      : headlineState.unavail
+        ? `CI unavailable: ${headlineState.unavail}`
+        : headlineState.method
+    metrics.push(
+      metric(
+        singleDefaultGroup ? `Occupancy (${headlineState.state})` : `${headlineState.group} · ${headlineState.state}`,
+        formatOccupancyPercent(headlineState.fraction),
+        'neutral',
+        ciDetail,
+      ),
+    )
+  }
+  if (headlineContrast !== null) {
+    const cDetail = headlineContrast.ciLow !== null && headlineContrast.ciHigh !== null
+      ? `[${formatSignedPercentagePoints(headlineContrast.ciLow)}, ${formatSignedPercentagePoints(headlineContrast.ciHigh)}]`
+      : headlineContrast.unavail
+        ? `CI unavailable: ${headlineContrast.unavail}`
+        : 'point estimate only'
+    metrics.push(
+      metric(
+        `Contrast (${headlineContrast.label})`,
+        formatSignedPercentagePoints(headlineContrast.difference),
+        'neutral',
+        cDetail,
+      ),
+    )
+  }
+  metrics.push(
+    metric('Interval coverage', formatOccupancyPercent(coverage), 'neutral', `α = ${displayNumber(alpha, 3)}`),
+  )
+
+  const notes = [...new Set([...warningsFrom(result), ...diagnostics])]
+
+  return {
+    family: 'descriptive statistics',
+    title: `State occupancy (${samplingBasis.replaceAll('_', ' ')} · ${eventMode})`,
+    subtitle: `${groups.length} group(s) · ${categories.length || occupancyRows.length} state(s) · unit: ${unitOfIndep} · coverage ${formatOccupancyPercent(coverage)}`,
+    metrics,
+    panels,
+    notes,
+  }
+}
+
 export function buildVisualization(
   toolId: string,
   request: JsonObject,
@@ -2823,6 +3312,7 @@ export function buildVisualization(
 ): VisualizationModel {
   const result = extractResult(executionResponse)
   if (toolId === 'descriptive.summary') return descriptiveSummaryVisualization(result)
+  if (toolId === 'descriptive.state_occupancy') return stateOccupancyVisualization(result)
   if (toolId === 'descriptive.hierarchical_summary') return hierarchicalSummaryVisualization(result)
   if (toolId === 'inference.correlation_matrix') return correlationMatrixVisualization(result)
   if (toolId === 'inference.distribution_comparison') return distributionComparisonVisualization(request, result)
