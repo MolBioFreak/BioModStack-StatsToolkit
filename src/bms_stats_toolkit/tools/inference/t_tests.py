@@ -107,7 +107,10 @@ def paired_t(
     after: Iterable[float],
     *,
     alpha: float = 0.05,
+    before_label: str | None = None,
+    after_label: str | None = None,
 ) -> TTestResult:
+    _ = (before_label, after_label)
     first = finite_vector(before, name="before", minimum_size=2)
     second = finite_vector(after, name="after", minimum_size=2)
     if first.size != second.size:

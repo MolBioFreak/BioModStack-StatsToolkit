@@ -280,7 +280,10 @@ def wilcoxon_signed_rank(
     method: str = "auto",
     alpha: float = 0.05,
     pair_labels: Sequence[str] | np.ndarray | None = None,
+    before_label: str | None = None,
+    after_label: str | None = None,
 ) -> WilcoxonResult:
+    _ = (before_label, after_label)
     first = _bounded_vector(before, name="before")
     second = _bounded_vector(after, name="after")
     if first.size != second.size:
