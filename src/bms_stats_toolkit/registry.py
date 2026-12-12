@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 
-REGISTRY_VERSION: Final = "1.3.0"
+REGISTRY_VERSION: Final = "1.4.0"
 
 
 def _tool(tool_id: str, summary: str, entrypoint: str) -> dict[str, str]:
@@ -23,6 +23,11 @@ _TOOL_CAPABILITIES: Final = (
         "descriptive.hierarchical_summary",
         "Compute two-level stratified summaries over an expected (outer, inner) grid",
         "bms_stats_toolkit.tools.descriptive.hierarchical:hierarchical_summary",
+    ),
+    _tool(
+        "descriptive.state_occupancy",
+        "Estimate state occupancy with reconciliation, Wilson/bootstrap intervals, temporal diagnostics, external weights, and contrasts",
+        "bms_stats_toolkit.tools.descriptive.state_occupancy:state_occupancy",
     ),
     _tool(
         "descriptive.summary",

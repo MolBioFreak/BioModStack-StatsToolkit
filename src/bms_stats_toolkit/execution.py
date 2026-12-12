@@ -15,6 +15,7 @@ from bms_stats_toolkit.expanded_contracts import EXPANDED_TOOL_CONTRACTS
 from bms_stats_toolkit.tools._validation import columnar_row_limit
 from bms_stats_toolkit.scientific_contracts import SCIENTIFIC_TOOL_CONTRACTS
 from bms_stats_toolkit.tools.descriptive.hierarchical import hierarchical_summary
+from bms_stats_toolkit.tools.descriptive.state_occupancy import state_occupancy
 from bms_stats_toolkit.tools.descriptive.summary import descriptive_summary
 from bms_stats_toolkit.tools.doe.designs import generate_design
 from bms_stats_toolkit.tools.doe.response_surface import fit_quadratic_response_surface
@@ -90,6 +91,7 @@ def _object_schema(
 
 TOOL_HANDLERS: Final[Mapping[str, Callable[..., Any]]] = {
     "descriptive.hierarchical_summary": hierarchical_summary,
+    "descriptive.state_occupancy": state_occupancy,
     "descriptive.summary": descriptive_summary,
     "doe.fit_quadratic_response_surface": fit_quadratic_response_surface,
     "doe.generate_design": generate_design,
@@ -343,6 +345,18 @@ _COLUMNAR_ROW_DATA_PATHS: Final[frozenset[str]] = frozenset(
         "input.sample_labels",
         "input.group_labels",
         "input.pair_labels",
+        "input.states",
+        "input.observation_ids",
+        "input.unit_ids",
+        "input.pair_ids",
+        "input.replica_ids",
+        "input.segment_ids",
+        "input.durations",
+        "input.interval_starts",
+        "input.interval_ends",
+        "input.weights",
+        "input.exclusion_reasons",
+        "input.additional_flags",
     }
 )
 _MAX_PARETO_HIGHDIM_ROWS: Final = 10_000
@@ -358,6 +372,8 @@ def _should_lift_max_items(
     if path.startswith("input.columns.") and path.count(".") == 2:
         return True
     if path.startswith("input.comparison_series.") and path.count(".") == 2:
+        return True
+    if path.startswith("input.event_indicators.") and path.count(".") == 2:
         return True
     return False
 

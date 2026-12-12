@@ -37,8 +37,8 @@ def test_registry_handlers_contracts_and_examples_are_consistent_and_executable(
     registry_tools = {
         str(item["id"]) for item in CAPABILITY_REGISTRY if item.get("kind") == "tool"
     }
-    assert REGISTRY_VERSION == "1.3.0"
-    assert len(registry_tools) == 34
+    assert REGISTRY_VERSION == "1.4.0"
+    assert len(registry_tools) == 35
     assert set(TOOL_HANDLERS) == registry_tools
     assert set(TOOL_CONTRACTS) == registry_tools
 
@@ -81,7 +81,7 @@ def test_openapi_and_discovery_endpoints_expose_versioned_surface(
         assert caps.status_code == 200
         assert caps.json()["registry_version"] == REGISTRY_VERSION
         tools = client.get("/api/v1/tools").json()["tools"]
-        assert len(tools) == 34
+        assert len(tools) == 35
         assert all("contract_url" in item and "execute_url" in item for item in tools)
 
 

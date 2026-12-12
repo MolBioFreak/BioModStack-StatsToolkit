@@ -34,6 +34,53 @@ def _wilson_interval(successes: int, trials: int, z: float) -> tuple[float, floa
     return max(0.0, center - half), min(1.0, center + half)
 
 
+def wilson_score_interval(
+    successes: int,
+    trials: int,
+    *,
+    alpha: float = 0.05,
+) -> tuple[float, float]:
+    """Compute two-sided Wilson score confidence limits for an independent binomial proportion."""
+    k = _validate_nonneg_int(successes, name="successes")
+    n = _validate_pos_int(trials, name="trials")
+    if k > n:
+        raise ValueError("successes must not exceed trials")
+    level = significance_level(alpha)
+    z_crit = float(stats.norm.ppf(1.0 - level / 2.0))
+    low, high = _wilson_interval(k, n, z_crit)
+    return float(low), float(high)
+
+
+def newcombe_wilson_difference_interval(
+    successes_left: int,
+    trials_left: int,
+    successes_right: int,
+    trials_right: int,
+    *,
+    alpha: float = 0.05,
+) -> tuple[float, float, float]:
+    """Compute (right - left, ci_low, ci_high) via Newcombe-Wilson Method 10 without hypothesis testing."""
+    sl = _validate_nonneg_int(successes_left, name="successes_left")
+    nl = _validate_pos_int(trials_left, name="trials_left")
+    sr = _validate_nonneg_int(successes_right, name="successes_right")
+    nr = _validate_pos_int(trials_right, name="trials_right")
+    if sl > nl:
+        raise ValueError("successes_left must not exceed trials_left")
+    if sr > nr:
+        raise ValueError("successes_right must not exceed trials_right")
+    level = significance_level(alpha)
+
+    p_left = sl / nl
+    p_right = sr / nr
+    diff = p_right - p_left
+    z_crit = float(stats.norm.ppf(1.0 - level / 2.0))
+    ll, ul = _wilson_interval(sl, nl, z_crit)
+    lr, ur = _wilson_interval(sr, nr, z_crit)
+    ci_low = max(-1.0, diff - math.sqrt((p_right - lr) ** 2 + (ul - p_left) ** 2))
+    ci_high = min(1.0, diff + math.sqrt((ur - p_right) ** 2 + (p_left - ll) ** 2))
+    return float(diff), float(ci_low), float(ci_high)
+
+
 @dataclass(frozen=True, slots=True)
 class BinomialExactResult:
     successes: int
@@ -213,12 +260,9 @@ def two_proportion_test(
 
     pa = sa / na
     pb = sb / nb
-    diff = pa - pb
-    z_crit = float(stats.norm.ppf(1.0 - level / 2.0))
-    la, ua = _wilson_interval(sa, na, z_crit)
-    lb, ub = _wilson_interval(sb, nb, z_crit)
-    ci_low = max(-1.0, diff - math.sqrt((pa - la) ** 2 + (ub - pb) ** 2))
-    ci_high = min(1.0, diff + math.sqrt((ua - pa) ** 2 + (pb - lb) ** 2))
+    diff, ci_low, ci_high = newcombe_wilson_difference_interval(
+        sb, nb, sa, na, alpha=level
+    )
 
     if method == "fisher_exact":
         fisher = stats.fisher_exact(
@@ -270,5 +314,7 @@ __all__ = [
     "TwoProportionTestResult",
     "binomial_exact",
     "hypergeometric_enrichment",
+    "newcombe_wilson_difference_interval",
     "two_proportion_test",
+    "wilson_score_interval",
 ]

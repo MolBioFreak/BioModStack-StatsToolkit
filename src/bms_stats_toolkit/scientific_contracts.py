@@ -76,6 +76,394 @@ SCIENTIFIC_TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
             "shared_bins": False,
         },
     },
+    "descriptive.state_occupancy": {
+        "request_schema": _obj(
+            {
+                "sampling_basis": {
+                    "type": "string",
+                    "enum": [
+                        "independent",
+                        "paired",
+                        "nested",
+                        "time_series",
+                        "weighted",
+                        "unknown",
+                    ],
+                },
+                "event_mode": {
+                    "type": "string",
+                    "enum": ["binary", "exclusive", "overlapping"],
+                },
+                "unit_of_independence": {
+                    "type": "string",
+                    "enum": [
+                        "observation",
+                        "parent",
+                        "paired_unit",
+                        "replica",
+                        "block",
+                        "unknown",
+                    ],
+                },
+                "states": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "event_indicators": {
+                    "type": ["object", "null"],
+                    "minProperties": 1,
+                    "maxProperties": 200,
+                    "additionalProperties": {
+                        "type": "array",
+                        "minItems": 0,
+                        "maxItems": 100_000,
+                        "items": {
+                            "type": ["integer", "null"],
+                            "minimum": 0,
+                            "maximum": 1,
+                        },
+                    },
+                },
+                "groups": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "observation_ids": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "unit_ids": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "pair_ids": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "replica_ids": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "segment_ids": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "times": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {"type": ["number", "null"]},
+                },
+                "durations": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {"type": ["number", "null"]},
+                },
+                "interval_starts": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {"type": ["number", "null"]},
+                },
+                "interval_ends": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {"type": ["number", "null"]},
+                },
+                "weights": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {"type": ["number", "null"]},
+                },
+                "values": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {"type": ["number", "null"]},
+                },
+                "exclusion_reasons": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 128,
+                    },
+                },
+                "additional_flags": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 100_000,
+                    "items": {
+                        "type": ["array", "null"],
+                        "minItems": 0,
+                        "maxItems": 32,
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                        },
+                    },
+                },
+                "target_state": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": 256,
+                },
+                "categories": {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "unknown_labels": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 64,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "group_order": {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
+                },
+                "requested_count": {
+                    "type": ["integer", "null"],
+                    "minimum": 0,
+                },
+                "requested_counts_by_group": {
+                    "type": ["object", "null"],
+                    "minProperties": 1,
+                    "maxProperties": 200,
+                    "additionalProperties": {"type": "integer", "minimum": 0},
+                },
+                "replica_aggregation": {
+                    "type": "string",
+                    "enum": ["equal_replica", "pooled_time"],
+                },
+                "max_time_gap": {
+                    "type": ["number", "null"],
+                    "exclusiveMinimum": 0.0,
+                },
+                "time_unit": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": 64,
+                },
+                "weight_source": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": 256,
+                },
+                "weight_normalization": {
+                    "type": "string",
+                    "enum": ["sum_to_one", "unnormalized_ratio"],
+                },
+                "missing_weight_policy": {
+                    "type": "string",
+                    "enum": ["unavailable", "exclude"],
+                },
+                "contrasts": {
+                    "type": ["array", "null"],
+                    "minItems": 0,
+                    "maxItems": 200,
+                    "items": _obj(
+                        {
+                            "left": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 256,
+                            },
+                            "right": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 256,
+                            },
+                            "label": {
+                                "type": ["string", "null"],
+                                "minLength": 1,
+                                "maxLength": 256,
+                            },
+                            "state": {
+                                "type": ["string", "null"],
+                                "minLength": 1,
+                                "maxLength": 256,
+                            },
+                        },
+                        ("left", "right"),
+                    ),
+                },
+                "interval_method": {
+                    "type": "string",
+                    "enum": [
+                        "auto",
+                        "none",
+                        "wilson",
+                        "newcombe_wilson",
+                        "paired_unit_bootstrap",
+                        "nested_unit_bootstrap",
+                        "replica_bootstrap",
+                        "block_bootstrap",
+                    ],
+                },
+                "alpha": _ALPHA,
+                "n_resamples": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 50_000,
+                },
+                "seed": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4_294_967_295,
+                },
+                "block_size": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 100_000,
+                },
+                "block_duration": {
+                    "type": ["number", "null"],
+                    "exclusiveMinimum": 0.0,
+                },
+                "sensitivity_block_sizes": {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "items": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100_000,
+                    },
+                },
+                "sensitivity_block_durations": {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "items": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                    },
+                },
+                "confirmatory_family": {
+                    "type": ["object", "null"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                        },
+                        "adjustment": {
+                            "type": "string",
+                            "enum": ["none", "bonferroni"],
+                        },
+                    },
+                    "required": ["name", "adjustment"],
+                },
+            },
+            ("sampling_basis", "event_mode", "unit_of_independence"),
+        ),
+        "example_request": {
+            "sampling_basis": "independent",
+            "event_mode": "exclusive",
+            "unit_of_independence": "observation",
+            "states": [
+                "open",
+                "open",
+                "closed",
+                "open",
+                "closed",
+                "open",
+                "open",
+                "open",
+                "open",
+                "closed",
+            ],
+            "groups": [
+                "baseline",
+                "baseline",
+                "baseline",
+                "baseline",
+                "baseline",
+                "variant",
+                "variant",
+                "variant",
+                "variant",
+                "variant",
+            ],
+            "categories": ["open", "closed"],
+            "target_state": "open",
+            "contrasts": [
+                {
+                    "left": "baseline",
+                    "right": "variant",
+                    "label": "variant_minus_baseline",
+                }
+            ],
+            "interval_method": "auto",
+            "alpha": 0.05,
+        },
+    },
     "descriptive.hierarchical_summary": {
         "request_schema": _obj(
             {

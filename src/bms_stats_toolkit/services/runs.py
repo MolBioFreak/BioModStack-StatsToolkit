@@ -51,6 +51,10 @@ _ENGINE_PROVENANCE: dict[str, tuple[str, str]] = {
         "numpy",
         "two-level stratified hierarchical summary over expected outer/inner grid",
     ),
+    "descriptive.state_occupancy": (
+        "scipy",
+        "state occupancy reconciliation, Wilson/Newcombe-Wilson intervals, temporal diagnostics, external weighting, and unit/block bootstrap contrasts",
+    ),
     "descriptive.summary": (
         "numpy",
         "batched per-column descriptive summary (sample SD, type-7 quartiles, optional histogram)",
@@ -860,6 +864,17 @@ class RunService:
                 result=result,
             )
             rows_total = self._population_count(normalized["inputs"])
+            rows_used = rows_total
+            rows_excluded = 0
+            exclusion_reasons_summary: dict[str, Any] = {}
+            if tool_id == "descriptive.state_occupancy" and isinstance(
+                result.get("reconciliation"), Mapping
+            ):
+                rec = result["reconciliation"]
+                rows_total = int(rec.get("selected_unique_count", rows_total))
+                rows_used = int(rec.get("eligible_count", rows_total))
+                rows_excluded = int(rec.get("excluded_count", 0))
+                exclusion_reasons_summary = dict(rec.get("excluded_by_reason", {}))
             completed_at = utc_now()
             request_receipt = self._request_receipt(
                 request,
@@ -892,9 +907,9 @@ class RunService:
                 "parameters": parameter_summary,
                 "population": {
                     "rows_total": rows_total,
-                    "rows_used": rows_total,
-                    "rows_excluded": 0,
-                    "exclusion_reasons": {},
+                    "rows_used": rows_used,
+                    "rows_excluded": rows_excluded,
+                    "exclusion_reasons": exclusion_reasons_summary,
                 },
                 "result": result,
                 "diagnostics": list(result.get("diagnostics", [])),
@@ -931,8 +946,8 @@ class RunService:
                     "compact_summary_json": compact_summary_payload(result),
                     "completed_at": completed_at,
                     "rows_total": rows_total,
-                    "rows_used": rows_total,
-                    "rows_excluded": 0,
+                    "rows_used": rows_used,
+                    "rows_excluded": rows_excluded,
                     "warning_count": len(envelope["warnings"]),
                 },
             )
@@ -1141,6 +1156,9 @@ class RunService:
                 for record in value
             ]
             frame = pd.DataFrame.from_records(records)
+            for column in frame.columns:
+                if frame[column].dtype == object and bool(frame[column].isna().all()):
+                    frame[column] = pd.Series([None] * len(frame), dtype="string")
             frame.insert(0, "ordinal", range(len(frame)))
             return frame
         if value and isinstance(value[0], (list, tuple)):
@@ -1348,6 +1366,12 @@ class RunService:
             "level_order",
             "factor_a_level_order",
             "factor_b_level_order",
+            "categories",
+            "unknown_labels",
+            "group_order",
+            "contrasts",
+            "sensitivity_block_sizes",
+            "sensitivity_block_durations",
         }
         lengths: list[int] = []
         for key, value in inputs.items():
