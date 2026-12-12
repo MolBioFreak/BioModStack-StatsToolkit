@@ -1067,3 +1067,15 @@ test('classification metrics preserves ROC/PR thresholds and renders multi-serie
   assert.ok(!html.includes('No visual renderer is registered'))
   assert.equal(/(^|[^A-Za-z])NaN([^A-Za-z]|$)/.test(html), false)
 })
+
+
+test('paired figures retain condition names and direction across reopen', () => {
+  for (const id of ['inference.paired_t','inference.wilcoxon_signed_rank']) {
+    const model = buildVisualization(id, {before:[1,3],after:[4,5],before_label:'Apo',after_label:'Bound'}, {result:{p_value:0.3,alpha:0.05}})
+    const spec = panelToPlotly(model.panels.find(p=>p.kind==='paired-lines'))
+    assert.deepEqual(spec.layout.xaxis.categoryarray,['Apo','Bound'])
+    assert.ok(spec.data.some(t=>t.name==='Apo' && t.hovertemplate.includes('Bound − Apo')))
+    const delta=model.panels.find(p=>p.kind==='paired-delta')
+    if (delta) assert.match(delta.title,/Bound − Apo/)
+  }
+})

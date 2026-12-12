@@ -205,6 +205,8 @@ TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
     "inference.paired_t": {
         "request_schema": _object_schema(
             {
+                "before_label": {"type": "string", "minLength": 1, "maxLength": 255},
+                "after_label": {"type": "string", "minLength": 1, "maxLength": 255},
                 "before": _number_array(),
                 "after": _number_array(),
                 "alpha": {
@@ -991,7 +993,12 @@ def execute_tool(
     )
     handler = TOOL_HANDLERS[tool_id]
     with columnar_row_limit(max_columnar_rows if is_columnar else None):
-        result = handler(**dict(inputs))
+        numerical_inputs = dict(inputs)
+        if tool_id in {"inference.paired_t", "inference.wilcoxon_signed_rank"}:
+            # Retain display metadata with the request, never in the numerical kernel.
+            numerical_inputs.pop("before_label", None)
+            numerical_inputs.pop("after_label", None)
+        result = handler(**numerical_inputs)
     if not is_dataclass(result) or isinstance(result, type):
         raise RuntimeError(f"registered tool {tool_id} returned an unsupported result")
     serialized = asdict(result)

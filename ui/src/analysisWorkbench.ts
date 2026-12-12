@@ -517,11 +517,18 @@ function warningsFrom(result: JsonObject): string[] {
   return Array.isArray(result.warnings) ? result.warnings.map(String) : []
 }
 
+function pairedConditions(request: JsonObject) {
+  const a = String(request.before_label ?? '').trim()
+  const b = String(request.after_label ?? '').trim()
+  return a && b && a !== b ? { beforeLabel: a, afterLabel: b } : { beforeLabel: 'Before', afterLabel: 'After' }
+}
+
 function inferenceVisualization(
   toolId: string,
   request: JsonObject,
   result: JsonObject,
 ): VisualizationModel {
+  const { beforeLabel, afterLabel } = pairedConditions(request)
   const significant = result.significant === true
   const estimates = objectValue(result.estimates)
   const groups: Array<{ label: string; values: number[]; mean?: number }> = []
@@ -529,8 +536,8 @@ function inferenceVisualization(
     groups.push({ label: 'Sample', values: numberArray(request.values), mean: finiteNumber(estimates.sample_mean) ?? undefined })
   } else if (toolId === 'inference.paired_t') {
     groups.push(
-      { label: 'Before', values: numberArray(request.before), mean: finiteNumber(estimates.mean_before) ?? undefined },
-      { label: 'After', values: numberArray(request.after), mean: finiteNumber(estimates.mean_after) ?? undefined },
+      { label: beforeLabel, values: numberArray(request.before), mean: finiteNumber(estimates.mean_before) ?? undefined },
+      { label: afterLabel, values: numberArray(request.after), mean: finiteNumber(estimates.mean_after) ?? undefined },
     )
   } else {
     groups.push(
@@ -548,7 +555,7 @@ function inferenceVisualization(
     },
     {
       kind: 'comparison',
-      title: toolId === 'inference.paired_t' ? 'Before and after means' : 'Group mean comparison',
+      title: toolId === 'inference.paired_t' ? `${beforeLabel} and ${afterLabel} means` : 'Group mean comparison',
       purpose: 'Compares the estimated group locations and any reference mean. The current API does not return confidence intervals, so this panel must not be read as an uncertainty interval.',
       yLabel: 'Estimated mean',
       bars: groups.map((group) => ({ label: group.label, value: group.mean })),
@@ -561,7 +568,7 @@ function inferenceVisualization(
     const after = numberArray(request.after)
     if (before.length > 0 && after.length > 0) {
       panels.push({
-        kind: 'paired-lines',
+        kind: 'paired-lines', beforeLabel, afterLabel,
         title: 'Within-pair direction and magnitude',
         purpose: 'Connects measurements from the same experimental unit so direction, consistency, and unusually large pairwise changes remain visible instead of being collapsed into group means.',
         yLabel: 'Observed measurement',
@@ -1483,13 +1490,15 @@ function wilcoxonSignedRankVisualization(
   request: JsonObject,
   result: JsonObject,
 ): VisualizationModel {
+  const { beforeLabel, afterLabel } = pairedConditions(request)
+  const named = beforeLabel !== 'Before' || afterLabel !== 'After'
   const significant = result.significant === true
   const pValue = finiteNumber(result.p_value)
   const alpha = finiteNumber(result.alpha) ?? 0.05
-  const signConvention = typeof result.sign_convention === 'string' && result.sign_convention.trim()
+  const signConvention = named && result.sign_convention === 'before minus after' ? `${beforeLabel} − ${afterLabel}` : typeof result.sign_convention === 'string' && result.sign_convention.trim()
     ? result.sign_convention.trim()
     : 'before minus after'
-  const deltaConvention = typeof result.plot_pairs_delta_convention === 'string' && result.plot_pairs_delta_convention.trim()
+  const deltaConvention = named && (!result.plot_pairs_delta_convention || result.plot_pairs_delta_convention === 'after minus before') ? `${afterLabel} − ${beforeLabel}` : typeof result.plot_pairs_delta_convention === 'string' && result.plot_pairs_delta_convention.trim()
     ? result.plot_pairs_delta_convention.trim()
     : 'after minus before'
 
@@ -1522,20 +1531,20 @@ function wilcoxonSignedRankVisualization(
   const panels: VisualizationPanel[] = []
   if (pairs.length > 0) {
     panels.push({
-      kind: 'paired-lines',
-      title: 'Within-pair before and after trajectories',
-      purpose: 'Connects matched before and after observations for each pair so individual shift direction, consistency, and extreme pairs remain visible alongside the signed-rank test.',
+      kind: 'paired-lines', beforeLabel, afterLabel,
+      title: `Within-pair trajectories: ${beforeLabel} to ${afterLabel}`,
+      purpose: 'Connects matched observations for each pair so individual shift direction, consistency, and extreme pairs remain visible alongside the signed-rank test.',
       yLabel: 'Observed measurement',
       p_value: pValue,
       alpha,
       pairs,
     })
     panels.push({
-      kind: 'paired-delta',
-      title: 'Sorted paired shifts (After − Before)',
-      purpose: 'Orders individual paired differences (after minus before) around zero so net shift direction, asymmetry, and extreme paired changes are directly comparable.',
+      kind: 'paired-delta', beforeLabel, afterLabel,
+      title: `Sorted paired shifts (${afterLabel} − ${beforeLabel})`,
+      purpose: 'Orders individual paired differences around zero so net shift direction, asymmetry, and extreme paired changes are directly comparable.',
       xLabel: 'Pair',
-      yLabel: 'Delta (after − before)',
+      yLabel: `Delta (${afterLabel} − ${beforeLabel})`,
       deltaConvention,
       pairs,
     })

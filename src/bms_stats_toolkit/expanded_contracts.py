@@ -306,6 +306,8 @@ EXPANDED_TOOL_CONTRACTS: Final[Mapping[str, Mapping[str, Any]]] = {
     "inference.wilcoxon_signed_rank": {
         "request_schema": _object(
             {
+                "before_label": {"type": "string", "minLength": 1, "maxLength": 255},
+                "after_label": {"type": "string", "minLength": 1, "maxLength": 255},
                 "before": _numbers(),
                 "after": _numbers(),
                 "pair_labels": {

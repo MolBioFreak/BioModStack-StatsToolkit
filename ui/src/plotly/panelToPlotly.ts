@@ -948,6 +948,9 @@ function buildPairedLinesSpec(
   context: FigureModelContext | undefined,
   warnings: string[],
 ): PlotlyPanelSpec {
+  const beforeLabel = String(panel.beforeLabel ?? 'Before')
+  const afterLabel = String(panel.afterLabel ?? 'After')
+  const [hoverA, hoverB] = [beforeLabel, afterLabel].map(s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('%', '&#37;'))
   const rawPairs = asArray(panel.pairs)
     .map(asObject)
     .map((pair, idx) => {
@@ -972,7 +975,7 @@ function buildPairedLinesSpec(
   const lineX: Array<string | null> = []
   const lineY: Array<number | null> = []
   for (const pair of pairs) {
-    lineX.push('Before', 'After', null)
+    lineX.push(beforeLabel, afterLabel, null)
     lineY.push(pair.before, pair.after, null)
   }
 
@@ -993,22 +996,22 @@ function buildPairedLinesSpec(
     data.push({
       type: traceType,
       mode: 'markers',
-      name: 'Before',
-      x: pairs.map(() => 'Before'),
+      name: beforeLabel,
+      x: pairs.map(() => beforeLabel),
       y: pairs.map((p) => p.before),
       customdata: pairs.map((p) => [p.label, p.after, p.after - p.before]),
       marker: { color: beforeColor, size: useWebGL ? 4.5 : 8 },
-      hovertemplate: '<b>%{customdata[0]}</b><br>Before: %{y:.4g}<br>After: %{customdata[1]:.4g}<br>Δ (after − before): %{customdata[2]:+.4g}<extra></extra>',
+      hovertemplate: `<b>%{customdata[0]}</b><br>${hoverA}: %{y:.4g}<br>${hoverB}: %{customdata[1]:.4g}<br>Δ (${hoverB} − ${hoverA}): %{customdata[2]:+.4g}<extra></extra>`,
     } as Data)
     data.push({
       type: traceType,
       mode: 'markers',
-      name: 'After',
-      x: pairs.map(() => 'After'),
+      name: afterLabel,
+      x: pairs.map(() => afterLabel),
       y: pairs.map((p) => p.after),
       customdata: pairs.map((p) => [p.label, p.before, p.after - p.before]),
       marker: { color: afterColor, size: useWebGL ? 4.5 : 8 },
-      hovertemplate: '<b>%{customdata[0]}</b><br>Before: %{customdata[1]:.4g}<br>After: %{y:.4g}<br>Δ (after − before): %{customdata[2]:+.4g}<extra></extra>',
+      hovertemplate: `<b>%{customdata[0]}</b><br>${hoverA}: %{customdata[1]:.4g}<br>${hoverB}: %{y:.4g}<br>Δ (${hoverB} − ${hoverA}): %{customdata[2]:+.4g}<extra></extra>`,
     } as Data)
     const meanBefore = pairs.reduce((s, p) => s + p.before, 0) / pairs.length
     const meanAfter = pairs.reduce((s, p) => s + p.after, 0) / pairs.length
@@ -1016,11 +1019,11 @@ function buildPairedLinesSpec(
       type: 'scatter',
       mode: 'lines+markers',
       name: 'Mean change',
-      x: ['Before', 'After'],
+      x: [beforeLabel, afterLabel],
       y: [meanBefore, meanAfter],
       line: { color: REFERENCE_COLOR, width: 3 },
       marker: { color: REFERENCE_COLOR, size: 11, symbol: 'diamond' },
-      hovertemplate: '<b>Mean (%{x})</b>: %{y:.4g}<extra></extra>',
+      hovertemplate: `<b>Mean (%{x})</b>: %{y:.4g}<extra></extra>`,
     } as Data)
   }
 
@@ -1032,12 +1035,12 @@ function buildPairedLinesSpec(
   let yRange: [number, number] | undefined
 
   if (state.showSignificanceBrackets && pairs.length > 0) {
-    const categories = ['Before', 'After']
+    const categories = [beforeLabel, afterLabel]
     const comparisons = extractSignificanceComparisons(panel, categories, context)
     if (comparisons.length > 0) {
       const brackets = buildSignificanceBrackets(
         comparisons,
-        new Map([['Before', 0], ['After', 1]]),
+        new Map([[beforeLabel, 0], [afterLabel, 1]]),
         yMax,
         yMax - yMin,
         { fontSize: state.fontSize, isLog: yType === 'log' },
@@ -1062,7 +1065,7 @@ function buildPairedLinesSpec(
         title: { text: state.xLabel },
         type: 'category',
         categoryorder: 'array',
-        categoryarray: ['Before', 'After'],
+        categoryarray: [beforeLabel, afterLabel],
       },
       yaxis: {
         title: { text: state.yLabel },
@@ -1086,6 +1089,9 @@ function buildPairedDeltaSpec(
   state: FigureInspectorState,
   warnings: string[],
 ): PlotlyPanelSpec {
+  const beforeLabel = String(panel.beforeLabel ?? 'Before')
+  const afterLabel = String(panel.afterLabel ?? 'After')
+  const [hoverA, hoverB] = [beforeLabel, afterLabel].map(s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('%', '&#37;'))
   const rawPairs = asArray(panel.pairs)
     .map(asObject)
     .map((pair, idx) => {
@@ -1133,7 +1139,7 @@ function buildPairedDeltaSpec(
         item.before !== null ? formatMetric(item.before) : '—',
         item.after !== null ? formatMetric(item.after) : '—',
       ]),
-      hovertemplate: `<b>%{customdata[0]}</b><br>Δ (${deltaConvention}): %{y:+.4g}<br>Before: %{customdata[1]}<br>After: %{customdata[2]}<extra></extra>`,
+      hovertemplate: `<b>%{customdata[0]}</b><br>Δ (${deltaConvention}): %{y:+.4g}<br>${hoverA}: %{customdata[1]}<br>${hoverB}: %{customdata[2]}<extra></extra>`,
     } as Data,
   ]
 

@@ -257,8 +257,8 @@ function PairedPanel({ panel }: { panel: VisualizationPanel }) {
   const y = (value: number) => scale(value, domain, [HEIGHT - MARGIN.bottom, MARGIN.top])
   const beforeX = WIDTH * 0.32
   const afterX = WIDTH * 0.68
-  return <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Paired before and after values">
-    <text className="group-label" x={beforeX} y={18} textAnchor="middle">Before</text><text className="group-label" x={afterX} y={18} textAnchor="middle">After</text>
+  return <svg className="scientific-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Paired conditions">
+    <text className="group-label" x={beforeX} y={18} textAnchor="middle">{String(panel.beforeLabel ?? 'Before')}</text><text className="group-label" x={afterX} y={18} textAnchor="middle">{String(panel.afterLabel ?? 'After')}</text>
     {pairs.map((pair, index) => {
       const before = numeric(pair.before); const after = numeric(pair.after)
       if (before === null || after === null) return null
