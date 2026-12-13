@@ -24,10 +24,166 @@ import uuid
 
 from bms_stats_toolkit.config import reject_symlink_components
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_COMPACT_SUMMARY_BYTES = 8192
 MAX_COMPACT_SUMMARY_STRING_LEN = 256
+MAX_RUN_TITLE_LEN = 200
+MAX_RUN_NOTES_LEN = 4000
+MAX_FIGURE_SETTINGS_BYTES = 65536
+MAX_FIGURE_SETTINGS_PANELS = 64
 DEFAULT_WORKSPACE_ID = "ws_default"
+_UNSET = object()
+
+_ALLOWED_SCALES = frozenset({"linear", "log"})
+_ALLOWED_PALETTES = frozenset(
+    {"okabe-ito", "viridis", "cividis", "plasma", "rdbu", "portland"}
+)
+_ALLOWED_GROUP_STYLES = frozenset({"box-beeswarm", "violin-box", "bar-error"})
+_ALLOWED_ERROR_BAR_MODES = frozenset({"sd", "sem", "ci95"})
+_ALLOWED_SURFACE_MODES = frozenset({"contour", "surface3d"})
+_ALLOWED_HEATMAP_ORDERS = frozenset({"original", "clustered"})
+_ALLOWED_EXPORT_DPI = frozenset({1, 2, 3})
+_FIGURE_STRING_LIMITS = {
+    "title": 200,
+    "subtitle": 300,
+    "caption": 2000,
+    "xLabel": 200,
+    "yLabel": 200,
+}
+
+
+class RunRevisionConflict(RuntimeError):
+    """Raised when a run metadata update fails optimistic concurrency."""
+
+
+def normalize_run_title(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("run title must be a string")
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if len(normalized) > MAX_RUN_TITLE_LEN:
+        raise ValueError(f"run title must contain at most {MAX_RUN_TITLE_LEN} characters")
+    return normalized
+
+
+def normalize_run_notes(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("run notes must be a string")
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if len(normalized) > MAX_RUN_NOTES_LEN:
+        raise ValueError(f"run notes must contain at most {MAX_RUN_NOTES_LEN} characters")
+    return normalized
+
+
+def _normalize_panel_figure_patch(panel_key: Any, raw_patch: Any) -> tuple[str, dict[str, Any]]:
+    if not isinstance(panel_key, str) or not panel_key.strip() or len(panel_key) > 128:
+        raise ValueError("figure_settings panel key must be a 1-128 character string")
+    key = panel_key.strip()
+    if raw_patch is None:
+        return key, {}
+    if not isinstance(raw_patch, Mapping):
+        raise ValueError(f"figure_settings[{key!r}] must be an object")
+    clean: dict[str, Any] = {}
+    for field, val in raw_patch.items():
+        if field in _FIGURE_STRING_LIMITS:
+            if not isinstance(val, str):
+                raise ValueError(f"figure_settings.{field} must be a string")
+            if len(val) > _FIGURE_STRING_LIMITS[field]:
+                raise ValueError(
+                    f"figure_settings.{field} must contain at most {_FIGURE_STRING_LIMITS[field]} characters"
+                )
+            clean[field] = val
+        elif field in {"xScale", "yScale"}:
+            if not isinstance(val, str) or val not in _ALLOWED_SCALES:
+                raise ValueError(f"figure_settings.{field} must be 'linear' or 'log'")
+            clean[field] = val
+        elif field == "palette":
+            if not isinstance(val, str) or val not in _ALLOWED_PALETTES:
+                raise ValueError("figure_settings.palette is unsupported")
+            clean[field] = val
+        elif field == "groupStyle":
+            if not isinstance(val, str) or val not in _ALLOWED_GROUP_STYLES:
+                raise ValueError("figure_settings.groupStyle is unsupported")
+            clean[field] = val
+        elif field == "errorBarMode":
+            if not isinstance(val, str) or val not in _ALLOWED_ERROR_BAR_MODES:
+                raise ValueError("figure_settings.errorBarMode is unsupported")
+            clean[field] = val
+        elif field == "surfaceMode":
+            if not isinstance(val, str) or val not in _ALLOWED_SURFACE_MODES:
+                raise ValueError("figure_settings.surfaceMode is unsupported")
+            clean[field] = val
+        elif field == "heatmapOrder":
+            if not isinstance(val, str) or val not in _ALLOWED_HEATMAP_ORDERS:
+                raise ValueError("figure_settings.heatmapOrder is unsupported")
+            clean[field] = val
+        elif field == "showSignificanceBrackets":
+            if not isinstance(val, bool):
+                raise ValueError("figure_settings.showSignificanceBrackets must be a boolean")
+            clean[field] = val
+        elif field == "fontSize":
+            if isinstance(val, bool) or not isinstance(val, int) or not (8 <= val <= 24):
+                raise ValueError("figure_settings.fontSize must be an integer between 8 and 24")
+            clean[field] = val
+        elif field == "binCount":
+            if val is None:
+                clean[field] = None
+            elif isinstance(val, bool) or not isinstance(val, int) or not (2 <= val <= 200):
+                raise ValueError("figure_settings.binCount must be null or an integer between 2 and 200")
+            else:
+                clean[field] = val
+        elif field == "exportDpi":
+            if isinstance(val, bool) or not isinstance(val, int) or val not in _ALLOWED_EXPORT_DPI:
+                raise ValueError("figure_settings.exportDpi must be 1, 2, or 3")
+            clean[field] = val
+        else:
+            raise ValueError(f"unknown figure_settings field: {field}")
+    return key, clean
+
+
+def normalize_figure_settings(value: Any) -> dict[str, dict[str, Any]]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError("figure_settings must be an object")
+    if len(value) > MAX_FIGURE_SETTINGS_PANELS:
+        raise ValueError(
+            f"figure_settings may contain at most {MAX_FIGURE_SETTINGS_PANELS} panels"
+        )
+    normalized: dict[str, dict[str, Any]] = {}
+    for panel_key, raw_patch in value.items():
+        key, patch = _normalize_panel_figure_patch(panel_key, raw_patch)
+        if patch:
+            normalized[key] = patch
+    encoded = canonical_json(normalized).encode("utf-8")
+    if len(encoded) > MAX_FIGURE_SETTINGS_BYTES:
+        raise ValueError(
+            f"figure_settings must not exceed {MAX_FIGURE_SETTINGS_BYTES} bytes"
+        )
+    return normalized
+
+
+def parse_figure_settings_json(raw: Any) -> dict[str, dict[str, Any]]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in parsed.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            out[k] = v
+    return out
 TERMINAL_STATUSES = {"completed", "rejected", "failed", "recovery_required"}
 UTC_BOUND_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
 ALLOWED_TRANSITIONS = {
@@ -264,6 +420,7 @@ class MetadataStore:
             (2, "dataset_saga_lineage", "002_dataset_saga_lineage.sql"),
             (3, "run_evidence_fingerprints", "003_run_evidence_fingerprints.sql"),
             (4, "portable_workspaces", "004_portable_workspaces.sql"),
+            (5, "run_presentation_metadata", "005_run_presentation_metadata.sql"),
         )
 
     def _verify_migration_ledger(self) -> None:
@@ -540,8 +697,12 @@ class MetadataStore:
         idempotency_key: str | None = None,
         rerun_of_run_id: str | None = None,
         run_id: str | None = None,
+        title: str | None = None,
+        notes: str | None = None,
     ) -> dict[str, Any]:
         run_id = run_id or new_id("run")
+        clean_title = normalize_run_title(title)
+        clean_notes = normalize_run_notes(notes)
         now = utc_now()
         with self._write() as connection:
             self._validate_run_ownership(
@@ -553,8 +714,8 @@ class MetadataStore:
                 """INSERT INTO runs
                    (run_id,workspace_id,dataset_version_id,rerun_of_run_id,tool_id,
                     tool_version,schema_version,status,idempotency_key,
-                    canonical_request_hash,created_at,application_version)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    canonical_request_hash,created_at,application_version,title,notes)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     run_id,
                     workspace_id,
@@ -568,6 +729,8 @@ class MetadataStore:
                     request_hash,
                     now,
                     self.application_version,
+                    clean_title,
+                    clean_notes,
                 ),
             )
             self._insert_event(
@@ -924,6 +1087,104 @@ class MetadataStore:
             ).fetchone()
         return self._row(row)
 
+    def update_run_metadata(
+        self,
+        run_id: str,
+        *,
+        title: Any = _UNSET,
+        notes: Any = _UNSET,
+        figure_settings: Any = _UNSET,
+        figure_settings_patch: Any = _UNSET,
+        expected_revision: int | None = None,
+        actor: str = "rest",
+    ) -> dict[str, Any]:
+        if figure_settings is not _UNSET and figure_settings_patch is not _UNSET:
+            raise ValueError("figure_settings and figure_settings_patch are mutually exclusive")
+        if (
+            title is _UNSET
+            and notes is _UNSET
+            and figure_settings is _UNSET
+            and figure_settings_patch is _UNSET
+        ):
+            raise ValueError("run metadata update contains no fields")
+        if expected_revision is not None and (
+            isinstance(expected_revision, bool)
+            or not isinstance(expected_revision, int)
+            or expected_revision < 1
+        ):
+            raise ValueError("expected_revision must be a positive integer")
+        clean_title = normalize_run_title(title) if title is not _UNSET else _UNSET
+        clean_notes = normalize_run_notes(notes) if notes is not _UNSET else _UNSET
+        clean_full_fig = (
+            normalize_figure_settings(figure_settings)
+            if figure_settings is not _UNSET
+            else _UNSET
+        )
+        if figure_settings_patch is not _UNSET:
+            if not isinstance(figure_settings_patch, Mapping):
+                raise ValueError("figure_settings_patch must be an object")
+            validated_patch_items = [
+                _normalize_panel_figure_patch(k, v)
+                for k, v in figure_settings_patch.items()
+            ]
+        else:
+            validated_patch_items = None
+
+        with self._write() as connection:
+            current = connection.execute(
+                "SELECT * FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if current is None:
+                raise KeyError("run does not exist")
+            current_rev = int(current["revision"])
+            if expected_revision is not None and current_rev != expected_revision:
+                raise RunRevisionConflict("run revision conflict")
+            values: dict[str, Any] = {}
+            updated_fields: list[str] = []
+            if clean_title is not _UNSET:
+                values["title"] = clean_title
+                updated_fields.append("title")
+            if clean_notes is not _UNSET:
+                values["notes"] = clean_notes
+                updated_fields.append("notes")
+            if clean_full_fig is not _UNSET:
+                values["figure_settings_json"] = canonical_json(clean_full_fig)
+                updated_fields.append("figure_settings")
+            elif validated_patch_items is not None:
+                merged = parse_figure_settings_json(current["figure_settings_json"])
+                for key, patch in validated_patch_items:
+                    if not patch:
+                        merged.pop(key, None)
+                    else:
+                        existing_panel = dict(merged.get(key) or {})
+                        existing_panel.update(patch)
+                        merged[key] = existing_panel
+                final_fig = normalize_figure_settings(merged)
+                values["figure_settings_json"] = canonical_json(final_fig)
+                updated_fields.append("figure_settings")
+            assignments = [f"{col}=?" for col in values]
+            params = list(values.values()) + [run_id, current_rev]
+            cursor = connection.execute(
+                f"UPDATE runs SET {', '.join(assignments)}, revision=revision+1 WHERE run_id=? AND revision=?",
+                params,
+            )
+            if cursor.rowcount != 1:
+                raise RunRevisionConflict("run revision conflict")
+            self._insert_audit(
+                connection,
+                operation="run.metadata.update",
+                workspace_id=str(current["workspace_id"]),
+                entity_id=run_id,
+                status="ok",
+                detail={"updated_fields": sorted(updated_fields)},
+                actor=actor,
+            )
+            updated = connection.execute(
+                "SELECT * FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            assert updated is not None
+            return dict(updated)
+
     def list_runs(
         self,
         *,
@@ -972,7 +1233,7 @@ class MetadataStore:
         parameters.extend([limit, offset])
         with self._read() as connection:
             rows = connection.execute(
-                f"SELECT run_id, workspace_id, dataset_version_id, rerun_of_run_id, tool_id, tool_version, kernel_module, kernel_callable, kernel_version, engine_package, engine_version, engine_method, schema_version, status, idempotency_key, canonical_request_hash, original_request_artifact_id, original_request_hash, normalized_request_artifact_id, normalized_request_hash, result_artifact_id, result_hash, error_artifact_id, error_hash, started_at, completed_at, failed_at, created_at, application_version, source_revision, image_digest, python_version, numpy_version, rows_total, rows_used, rows_excluded, warning_count, error_count, revision FROM runs "
+                f"SELECT run_id, workspace_id, dataset_version_id, rerun_of_run_id, tool_id, tool_version, kernel_module, kernel_callable, kernel_version, engine_package, engine_version, engine_method, schema_version, status, idempotency_key, canonical_request_hash, original_request_artifact_id, original_request_hash, normalized_request_artifact_id, normalized_request_hash, result_artifact_id, result_hash, error_artifact_id, error_hash, started_at, completed_at, failed_at, created_at, application_version, source_revision, image_digest, python_version, numpy_version, rows_total, rows_used, rows_excluded, warning_count, error_count, revision, title, notes FROM runs "
                 f"WHERE run_id IN (SELECT run_id FROM runs{where} "
                 "ORDER BY created_at DESC, run_id DESC LIMIT ? OFFSET ?) "
                 "ORDER BY created_at DESC, run_id DESC",
@@ -1231,9 +1492,13 @@ class MetadataStore:
         actor: str,
         dataset_version_id: str | None = None,
         rerun_of_run_id: str | None = None,
+        title: str | None = None,
+        notes: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Atomically create a run/claim or return the committed claim winner."""
         run_id = new_id("run")
+        clean_title = normalize_run_title(title)
+        clean_notes = normalize_run_notes(notes)
         now = utc_now()
         with self._write() as connection:
             existing = connection.execute(
@@ -1260,8 +1525,8 @@ class MetadataStore:
                 """INSERT INTO runs
                    (run_id,workspace_id,dataset_version_id,rerun_of_run_id,tool_id,
                     tool_version,schema_version,status,idempotency_key,
-                    canonical_request_hash,created_at,application_version)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    canonical_request_hash,created_at,application_version,title,notes)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     run_id,
                     workspace_id,
@@ -1275,6 +1540,8 @@ class MetadataStore:
                     request_hash,
                     now,
                     self.application_version,
+                    clean_title,
+                    clean_notes,
                 ),
             )
             connection.execute(

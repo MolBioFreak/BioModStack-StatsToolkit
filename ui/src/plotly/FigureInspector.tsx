@@ -25,8 +25,12 @@ export type FigureInspectorProps = {
   panelKind: string
   state: FigureInspectorState
   baseline: FigureInspectorState
+  savedState?: FigureInspectorState
   onChange: (next: FigureInspectorState) => void
   onReset: () => void
+  onSave?: () => Promise<void> | void
+  saving?: boolean
+  saveStatus?: string | null
   chartRef: RefObject<PlotlyChartHandle | null>
   open: boolean
   onToggleOpen: () => void
@@ -51,8 +55,12 @@ export function FigureInspector({
   panelKind,
   state,
   baseline,
+  savedState,
   onChange,
   onReset,
+  onSave,
+  saving = false,
+  saveStatus = null,
   chartRef,
   open,
   onToggleOpen,
@@ -63,6 +71,7 @@ export function FigureInspector({
   const [exporting, setExporting] = useState<'svg' | 'png' | 'json' | null>(null)
   const capabilities = getInspectorCapabilities(panelKind)
   const modified = isInspectorModified(state, baseline)
+  const hasUnsavedChanges = savedState ? isInspectorModified(state, savedState) : modified
   const activePalette = PALETTES[state.palette] ?? PALETTES['okabe-ito']
   const dpiNumber = EXPORT_DPI_OPTIONS.find((opt) => opt.value === state.exportDpi)?.dpi ?? 300
 
@@ -129,7 +138,18 @@ export function FigureInspector({
             {open ? 'Hide inspector' : 'Figure inspector'}
           </button>
           {modified ? <span className='inspector-badge modified'>Customized</span> : null}
+          {onSave && hasUnsavedChanges ? (
+            <button
+              type='button'
+              className='inspector-save-btn'
+              disabled={saving}
+              onClick={() => void onSave()}
+            >
+              {saving ? 'Saving…' : 'Save chart settings'}
+            </button>
+          ) : null}
           {usesWebGL ? <span className='inspector-badge webgl'>WebGL</span> : null}
+          {saveStatus ? <span className='inspector-status' role='status'>{saveStatus}</span> : null}
           {exportStatus ? <span className='inspector-status' role='status'>{exportStatus}</span> : null}
         </div>
         <div className='figure-inspector-exports' role='group' aria-label='Figure export actions'>
@@ -180,6 +200,16 @@ export function FigureInspector({
                   value={state.subtitle}
                   placeholder='Optional subtitle'
                   onChange={(e) => update({ subtitle: e.target.value })}
+                />
+              </label>
+              <label className='inspector-field inspector-field-wide'>
+                <span>Figure caption</span>
+                <input
+                  type='text'
+                  value={state.caption}
+                  placeholder='Optional saved caption shown below this figure'
+                  maxLength={2000}
+                  onChange={(e) => update({ caption: e.target.value })}
                 />
               </label>
               <label className='inspector-field'>
@@ -365,6 +395,16 @@ export function FigureInspector({
           </div>
 
           <div className='inspector-footer'>
+            {onSave ? (
+              <button
+                type='button'
+                className='inspector-save-btn'
+                disabled={saving || !hasUnsavedChanges}
+                onClick={() => void onSave()}
+              >
+                {saving ? 'Saving…' : 'Save chart settings'}
+              </button>
+            ) : null}
             <button
               type='button'
               className='inspector-reset-btn'

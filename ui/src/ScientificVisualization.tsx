@@ -4,6 +4,9 @@ import { FigureInspector } from './plotly/FigureInspector.js'
 import { PlotlyChart, type PlotlyChartHandle } from './plotly/PlotlyChart.js'
 import {
   defaultInspectorState,
+  diffInspectorState,
+  figurePanelKey,
+  mergeInspectorState,
   parseMetricPValue,
   parseSubtitleAlpha,
   type FigureInspectorState,
@@ -1205,21 +1208,50 @@ function MetricCard({ metric }: { metric: VisualizationMetric }) {
 
 function VisualizationPanelCard({
   panel,
+  panelIndex,
   modelContext,
+  savedPatch,
+  onSavePanelSettings,
 }: {
   panel: VisualizationPanel
+  panelIndex: number
   modelContext: FigureModelContext
+  savedPatch?: Partial<FigureInspectorState>
+  onSavePanelSettings?: (panelKey: string, patch: Partial<FigureInspectorState> | null) => Promise<void>
 }) {
   const graphical = isGraphicalPanelKind(panel.kind)
+  const panelKey = useMemo(() => figurePanelKey(panel, panelIndex), [panel, panelIndex])
   const baseline = useMemo(() => defaultInspectorState(panel, modelContext), [panel, modelContext])
+  const savedState = useMemo(
+    () => mergeInspectorState(baseline, savedPatch),
+    [baseline, savedPatch],
+  )
   const [renderMode, setRenderMode] = useState<'interactive' | 'static'>('interactive')
   const [inspectorOpen, setInspectorOpen] = useState(false)
-  const [inspectorState, setInspectorState] = useState<FigureInspectorState>(baseline)
+  const [inspectorState, setInspectorState] = useState<FigureInspectorState>(savedState)
+  const [savingSettings, setSavingSettings] = useState(false)
+  const [saveStatus, setSaveStatus] = useState<string | null>(null)
   const chartRef = useRef<PlotlyChartHandle | null>(null)
 
   useEffect(() => {
-    setInspectorState(baseline)
-  }, [baseline])
+    setInspectorState(savedState)
+    setSaveStatus(null)
+  }, [savedState])
+
+  const handleSave = async () => {
+    if (!onSavePanelSettings) return
+    setSavingSettings(true)
+    setSaveStatus(null)
+    try {
+      const diff = diffInspectorState(inspectorState, baseline)
+      await onSavePanelSettings(panelKey, Object.keys(diff).length > 0 ? diff : null)
+      setSaveStatus('Saved')
+    } catch (err: unknown) {
+      setSaveStatus(err instanceof Error ? err.message : 'Save failed')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
 
   const plotlySpec = useMemo(
     () => (graphical ? panelToPlotly(panel, inspectorState, modelContext) : null),
@@ -1227,12 +1259,13 @@ function VisualizationPanelCard({
   )
 
   const staticContent = useMemo(() => renderPanel(panel), [panel])
+  const displayTitle = graphical && inspectorState.title.trim() ? inspectorState.title : panel.title
 
   return (
     <article className={`visual-card visual-${panel.kind}`}>
       <div className='visual-card-heading'>
         <div>
-          <h5>{panel.title}</h5>
+          <h5>{displayTitle}</h5>
           <p className='chart-purpose'><strong>Purpose:</strong> {panel.purpose}</p>
         </div>
         <div className='visual-card-actions'>
@@ -1265,8 +1298,18 @@ function VisualizationPanelCard({
             panelKind={panel.kind}
             state={inspectorState}
             baseline={baseline}
-            onChange={setInspectorState}
-            onReset={() => setInspectorState(baseline)}
+            savedState={savedState}
+            onChange={(next) => {
+              setInspectorState(next)
+              setSaveStatus(null)
+            }}
+            onReset={() => {
+              setInspectorState(baseline)
+              setSaveStatus(null)
+            }}
+            onSave={onSavePanelSettings ? handleSave : undefined}
+            saving={savingSettings}
+            saveStatus={saveStatus}
             chartRef={chartRef}
             open={inspectorOpen}
             onToggleOpen={() => setInspectorOpen((prev) => !prev)}
@@ -1282,6 +1325,9 @@ function VisualizationPanelCard({
             ariaLabel={inspectorState.title || panel.title}
             fallback={staticContent}
           />
+          {inspectorState.caption.trim() ? (
+            <p className='figure-caption'>{inspectorState.caption}</p>
+          ) : null}
         </div>
       ) : (
         staticContent
@@ -1290,7 +1336,15 @@ function VisualizationPanelCard({
   )
 }
 
-export function ScientificVisualization({ model }: { model: VisualizationModel }) {
+export function ScientificVisualization({
+  model,
+  savedFigureSettings,
+  onSavePanelSettings,
+}: {
+  model: VisualizationModel
+  savedFigureSettings?: Record<string, Partial<FigureInspectorState>> | null
+  onSavePanelSettings?: (panelKey: string, patch: Partial<FigureInspectorState> | null) => Promise<void>
+}) {
   const modelContext = useMemo<FigureModelContext>(
     () => ({
       pValue: parseMetricPValue(model.metrics),
@@ -1307,7 +1361,7 @@ export function ScientificVisualization({ model }: { model: VisualizationModel }
       <span className='family-chip'>{model.family}</span>
     </div>
     <div className='metric-grid'>{model.metrics.map((item) => <MetricCard metric={item} key={item.label} />)}</div>
-    <div className='visual-grid'>{model.panels.map((panel, index) => <VisualizationPanelCard panel={panel} modelContext={modelContext} key={`${panel.kind}-${index}`} />)}</div>
+    <div className='visual-grid'>{model.panels.map((panel, index) => <VisualizationPanelCard panel={panel} panelIndex={index} modelContext={modelContext} savedPatch={savedFigureSettings?.[figurePanelKey(panel, index)]} onSavePanelSettings={onSavePanelSettings} key={`${panel.kind}-${index}`} />)}</div>
     {model.notes.length > 0 ? <div className='result-notes'><strong>Method notes</strong><ul>{model.notes.map((note) => <li key={note}>{note.replaceAll('_', ' ')}</li>)}</ul></div> : null}
   </section>
 }

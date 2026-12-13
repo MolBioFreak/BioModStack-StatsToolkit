@@ -19,7 +19,7 @@ from bms_stats_toolkit.registry import (
     REGISTRY_VERSION,
 )
 from bms_stats_toolkit.routers.health import ReadinessCheck, build_health_router
-from bms_stats_toolkit.persistence.metadata import SCHEMA_VERSION
+from bms_stats_toolkit.persistence.metadata import RunRevisionConflict, SCHEMA_VERSION, _UNSET
 from bms_stats_toolkit.services.container import ServiceContainer
 from bms_stats_toolkit.services.runs import IdempotencyConflict
 
@@ -731,6 +731,52 @@ def create_app(
             return require_services().runs.get(run_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+        except RuntimeError:
+            return JSONResponse(
+                {
+                    "detail": "run evidence is unavailable",
+                    "code": "run_evidence_corrupt",
+                },
+                status_code=409,
+            )
+
+    @application.patch("/api/v1/runs/{run_id}")
+    async def update_run_metadata(run_id: str, request: Request) -> Any:
+        body, _ = await json_object(request, maximum=128 * 1024)
+        allowed = {
+            "title",
+            "notes",
+            "figure_settings",
+            "figure_settings_patch",
+            "expected_revision",
+        }
+        if set(body) - allowed:
+            raise HTTPException(
+                status_code=422, detail="unknown run metadata update field"
+            )
+        kwargs: dict[str, Any] = {}
+        if "title" in body:
+            kwargs["title"] = body["title"]
+        if "notes" in body:
+            kwargs["notes"] = body["notes"]
+        if "figure_settings" in body:
+            kwargs["figure_settings"] = body["figure_settings"]
+        if "figure_settings_patch" in body:
+            kwargs["figure_settings_patch"] = body["figure_settings_patch"]
+        if "expected_revision" in body:
+            kwargs["expected_revision"] = body["expected_revision"]
+        try:
+            return await run_in_threadpool(
+                require_services().runs.update_metadata,
+                run_id,
+                **kwargs,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+        except RunRevisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except RuntimeError:
             return JSONResponse(
                 {

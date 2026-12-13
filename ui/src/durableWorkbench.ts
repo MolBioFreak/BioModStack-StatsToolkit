@@ -10,6 +10,7 @@ import {
   type JsonObject,
   type RunArtifacts,
   type RunDetail,
+  type RunMetadataPatch,
   type RunFilters,
   type RunStatus,
   type RunSummary,
@@ -76,7 +77,7 @@ type ApiPort = Pick<DurableApi,
   | 'rerunRun'
   | 'listRunArtifacts'
   | 'artifactUrl'
-> & Partial<Pick<DurableApi, 'getDatasetProfile' | 'transformDataset'>>
+> & Partial<Pick<DurableApi, 'getDatasetProfile' | 'transformDataset' | 'updateRunMetadata'>>
 type Listener = (state: DurableWorkbenchState) => void
 
 class RequestLane {
@@ -586,6 +587,7 @@ export class DurableWorkbenchController {
   async createRun(
     toolId: string,
     inputs: JsonObject,
+    metadata?: { title?: string; notes?: string },
   ): Promise<RunDetail | null> {
     const workspaceId = this.state.activeWorkspaceId
     if (!workspaceId) throw new Error('Select an active workspace before running an analysis.')
@@ -593,6 +595,8 @@ export class DurableWorkbenchController {
       workspaceId,
       toolId,
       inputs,
+      ...(metadata?.title ? { title: metadata.title } : {}),
+      ...(metadata?.notes ? { notes: metadata.notes } : {}),
     })
   }
 
@@ -601,6 +605,7 @@ export class DurableWorkbenchController {
     datasetVersionId: string,
     variables: Record<string, string[]>,
     parameters: JsonObject = {},
+    metadata?: { title?: string; notes?: string },
   ): Promise<RunDetail | null> {
     const workspaceId = this.state.activeWorkspaceId
     if (!workspaceId) throw new Error('Select an active workspace before running an analysis.')
@@ -610,7 +615,34 @@ export class DurableWorkbenchController {
       datasetVersionId,
       variables,
       parameters,
+      ...(metadata?.title ? { title: metadata.title } : {}),
+      ...(metadata?.notes ? { notes: metadata.notes } : {}),
     })
+  }
+
+  async updateRunMetadata(runId: string, patch: RunMetadataPatch): Promise<RunDetail> {
+    if (!this.api.updateRunMetadata) {
+      throw new Error('Run metadata update is unavailable')
+    }
+    const updated = await this.api.updateRunMetadata(runId, patch)
+    const nextHistoryItems = this.state.history.items.map((item) =>
+      item.run_id === runId
+        ? {
+            ...item,
+            title: updated.title ?? null,
+            notes: updated.notes ?? null,
+            revision: updated.revision ?? item.revision,
+          }
+        : item,
+    )
+    this.update({
+      selectedRun: this.state.selectedRun?.run_id === runId ? updated : this.state.selectedRun,
+      history: {
+        ...this.state.history,
+        items: nextHistoryItems,
+      },
+    })
+    return updated
   }
 
   private async submitRun(payload: CreateRunRequest): Promise<RunDetail | null> {

@@ -28,9 +28,13 @@ from bms_stats_toolkit.persistence.artifacts import ArtifactReceipt, ArtifactSto
 from bms_stats_toolkit.persistence.metadata import (
     DEFAULT_WORKSPACE_ID,
     MetadataStore,
+    _UNSET,
     canonical_json,
     compact_summary_payload,
     new_id,
+    normalize_run_notes,
+    normalize_run_title,
+    parse_figure_settings_json,
     utc_now,
 )
 from bms_stats_toolkit.services.coordination import MutationGate
@@ -161,6 +165,8 @@ _RUN_REQUEST_FIELDS = frozenset(
         "inputs",
         "variables",
         "parameters",
+        "title",
+        "notes",
     }
 )
 _STATE_OCCUPANCY_COLUMN_FIELDS = frozenset(
@@ -778,6 +784,8 @@ class RunService:
         )
         try:
             self._validate_request_envelope(request)
+            run_title = normalize_run_title(request.get("title"))
+            run_notes = normalize_run_notes(request.get("notes"))
             (
                 workspace_id,
                 tool_id,
@@ -821,6 +829,8 @@ class RunService:
                 actor=actor,
                 dataset_version_id=dataset_version_id,
                 rerun_of_run_id=rerun_of_run_id,
+                title=run_title,
+                notes=run_notes,
             )
             if disposition == "conflict":
                 raise IdempotencyConflict(
@@ -837,6 +847,8 @@ class RunService:
                 actor=actor,
                 dataset_version_id=dataset_version_id,
                 rerun_of_run_id=rerun_of_run_id,
+                title=run_title,
+                notes=run_notes,
             )
         run_id = str(run["run_id"])
         original = self.artifacts.put_bytes(
@@ -1002,7 +1014,7 @@ class RunService:
             self.metadata.register_artifact(
                 result_artifact.as_record(workspace_id=workspace_id, run_id=run_id)
             )
-            self.metadata.finalize_run(
+            finalized = self.metadata.finalize_run(
                 run_id,
                 expected_revision=int(run["revision"]),
                 result_artifact_id=result_artifact.artifact_id,
@@ -1026,6 +1038,12 @@ class RunService:
             )
             return {
                 **envelope,
+                "title": finalized.get("title"),
+                "notes": finalized.get("notes"),
+                "figure_settings": parse_figure_settings_json(
+                    finalized.get("figure_settings_json")
+                ),
+                "revision": int(finalized.get("revision") or 1),
                 "storage_receipt": {
                     "artifact_id": result_artifact.artifact_id,
                     "sha256": result_artifact.sha256,
@@ -1526,7 +1544,36 @@ class RunService:
             "size_bytes": artifact["size_bytes"],
         }
         payload["deployment"] = self._deployment_receipt(run)
+        payload["title"] = run.get("title")
+        payload["notes"] = run.get("notes")
+        payload["figure_settings"] = parse_figure_settings_json(
+            run.get("figure_settings_json")
+        )
+        payload["revision"] = int(run.get("revision") or 1)
         return payload
+
+    def update_metadata(
+        self,
+        run_id: str,
+        *,
+        title: Any = _UNSET,
+        notes: Any = _UNSET,
+        figure_settings: Any = _UNSET,
+        figure_settings_patch: Any = _UNSET,
+        expected_revision: int | None = None,
+        actor: str = "rest",
+    ) -> dict[str, Any]:
+        with self.coordination.mutation():
+            self.metadata.update_run_metadata(
+                run_id,
+                title=title,
+                notes=notes,
+                figure_settings=figure_settings,
+                figure_settings_patch=figure_settings_patch,
+                expected_revision=expected_revision,
+                actor=actor,
+            )
+            return self.get(run_id)
 
     @staticmethod
     def _verify_completed_dataset_authority(
@@ -1591,6 +1638,9 @@ class RunService:
             "started_at": run["started_at"],
             "completed_at": run["completed_at"],
             "failed_at": run["failed_at"],
+            "title": run.get("title"),
+            "notes": run.get("notes"),
+            "revision": int(run.get("revision") or 1),
             "deployment": self._deployment_receipt(run),
         }
         if run["status"] == "recovery_required":

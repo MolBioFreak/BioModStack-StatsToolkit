@@ -1,0 +1,3 @@
+ALTER TABLE runs ADD COLUMN title TEXT;
+ALTER TABLE runs ADD COLUMN notes TEXT;
+ALTER TABLE runs ADD COLUMN figure_settings_json TEXT NOT NULL DEFAULT '{}';

@@ -65,6 +65,10 @@ def _prepare_schema_three_state(
     with sqlite3.connect(settings.sqlite_path) as connection:
         connection.executescript(
             """
+            ALTER TABLE runs DROP COLUMN figure_settings_json;
+            ALTER TABLE runs DROP COLUMN notes;
+            ALTER TABLE runs DROP COLUMN title;
+            DELETE FROM schema_migrations WHERE version=5;
             DROP TABLE portable_id_mappings;
             DROP TABLE portable_imports;
             DROP TABLE workspace_exports;
@@ -101,7 +105,7 @@ def test_upgrade_is_preceded_by_sealed_coherent_pre_migration_backup(
 
     upgraded = ServiceContainer.build(settings)
     try:
-        assert upgraded.metadata.schema_version == 4
+        assert upgraded.metadata.schema_version == 5
         assert upgraded.analytics.integrity_status()["ok"] is True
         assert upgraded.pre_migration_backup is not None
         package = settings.backup_root / str(upgraded.pre_migration_backup["backup_id"])
@@ -113,7 +117,7 @@ def test_upgrade_is_preceded_by_sealed_coherent_pre_migration_backup(
     manifest = json.loads(manifest_bytes)
     assert manifest["format"] == "bms-stats-pre-migration-backup"
     assert manifest["source_schemas"] == {"sqlite": 3, "duckdb": 1}
-    assert manifest["upgrade_targets"] == {"sqlite": 4, "duckdb": 1}
+    assert manifest["upgrade_targets"] == {"sqlite": 5, "duckdb": 1}
     assert (
         hashlib.sha256(manifest_bytes).hexdigest()
         == (package / "manifest.sha256").read_text(encoding="utf-8").strip()

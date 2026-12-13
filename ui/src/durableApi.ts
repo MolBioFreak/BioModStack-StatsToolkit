@@ -132,6 +132,14 @@ export type ArtifactMetadata = {
 }
 export type StorageReceipt = { artifact_id: string; sha256: string; size_bytes: number }
 export type DeploymentProvenance = { source_revision: string; image_digest: string }
+export type SavedFigureSettingsMap = Record<string, Record<string, unknown>>
+export type RunMetadataPatch = {
+  title?: string | null
+  notes?: string | null
+  figureSettings?: SavedFigureSettingsMap
+  figureSettingsPatch?: Record<string, Record<string, unknown> | null>
+  expectedRevision?: number
+}
 type RunSummaryFields = {
   schema_version: '1.0'
   run_id: string
@@ -140,6 +148,9 @@ type RunSummaryFields = {
   rerun_of_run_id: string | null
   tool_id: string
   tool_version: string
+  title?: string | null
+  notes?: string | null
+  revision?: number
   created_at: string
   started_at: string | null
   completed_at: string | null
@@ -177,6 +188,10 @@ type RunDetailBase = {
   rerun_of_run_id: string | null
   tool_id: string | null
   tool_version: string | null
+  title?: string | null
+  notes?: string | null
+  figure_settings?: SavedFigureSettingsMap
+  revision?: number
   created_at: string | null
   started_at: string | null
   completed_at: string | null
@@ -246,6 +261,8 @@ export type RunFilters = {
 type CreateRunRequestBase = {
   workspaceId: string
   toolId: string
+  title?: string
+  notes?: string
 }
 export type InlineCreateRunRequest = CreateRunRequestBase & {
   inputs: JsonObject
@@ -601,6 +618,9 @@ function parseRunSummary(value: unknown): RunSummary {
     rerun_of_run_id: nullableString(value, 'rerun_of_run_id', 'run'),
     tool_id: toolId,
     tool_version: toolVersion,
+    title: nullableString(value, 'title', 'run'),
+    notes: nullableString(value, 'notes', 'run'),
+    revision: typeof value.revision === 'number' && Number.isInteger(value.revision) ? value.revision : undefined,
     status: value.status,
     created_at: typeof value.created_at === 'string'
       ? value.created_at
@@ -789,6 +809,13 @@ function parseRunDetail(value: unknown): RunDetail {
   const outputs = value.outputs === undefined
     ? undefined
     : Array.isArray(value.outputs) ? value.outputs : (() => { throw new Error('Malformed run response') })()
+  const figureSettings = value.figure_settings === undefined
+    ? undefined
+    : isRecord(value.figure_settings)
+      ? Object.fromEntries(
+          Object.entries(value.figure_settings).filter(([, v]) => isRecord(v)) as Array<[string, Record<string, unknown>]>,
+        )
+      : (() => { throw new Error('Malformed run response') })()
   const common: RunDetailBase = {
     schema_version: '1.0',
     run_id: requiredString(value, 'run_id', 'run'),
@@ -797,6 +824,10 @@ function parseRunDetail(value: unknown): RunDetail {
     rerun_of_run_id: nullableString(value, 'rerun_of_run_id', 'run'),
     tool_id: toolId,
     tool_version: toolVersion,
+    title: nullableString(value, 'title', 'run'),
+    notes: nullableString(value, 'notes', 'run'),
+    figure_settings: figureSettings,
+    revision: typeof value.revision === 'number' && Number.isInteger(value.revision) ? value.revision : undefined,
     created_at: typeof value.created_at === 'string' ? value.created_at : null,
     started_at: nullableString(value, 'started_at', 'run'),
     completed_at: nullableString(value, 'completed_at', 'run'),
@@ -951,6 +982,15 @@ export class DurableApi {
     }, parser)
   }
 
+  private patchJson<T>(path: string, body: JsonObject, parser: Parser<T>, signal?: AbortSignal): Promise<T> {
+    return this.request(path, {
+      method: 'PATCH',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    }, parser)
+  }
+
   listWorkspaces(options: { offset?: number; limit?: number; signal?: AbortSignal } = {}): Promise<WorkspaceList> {
     const offset = boundedInteger(options.offset, 0, 0, 100000, 'offset')
     const limit = boundedInteger(options.limit, 100, 1, 500, 'limit')
@@ -1024,6 +1064,8 @@ export class DurableApi {
     const body: JsonObject = {
       schema_version: '1.0', workspace_id: workspaceId, tool_id: toolId,
     }
+    if (input.title !== undefined && input.title.trim()) body.title = input.title.trim()
+    if (input.notes !== undefined && input.notes.trim()) body.notes = input.notes.trim()
     if (input.datasetVersionId !== undefined) {
       body.dataset_version_id = boundedId(input.datasetVersionId, 'dataset version')
       body.variables = input.variables
@@ -1063,6 +1105,17 @@ export class DurableApi {
   getRun(runId: string, signal?: AbortSignal): Promise<RunDetail> {
     const id = boundedId(runId, 'run')
     return this.get(`api/v1/runs/${encodeURIComponent(id)}`, parseRunDetail, signal)
+  }
+
+  updateRunMetadata(runId: string, patch: RunMetadataPatch, signal?: AbortSignal): Promise<RunDetail> {
+    const id = boundedId(runId, 'run')
+    const body: JsonObject = {}
+    if (patch.title !== undefined) body.title = patch.title
+    if (patch.notes !== undefined) body.notes = patch.notes
+    if (patch.figureSettings !== undefined) body.figure_settings = patch.figureSettings
+    if (patch.figureSettingsPatch !== undefined) body.figure_settings_patch = patch.figureSettingsPatch
+    if (patch.expectedRevision !== undefined) body.expected_revision = patch.expectedRevision
+    return this.patchJson(`api/v1/runs/${encodeURIComponent(id)}`, body, parseRunDetail, signal)
   }
 
   rerunRun(runId: string, signal?: AbortSignal): Promise<RunDetail> {

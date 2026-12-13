@@ -16,6 +16,7 @@ import { DatasetEdaExplorer } from './eda/DatasetEdaExplorer'
 import { nextPlatformStateAfterFailure } from './platformState'
 import { RunProvenanceReceipt } from './RunProvenanceReceipt'
 import { ScientificVisualization } from './ScientificVisualization'
+import type { FigureInspectorState } from './plotly/figureInspector'
 import { installBmsThemeBridge } from './themeBridge'
 import {
   buildDatasetRunSpec,
@@ -149,6 +150,13 @@ function App() {
   const [datasetFile, setDatasetFile] = useState<File | null>(null)
   const [datasetBindings, setDatasetBindings] = useState<Record<string, string[]>>({})
   const [datasetParameters, setDatasetParameters] = useState<JsonObject>({})
+  const [newRunTitle, setNewRunTitle] = useState('')
+  const [newRunNotes, setNewRunNotes] = useState('')
+  const [editingRunLabels, setEditingRunLabels] = useState(false)
+  const [editRunTitle, setEditRunTitle] = useState('')
+  const [editRunNotes, setEditRunNotes] = useState('')
+  const [savingRunLabels, setSavingRunLabels] = useState(false)
+  const [runLabelStatus, setRunLabelStatus] = useState<string | null>(null)
 
   useEffect(() => installBmsThemeBridge(), [])
 
@@ -295,6 +303,10 @@ function App() {
   const runSelectedTool = useCallback(async () => {
     if (!toolDetail || !toolRequest) return
     setToolError(null)
+    const metadata = {
+      title: newRunTitle.trim() || undefined,
+      notes: newRunNotes.trim() || undefined,
+    }
     try {
       if (isDatasetBindingActive && durable.selectedDatasetVersionId && bindingDescriptor) {
         const { variables, parameters } = buildDatasetRunSpec(
@@ -307,13 +319,17 @@ function App() {
           durable.selectedDatasetVersionId,
           variables,
           parameters,
+          metadata,
         )
       } else {
         await durableController.createRun(
           toolDetail.tool.id,
           structuredClone(toolRequest),
+          metadata,
         )
       }
+      setNewRunTitle('')
+      setNewRunNotes('')
     } catch (requestError) {
       setToolError(requestError instanceof Error ? requestError.message : 'Execution failed')
     }
@@ -324,9 +340,73 @@ function App() {
     durable.selectedDatasetVersionId,
     durableController,
     isDatasetBindingActive,
+    newRunNotes,
+    newRunTitle,
     toolDetail,
     toolRequest,
   ])
+
+  const notifyParentRunUpdated = useCallback((runId: string, title: string | null, notes: string | null) => {
+    if (typeof window === 'undefined' || window.parent === window) return
+    let targetOrigin = window.location.origin
+    if (document.referrer) {
+      try {
+        targetOrigin = new URL(document.referrer).origin
+      } catch {
+        targetOrigin = window.location.origin
+      }
+    }
+    window.parent.postMessage(
+      { type: 'bms-stats-run-updated', runId, title, notes },
+      targetOrigin,
+    )
+  }, [])
+
+  const openRunLabelEditor = useCallback(() => {
+    setEditRunTitle(durable.selectedRun?.title ?? '')
+    setEditRunNotes(durable.selectedRun?.notes ?? '')
+    setRunLabelStatus(null)
+    setEditingRunLabels(true)
+  }, [durable.selectedRun])
+
+  const saveRunLabels = useCallback(async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const current = durable.selectedRun
+    if (!current) return
+    setSavingRunLabels(true)
+    setRunLabelStatus(null)
+    try {
+      const updated = await durableController.updateRunMetadata(current.run_id, {
+        title: editRunTitle.trim() || null,
+        notes: editRunNotes.trim() || null,
+        expectedRevision: current.revision,
+      })
+      setEditingRunLabels(false)
+      setRunLabelStatus('Saved')
+      notifyParentRunUpdated(updated.run_id, updated.title ?? null, updated.notes ?? null)
+    } catch (error) {
+      setRunLabelStatus(error instanceof Error ? error.message : 'Could not save name/caption')
+    } finally {
+      setSavingRunLabels(false)
+    }
+  }, [durable.selectedRun, durableController, editRunNotes, editRunTitle, notifyParentRunUpdated])
+
+  const savePanelFigureSettings = useCallback(
+    async (panelKey: string, patch: Partial<FigureInspectorState> | null) => {
+      const current = durable.selectedRun
+      if (!current) return
+      await durableController.updateRunMetadata(current.run_id, {
+        figureSettingsPatch: { [panelKey]: patch as Record<string, unknown> | null },
+        expectedRevision: current.revision,
+      })
+    },
+    [durable.selectedRun, durableController],
+  )
+
+  useEffect(() => {
+    setEditingRunLabels(false)
+    setRunLabelStatus(null)
+  }, [durable.selectedRun?.run_id])
 
   const createWorkspace = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -451,20 +531,59 @@ function App() {
               Saved Stats Toolkit run{durable.activeWorkspace ? ` · ${durable.activeWorkspace.name}` : ''}
             </p>
             <div className="run-preview-title-row">
-              <h1>{runToolMeta?.label ?? selectedRun?.tool_id ?? 'Saved run'}</h1>
+              <h1>{selectedRun?.title || runToolMeta?.label || selectedRun?.tool_id || 'Saved run'}</h1>
               <span className={`status-pill ${runStatusPillClass}`}>
                 {selectedRun?.status ?? (durable.runError ? 'unavailable' : 'loading')}
               </span>
             </div>
+            {selectedRun?.notes ? <p className="run-notes-display">{selectedRun.notes}</p> : null}
             <div className="run-preview-meta">
+              {selectedRun?.title && runToolMeta?.label ? <span>{runToolMeta.label}</span> : null}
               <code>{selectedRun?.run_id ?? initialRunId ?? ''}</code>
               {receiptTimestamp ? <span>{formatTimestamp(receiptTimestamp)}</span> : null}
+              {runLabelStatus && !editingRunLabels ? <span className="run-label-status" role="status">{runLabelStatus}</span> : null}
             </div>
           </div>
           <div className="runtime-summary">
+            {selectedRun ? (
+              <button className="secondary-button" type="button" onClick={openRunLabelEditor}>
+                {editingRunLabels ? 'Editing name' : 'Edit name & caption'}
+              </button>
+            ) : null}
             <button className="secondary-button" type="button" onClick={() => setViewMode('workbench')}>Open full workbench</button>
           </div>
         </header>
+        {selectedRun && editingRunLabels ? (
+          <form className="run-label-editor" onSubmit={(e) => void saveRunLabels(e)}>
+            <div className="run-label-editor-fields">
+              <label>
+                <span>Run name</span>
+                <input
+                  type="text"
+                  value={editRunTitle}
+                  onChange={(e) => setEditRunTitle(e.target.value)}
+                  maxLength={200}
+                  placeholder={runToolMeta?.label ?? selectedRun.tool_id ?? 'Optional run name'}
+                />
+              </label>
+              <label>
+                <span>Caption / notes</span>
+                <input
+                  type="text"
+                  value={editRunNotes}
+                  onChange={(e) => setEditRunNotes(e.target.value)}
+                  maxLength={4000}
+                  placeholder="Optional caption or description of what this analysis shows"
+                />
+              </label>
+            </div>
+            <div className="run-label-editor-actions">
+              <button type="submit" disabled={savingRunLabels}>{savingRunLabels ? 'Saving…' : 'Save'}</button>
+              <button type="button" className="secondary-button" onClick={() => setEditingRunLabels(false)} disabled={savingRunLabels}>Cancel</button>
+              {runLabelStatus ? <span className="run-label-status" role="status">{runLabelStatus}</span> : null}
+            </div>
+          </form>
+        ) : null}
 
         {durable.runError && !durable.executionFailure ? <p className="alert" role="alert">Saved run unavailable: {durable.runError}</p> : null}
         {platformError ? <p className="alert">Platform unavailable: {platformError}</p> : null}
@@ -477,7 +596,11 @@ function App() {
 
         {visualization && visualizableRun ? (
           <>
-            <ScientificVisualization model={visualization} />
+            <ScientificVisualization
+              model={visualization}
+              savedFigureSettings={selectedRun?.figure_settings as Record<string, Partial<FigureInspectorState>> | undefined}
+              onSavePanelSettings={selectedRun ? savePanelFigureSettings : undefined}
+            />
             <div className="secondary-export">
               <div><strong>Local visualization export</strong><span>Secondary convenience export generated from the selected saved run; use Saved artifacts below as the durable source.</span></div>
               <button className="secondary-button" type="button" onClick={() => downloadCsv(
@@ -699,11 +822,62 @@ function App() {
                 </section>
               ) : null}
 
+              {selectedRun ? (
+                <div className="run-label-banner">
+                  {editingRunLabels ? (
+                    <form className="run-label-editor" onSubmit={(e) => void saveRunLabels(e)}>
+                      <div className="run-label-editor-fields">
+                        <label>
+                          <span>Run name</span>
+                          <input
+                            type="text"
+                            value={editRunTitle}
+                            onChange={(e) => setEditRunTitle(e.target.value)}
+                            maxLength={200}
+                            placeholder={selectedRun.tool_id ? (TOOL_PRESENTATION[selectedRun.tool_id]?.label ?? selectedRun.tool_id) : 'Optional run name'}
+                          />
+                        </label>
+                        <label>
+                          <span>Caption / notes</span>
+                          <input
+                            type="text"
+                            value={editRunNotes}
+                            onChange={(e) => setEditRunNotes(e.target.value)}
+                            maxLength={4000}
+                            placeholder="Optional caption or notes for this run"
+                          />
+                        </label>
+                      </div>
+                      <div className="run-label-editor-actions">
+                        <button type="submit" disabled={savingRunLabels}>{savingRunLabels ? 'Saving…' : 'Save'}</button>
+                        <button type="button" className="secondary-button" onClick={() => setEditingRunLabels(false)} disabled={savingRunLabels}>Cancel</button>
+                        {runLabelStatus ? <span className="run-label-status" role="status">{runLabelStatus}</span> : null}
+                      </div>
+                    </form>
+                  ) : (
+                    <div className="run-label-summary">
+                      <div>
+                        <strong>{selectedRun.title || (selectedRun.tool_id ? (TOOL_PRESENTATION[selectedRun.tool_id]?.label ?? selectedRun.tool_id) : selectedRun.run_id)}</strong>
+                        {selectedRun.notes ? <p className="run-notes-display">{selectedRun.notes}</p> : null}
+                      </div>
+                      <div className="run-label-summary-actions">
+                        {runLabelStatus ? <span className="run-label-status" role="status">{runLabelStatus}</span> : null}
+                        <button type="button" className="secondary-button" onClick={openRunLabelEditor}>Edit name &amp; caption</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : null}
+
               {runReceiptSection}
 
               {visualization && visualizableRun ? (
                 <>
-                  <ScientificVisualization model={visualization} />
+                  <ScientificVisualization
+              model={visualization}
+              savedFigureSettings={selectedRun?.figure_settings as Record<string, Partial<FigureInspectorState>> | undefined}
+              onSavePanelSettings={selectedRun ? savePanelFigureSettings : undefined}
+            />
                   <div className="secondary-export">
                     <div><strong>Local visualization export</strong><span>Secondary convenience export generated from the selected saved run; use Saved artifacts above as the durable source.</span></div>
                     <button className="secondary-button" type="button" onClick={() => downloadCsv(
@@ -753,6 +927,29 @@ function App() {
                     onValidationError={setToolError}
                   />
                 )}
+
+                <div className="run-create-labels">
+                  <label>
+                    <span>Run name (optional)</span>
+                    <input
+                      type="text"
+                      value={newRunTitle}
+                      onChange={(e) => setNewRunTitle(e.target.value)}
+                      maxLength={200}
+                      placeholder="e.g. Condition A vs Condition B"
+                    />
+                  </label>
+                  <label>
+                    <span>Caption / notes (optional)</span>
+                    <input
+                      type="text"
+                      value={newRunNotes}
+                      onChange={(e) => setNewRunNotes(e.target.value)}
+                      maxLength={4000}
+                      placeholder="Optional note explaining what this run compares"
+                    />
+                  </label>
+                </div>
 
                 <div className="run-bar">
                   <button
@@ -831,7 +1028,7 @@ function App() {
             <tbody>
               {durable.history.items.map((run) => (
                 <tr key={run.run_id} className={selectedRun?.run_id === run.run_id ? 'selected' : ''}>
-                  <td><code>{run.run_id}</code></td><td>{TOOL_PRESENTATION[run.tool_id]?.label ?? run.tool_id}<small>v{run.tool_version}</small></td><td><span className={`history-status ${FAILURE_STATUSES.has(run.status) ? 'failed' : run.status === 'completed' ? 'complete' : ''}`}>{run.status}</span></td><td>{formatTimestamp(run.completed_at ?? run.failed_at ?? run.created_at)}</td><td><button className="secondary-button" type="button" onClick={() => void selectSavedRun(run.run_id)}>Open saved run</button></td>
+                  <td>{run.title ? <strong>{run.title}</strong> : null}<code>{run.run_id}</code>{run.notes ? <small className="history-note">{run.notes.length > 90 ? `${run.notes.slice(0, 90)}…` : run.notes}</small> : null}</td><td>{TOOL_PRESENTATION[run.tool_id]?.label ?? run.tool_id}<small>v{run.tool_version}</small></td><td><span className={`history-status ${FAILURE_STATUSES.has(run.status) ? 'failed' : run.status === 'completed' ? 'complete' : ''}`}>{run.status}</span></td><td>{formatTimestamp(run.completed_at ?? run.failed_at ?? run.created_at)}</td><td><button className="secondary-button" type="button" onClick={() => void selectSavedRun(run.run_id)}>Open saved run</button></td>
                 </tr>
               ))}
               {durable.history.status === 'ready' && durable.history.items.length === 0 ? <tr><td colSpan={5} className="empty-table">No saved runs match these filters.</td></tr> : null}

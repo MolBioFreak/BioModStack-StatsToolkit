@@ -17,13 +17,13 @@ def test_fresh_store_applies_schema_pragmas_and_default_workspace(
 ) -> None:
     store = metadata_class()(tmp_path / "metadata.sqlite3", application_version="test")
 
-    assert store.schema_version == 4
+    assert store.schema_version == 5
     assert store.integrity_status()["ok"] is True
     default = store.get_default_workspace()
     assert default["workspace_id"] == "ws_default"
     assert default["name"] == "Default workspace"
     with sqlite3.connect(store.path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         tables = {
             row[0]
             for row in connection.execute(
@@ -231,11 +231,11 @@ def test_readiness_status_fails_closed_on_corrupt_missing_or_wrong_schema_db(
     bad_ledger_store = metadata_class()(bad_ledger_path, application_version="test")
     connection = sqlite3.connect(bad_ledger_path)
     try:
-        connection.execute("DELETE FROM schema_migrations WHERE version=4")
+        connection.execute("DELETE FROM schema_migrations WHERE version=5")
         connection.commit()
     finally:
         connection.close()
     assert bad_ledger_store.readiness_status() == {
         "ok": False,
-        "schema_version": 4,
+        "schema_version": 5,
     }

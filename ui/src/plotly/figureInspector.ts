@@ -21,6 +21,7 @@ export type PaletteSpec = {
 export type FigureInspectorState = {
   title: string
   subtitle: string
+  caption: string
   xLabel: string
   yLabel: string
   xScale: ScaleMode
@@ -386,6 +387,7 @@ export function defaultInspectorState(
   return {
     title: stringField(panel, 'title') || 'Statistical figure',
     subtitle: '',
+    caption: '',
     xLabel: inferDefaultXLabel(panel),
     yLabel: inferDefaultYLabel(panel),
     xScale: 'linear',
@@ -433,6 +435,24 @@ export function mergeInspectorState(
   }
 }
 
+export function figurePanelKey(panel: VisualizationPanel, index: number): string {
+  return `${index}:${panel.kind}`
+}
+
+export function diffInspectorState(
+  current: FigureInspectorState,
+  baseline: FigureInspectorState,
+): Partial<FigureInspectorState> {
+  const diff: Partial<FigureInspectorState> = {}
+  const keys = Object.keys(baseline) as Array<keyof FigureInspectorState>
+  for (const key of keys) {
+    if (current[key] !== baseline[key]) {
+      ;(diff as Record<string, unknown>)[key] = current[key]
+    }
+  }
+  return diff
+}
+
 export function isInspectorModified(
   current: FigureInspectorState,
   baseline: FigureInspectorState,
@@ -440,6 +460,7 @@ export function isInspectorModified(
   return (
     current.title !== baseline.title ||
     current.subtitle !== baseline.subtitle ||
+    current.caption !== baseline.caption ||
     current.xLabel !== baseline.xLabel ||
     current.yLabel !== baseline.yLabel ||
     current.xScale !== baseline.xScale ||
