@@ -1079,3 +1079,23 @@ test('paired figures retain condition names and direction across reopen', () => 
     if (delta) assert.match(delta.title,/Bound − Apo/)
   }
 })
+
+test('paired_delta escapes special characters in condition labels and deltaConvention', () => {
+  const spec = panelToPlotly({
+    id: 'paired-delta-escape',
+    kind: 'paired-delta',
+    title: 'Paired delta escape',
+    beforeLabel: 'A <b>100%</b>',
+    afterLabel: 'B %{y} <a href="x">',
+    deltaConvention: 'B %{y} <a href="x"> − A <b>100%</b>',
+    pairs: [{ label: 'p1', before: 1.0, after: 2.5, delta: 1.5 }],
+  })
+  const tpl = String(spec.data[0].hovertemplate ?? '')
+  assert.ok(!tpl.includes('<b>100%</b>'))
+  assert.ok(!tpl.includes('<a href='))
+  assert.ok(!tpl.includes('%{y} &lt;a'))
+  assert.ok(tpl.includes('&#37;{y}'))
+  const ann = String(spec.layout.annotations?.[0]?.text ?? '')
+  assert.ok(!ann.includes('<a href='))
+  assert.ok(ann.includes('&lt;b&gt;100&#37;&lt;/b&gt;'))
+})

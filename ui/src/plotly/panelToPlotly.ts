@@ -950,7 +950,8 @@ function buildPairedLinesSpec(
 ): PlotlyPanelSpec {
   const beforeLabel = String(panel.beforeLabel ?? 'Before')
   const afterLabel = String(panel.afterLabel ?? 'After')
-  const [hoverA, hoverB] = [beforeLabel, afterLabel].map(s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('%', '&#37;'))
+  const escapeHover = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('%', '&#37;')
+  const [hoverA, hoverB] = [beforeLabel, afterLabel].map(escapeHover)
   const rawPairs = asArray(panel.pairs)
     .map(asObject)
     .map((pair, idx) => {
@@ -1091,7 +1092,8 @@ function buildPairedDeltaSpec(
 ): PlotlyPanelSpec {
   const beforeLabel = String(panel.beforeLabel ?? 'Before')
   const afterLabel = String(panel.afterLabel ?? 'After')
-  const [hoverA, hoverB] = [beforeLabel, afterLabel].map(s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('%', '&#37;'))
+  const escapeHover = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('%', '&#37;')
+  const [hoverA, hoverB] = [beforeLabel, afterLabel].map(escapeHover)
   const rawPairs = asArray(panel.pairs)
     .map(asObject)
     .map((pair, idx) => {
@@ -1110,6 +1112,7 @@ function buildPairedDeltaSpec(
   const deltaConvention = typeof panel.deltaConvention === 'string' && panel.deltaConvention.trim()
     ? panel.deltaConvention.trim()
     : 'after minus before'
+  const hoverDelta = escapeHover(deltaConvention)
 
   const labelCounts = new Map<string, number>()
   const uniqueLabels = active.map((item) => {
@@ -1139,7 +1142,7 @@ function buildPairedDeltaSpec(
         item.before !== null ? formatMetric(item.before) : '—',
         item.after !== null ? formatMetric(item.after) : '—',
       ]),
-      hovertemplate: `<b>%{customdata[0]}</b><br>Δ (${deltaConvention}): %{y:+.4g}<br>${hoverA}: %{customdata[1]}<br>${hoverB}: %{customdata[2]}<extra></extra>`,
+      hovertemplate: `<b>%{customdata[0]}</b><br>Δ (${hoverDelta}): %{y:+.4g}<br>${hoverA}: %{customdata[1]}<br>${hoverB}: %{customdata[2]}<extra></extra>`,
     } as Data,
   ]
 
@@ -1150,7 +1153,7 @@ function buildPairedDeltaSpec(
       y: 1.04,
       xref: 'paper',
       yref: 'paper',
-      text: `Sign convention: Δ = ${deltaConvention}`,
+      text: `Sign convention: Δ = ${hoverDelta}`,
       showarrow: false,
       xanchor: 'right',
       yanchor: 'bottom',
